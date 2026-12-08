@@ -1,3 +1,5 @@
+import { readdirSync, statSync, unlinkSync } from 'node:fs'
+
 /**
  * 抽帧计划（P3 基础）。
  * 只负责「算出该跑什么命令」和「解析出帧与时间的对应」，
@@ -148,4 +150,33 @@ export function planProbe(input: string): string[] {
 export function parseDuration(stdout: string): number | undefined {
   const v = Number.parseFloat(stdout.trim())
   return Number.isFinite(v) && v >= 0 ? v : undefined
+}
+
+
+/**
+ * 清理过期帧文件。抽帧会持续写盘，不清理迟早把磁盘吃满。
+ * 只删 `dir` 下我们命名的图片，不递归、不碰别的东西。
+ */
+export function cleanupFrames(dir: string, olderThanMs = 86_400_000, now = Date.now()): number {
+  let removed = 0
+  let entries: string[] = []
+  try {
+    entries = readdirSync(dir)
+  } catch {
+    return 0
+  }
+  for (const name of entries) {
+    if (!/\.(jpg|jpeg|png|webp|mp3|m4a)$/i.test(name)) continue
+    const full = `${dir}/${name}`
+    try {
+      const st = statSync(full)
+      if (!st.isFile()) continue
+      if (now - st.mtimeMs < olderThanMs) continue
+      unlinkSync(full)
+      removed += 1
+    } catch {
+      /* 单个文件失败不影响其余 */
+    }
+  }
+  return removed
 }

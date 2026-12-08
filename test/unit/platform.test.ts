@@ -85,11 +85,11 @@ test('控制台：自带全部页签与 API 路径，且不依赖外部 CDN', ()
   assert.equal(/https?:\/\/cdn|unpkg|jsdelivr/.test(html), false, '控制台不应依赖外部资源')
 })
 
-test('控制台路由：返回 HTML 且声明 contentType', () => {
+test('控制台路由：返回 HTML 且声明 contentType', async () => {
   const db = openDb(':memory:')
   const routes = createRoutes({ db, getConfig: () => structuredClone(DEFAULT_CONFIG) })
   const route = routes.find((r) => r.path === '/console')!
-  const res = route.handler({})
+  const res = await route.handler({})
   assert.equal(res.status, 200)
   assert.equal(res.contentType, 'text/html; charset=utf-8')
   assert.ok(String(res.body).startsWith('<!doctype html>'))

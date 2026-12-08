@@ -87,9 +87,10 @@ export function createMockChannel(opts: MockOptions): MockChannel {
       return [{ kind: 'video', url: `mock://work/${workId}.mp4`, durationSeconds: opts.works?.[workId]?.durationSeconds }]
     },
 
-    async extractFrames({ workId, seconds }): Promise<Frame[]> {
+    async extractFrames({ workId, seconds, maxEdge }): Promise<Frame[]> {
       if (opts.framesUnavailable) throw new NotSupportedError('ffmpeg 不可用（模拟）')
       const list = seconds ?? [0, 5, 10, 15]
+      void maxEdge
       return list.map((s) => ({ seconds: s, localPath: `mock://frame/${workId}-${s}.jpg`, bytes: 120_000 }))
     },
 

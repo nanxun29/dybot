@@ -4,7 +4,7 @@ import type { DouyinConfig, TriggerCondition } from '../config/schema.ts'
 import type { DouyinChannel } from '../channel/contract.ts'
 import { primaryKey } from '../core/dedupe.ts'
 import { relationOf } from '../config/merge.ts'
-import { decideTrigger } from '../policy/trigger.ts'
+import { decideTrigger, resolveRule } from '../policy/trigger.ts'
 import { decideReply } from '../policy/reply.ts'
 import { gateDelivery, featureModeOf, isFeatureStillEnabled } from '../policy/delivery.ts'
 import { sessionKeyFor } from './session-key.ts'
@@ -14,7 +14,12 @@ import {
   beginSend,
   createDraft,
   settlePendingSends,
+  countSendsForTargetSince,
   countSendsSince,
+  getDraft,
+  lastSendAtForTarget,
+  listQueuedTasks,
+  updateDraft,
   createTask,
   getEvent,
   getSend,
@@ -94,6 +99,32 @@ export class Pipeline {
   /** 装配真实 Agent 后替换 composer（bootstrap 成功后调用） */
   setCompose(fn: PipelineDeps['compose']): void {
     this.deps.compose = fn
+  }
+
+  /**
+   * 进程启动时调用：把中断的任务重新排队**并执行**。
+   * 只 requeue 不执行等于没恢复——重启后任务会永远躺在 queued 里。
+   */
+  async resumeAndRun(): Promise<{ requeued: number; executed: number }> {
+    const requeued = this.resume()
+    const pending = listQueuedTasks(this.db)
+    let executed = 0
+    for (const t of pending) {
+      // 幂等由 op:<taskId> 的发送记录兜底：重复执行会在闸门处被 duplicate_operation 拦下
+      const res = await this.scheduler.run(t.session_key, () =>
+        this.execute(t.id, t.event_id, t.session_key, t.condition as TriggerCondition | undefined),
+      )
+      executed += 1
+      this.audit({
+        stage: 'recovery',
+        eventId: t.event_id,
+        taskId: t.id,
+        decision: 'resumed',
+        reason: res.reason,
+        at: this.now(),
+      })
+    }
+    return { requeued, executed }
   }
 
   /** 进程启动时调用：把中断的任务重新排队 */
@@ -290,6 +321,7 @@ export class Pipeline {
     const operationId = `op:${taskId}`
     const existing = getSend(this.db, operationId)
     const now = this.now()
+    const targetKey = target.kind === 'comment' ? `${target.workId}:${target.commentId}` : target.kind === 'dm' ? target.conversationId : target.groupId
     const gate = gateDelivery({
       event: stored,
       cfg,
@@ -298,11 +330,14 @@ export class Pipeline {
       mode,
       featureEnabled: isFeatureStillEnabled(cfg, stored, condition),
       condition,
+      rule: resolveRule(cfg, condition, stored.workAuthorId),
       now,
       stats: {
         sendsToday: countSendsSince(this.db, startOfDay(now)),
         lastSendAt: lastSendAt(this.db),
         duplicateOperation: Boolean(existing),
+        sendsToTargetLastHour: countSendsForTargetSince(this.db, targetKey, now - 3_600_000),
+        lastSendToTargetAt: lastSendAtForTarget(this.db, targetKey),
       },
     })
 
@@ -345,6 +380,89 @@ export class Pipeline {
     const status: IngestStatus = receipt.status === 'uncertain' ? 'send_uncertain' : 'send_failed'
     setTaskStatus(this.db, taskId, receipt.status, receipt.code, this.now())
     return { status, reason: receipt.code ?? receipt.status, eventId, taskId, receipt }
+  }
+
+  /**
+   * 人工批准草稿后的真实发送。
+   *
+   * 关键点：**重新走一遍闸门**（不信任草稿生成时的判断），
+   * 且用独立的 operationId（`draft:<id>`），与原任务的 `op:<taskId>` 互不覆盖。
+   */
+  async sendDraft(draftId: string): Promise<PipelineResult> {
+    const cfg = this.deps.getConfig()
+    const draft = getDraft(this.db, draftId)
+    if (!draft) return { status: 'blocked', reason: 'draft_not_found' }
+    if (draft.status !== 'approved') return { status: 'blocked', reason: `draft_status_${draft.status}` }
+
+    const target = draft.target_json ? (JSON.parse(draft.target_json) as SendTarget) : undefined
+    if (!target?.kind) return { status: 'no_target', reason: 'no_target' }
+
+    let event: ChannelEvent | undefined
+    try {
+      event = draft.event_id ? this.requireEvent(draft.event_id) : undefined
+    } catch {
+      event = undefined
+    }
+    if (!event) return { status: 'blocked', reason: 'event_missing' }
+
+    const now = this.now()
+    const targetKey = target.kind === 'comment' ? `${target.workId}:${target.commentId}` : target.kind === 'dm' ? target.conversationId : target.groupId
+    const operationId = `draft:${draftId}`
+    const existing = getSend(this.db, operationId)
+
+    const gate = gateDelivery({
+      event,
+      cfg,
+      sendAs: event.sendAs,
+      target,
+      mode: 'approval',
+      featureEnabled: isFeatureStillEnabled(cfg, event),
+      now,
+      stats: {
+        sendsToday: countSendsSince(this.db, startOfDay(now)),
+        lastSendAt: lastSendAt(this.db),
+        duplicateOperation: Boolean(existing),
+        sendsToTargetLastHour: countSendsForTargetSince(this.db, targetKey, now - 3_600_000),
+        lastSendToTargetAt: lastSendAtForTarget(this.db, targetKey),
+      },
+    })
+    if (!gate.allow) {
+      this.audit({ stage: 'delivery', eventId: event.id, decision: 'blocked', reason: `draft:${gate.reason}`, at: now })
+      return { status: 'blocked', reason: gate.reason, eventId: event.id }
+    }
+
+    beginSend(this.db, { operationId, eventId: event.id, taskId: draft.task_id, target, at: now })
+    let receipt: SendReceipt
+    try {
+      receipt = await this.deps.avatar.send({ target, content: draft.content }, operationId)
+    } catch (error) {
+      receipt = { status: 'failed', code: (error as { code?: string }).code ?? 'E_SEND', at: this.now() }
+    }
+    recordSend(this.db, { operationId, eventId: event.id, taskId: draft.task_id, target, receipt })
+    updateDraft(this.db, draftId, {
+      status: receipt.status === 'confirmed' ? 'sent' : receipt.status === 'uncertain' ? 'uncertain' : 'send_failed',
+      reason: receipt.code,
+    })
+    this.audit({
+      stage: 'send',
+      eventId: event.id,
+      taskId: draft.task_id,
+      decision: `draft_${receipt.status}`,
+      reason: receipt.code,
+      detail: { target },
+      at: this.now(),
+    })
+    if (receipt.status === 'confirmed') {
+      setEventStatus(this.db, event.id, 'handled')
+      await this.deps.onTurnComplete?.({ event, text: draft.content, replied: true })
+      return { status: 'sent', reason: 'confirmed', eventId: event.id, receipt }
+    }
+    return {
+      status: receipt.status === 'uncertain' ? 'send_uncertain' : 'send_failed',
+      reason: receipt.code ?? receipt.status,
+      eventId: event.id,
+      receipt,
+    }
   }
 
   private buildTarget(e: ChannelEvent): SendTarget | undefined {

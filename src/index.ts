@@ -17,6 +17,8 @@ import { extractCandidates, worthRemembering, extractWithRefiner } from './agent
 import { createProfileStore } from './agent/profile.ts'
 import { buildInjection, wrapUntrusted } from './agent/context.ts'
 import { createVideoCache } from './media/content.ts'
+import { cleanupFrames } from './media/frames.ts'
+import { createProcessRunner } from './media/runner.ts'
 import { createRoutes, toServerRoutes, type Route } from './web/routes.ts'
 import { bootstrapChannels, type BootstrapResult } from './runtime/bootstrap.ts'
 import type { AgentHostCtx, AgentRunner } from './agent/dsh-agent.ts'
@@ -132,7 +134,7 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
       }
     },
   })
-  pipeline.resume()
+  // 启动恢复：只 requeue 但不执行等于没恢复，放到装配完成后由 resumeAndRun 跑
 
   const persona = createPersonaStore(db)
   const memory = createMemoryStore(db)
@@ -244,6 +246,7 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
     },
     capabilitiesProvider: () => capabilitiesRef,
     adminToken: () => process.env.DYBO_ADMIN_TOKEN || undefined,
+    sendDraft: (id) => pipeline.sendDraft(id),
     setEmergencyStop: (on) => {
       const next: DouyinConfig = { ...config, runtime: { ...config.runtime, emergencyStop: on } }
       if (!opts.config) {
@@ -301,6 +304,11 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
 
   const setAgent = (agent: AgentRunner) => {
     if (!agent.available) return
+    const mediaDir = join(opts.dshHome, 'plugins-data', 'dsh-aurabot-douyin', 'frames')
+    const runner = createProcessRunner({
+      command: config.media.ffmpegPath || 'ffmpeg',
+      timeoutMs: 60_000,
+    })
     const compose = createComposer({
       agent,
       buildInjection: (event) =>
@@ -313,7 +321,10 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
         }),
       channel: avatarProxy,
       tools,
-      framesDir: join(opts.dshHome, 'plugins-data', 'dsh-aurabot-douyin', 'frames'),
+      cache: videoCache,
+      // ASR 未注入转写函数时，音频一律标「不可用」，不让模型编
+      audio: { runner, dir: mediaDir },
+      framesDir: mediaDir,
       now: opts.now,
       onNote: (n) =>
         logAudit(db, {
@@ -384,6 +395,12 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
     rememberFrom,
     dispose: () => {
       bus.stop()
+      // 抽帧产物不清理会吃满磁盘；只删 24h 前的图片
+      try {
+        cleanupFrames(join(opts.dshHome, 'plugins-data', 'dsh-aurabot-douyin', 'frames'))
+      } catch {
+        /* 目录不存在就跳过 */
+      }
       try {
         db.close()
       } catch {
@@ -432,6 +449,10 @@ export function apply(ctx: PluginCtx): (() => void) | undefined {
       host: ctx as unknown as AgentHostCtx,
     })
     runtime.setBoot(boot)
+    // 恢复中断的任务并真正执行（幂等靠 op:<taskId> 的发送记录兜底）
+    void runtime.pipeline.resumeAndRun().then((r) => {
+      if (r.executed) ctx.logger?.info?.(`[dsh-aurabot-douyin] 恢复执行 ${r.executed} 个中断任务`)
+    })
 
     if (boot.blockers.length) {
       for (const b of boot.blockers) ctx.logger?.warn?.(`[dsh-aurabot-douyin] 通道阻塞：${b}`)

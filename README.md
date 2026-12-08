@@ -7,7 +7,7 @@
 > 人格版本化、BM25 长期记忆 + 规则/模型两段式抽取 + 人物档案、关系与情绪、
 > CDP 被动 WebSocket 监听、ffmpeg 执行器、媒体缓存、**10 个管理接口 + 单文件控制台**、
 > Linux 三模式 + Docker Compose。
-> **169 个测试全绿，`tsc --noEmit` 零错误。**
+> **182 个测试全绿，`tsc --noEmit` 零错误。**
 > 生产模式**不再装配 Mock**：没有 CDP 端点即判定通道不可用；Agent 缺失时任务停在 awaiting_agent，不伪造回复。
 > **Agent 已接进编排**（composer + 5 个工具），**五个 Watcher 已实现真实轮询并有持久游标**，控制台 11 页签，管理接口支持令牌鉴权。
 > 仍需真机：抖音页面选择器、Owner 通知字段、群结构、真实 ffmpeg、DSH 宿主、Linux 容器（见 [`docs/probes.md`](docs/probes.md)）。

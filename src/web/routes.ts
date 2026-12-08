@@ -27,7 +27,7 @@ export interface WebResponse {
 export interface Route {
   method: 'GET' | 'POST' | 'PUT' | 'DELETE'
   path: string
-  handler: (req: WebRequest) => WebResponse
+  handler: (req: WebRequest) => WebResponse | Promise<WebResponse>
 }
 
 export interface WebDeps {
@@ -44,6 +44,8 @@ export interface WebDeps {
   adminToken?: () => string | undefined
   /** 急停开关（真实生效：改配置里的 emergencyStop） */
   setEmergencyStop?: (on: boolean) => { ok: boolean; errors: Array<{ path: string; message: string }> }
+  /** 批准草稿后的真实发送（重新过闸门，不信任草稿生成时的判断） */
+  sendDraft?: (id: string) => Promise<{ status: string; reason: string }>
   now?: () => number
 }
 
@@ -193,7 +195,7 @@ export function createRoutes(deps: WebDeps): Route[] {
     {
       method: 'POST',
       path: '/api/douyin/drafts',
-      handler: (req) => {
+      handler: async (req) => {
         const body = req.body as { id?: string; action?: 'approve' | 'reject' | 'edit'; content?: string } | undefined
         if (!body?.id || !body.action) return bad('需要 id 与 action')
         const draft = getDraft(deps.db, body.id)
@@ -215,7 +217,12 @@ export function createRoutes(deps: WebDeps): Route[] {
           target.kind === 'dm' ? cfg.features.privateMessage.enabled : target.kind === 'group' ? cfg.features.group.enabled : true
         if (!featureOn) return bad('对应功能已关闭，拒绝批准')
         if (cfg.runtime.emergencyStop) return bad('全局急停中，拒绝批准')
-        return ok({ draft: updateDraft(deps.db, body.id, { status: 'approved' }) })
+
+        const approved = updateDraft(deps.db, body.id, { status: 'approved' })
+        if (!deps.sendDraft) return ok({ draft: approved, sent: false, note: '发送未接线' })
+
+        const res = await deps.sendDraft(body.id)
+        return ok({ draft: getDraft(deps.db, body.id) ?? approved, sent: res.status === 'sent', status: res.status, reason: res.reason })
       },
     },
     {
@@ -245,6 +252,36 @@ export function createRoutes(deps: WebDeps): Route[] {
             facts_json: undefined,
           })),
         })
+      },
+    },
+    {
+      method: 'POST',
+      path: '/api/douyin/contacts',
+      handler: (req) => {
+        if (!deps.setConfig) return { status: 501, body: { error: '配置写入未接线' } }
+        const body = req.body as
+          | { uid?: string; mode?: DouyinConfig['runtime']['mode']; autoReply?: boolean; relation?: 'trusted' | 'stranger' | 'owner'; mergeWindowMs?: number }
+          | undefined
+        if (!body?.uid) return bad('需要 uid')
+        const cfg = deps.getConfig()
+        const others = cfg.contacts.filter((c) => c.uid !== body.uid)
+        const next: DouyinConfig = {
+          ...cfg,
+          contacts: [
+            ...others,
+            {
+              uid: body.uid,
+              ...(body.mode ? { mode: body.mode } : {}),
+              ...(typeof body.autoReply === 'boolean' ? { autoReply: body.autoReply } : {}),
+              ...(body.relation ? { relation: body.relation } : {}),
+              ...(typeof body.mergeWindowMs === 'number' ? { mergeWindowMs: body.mergeWindowMs } : {}),
+            },
+          ],
+        }
+        const check = validateConfig(next)
+        if (!check.ok) return { status: 400, body: { errors: check.errors } }
+        const res = deps.setConfig(check.config)
+        return res.ok ? ok({ saved: true, contacts: check.config.contacts }) : { status: 400, body: { errors: res.errors } }
       },
     },
     {
@@ -381,7 +418,7 @@ export function createRoutes(deps: WebDeps): Route[] {
   // 统一鉴权：/console 与静态资源不拦（控制台自己会要求填 token），API 全拦
   return raw.map((r) => ({
     ...r,
-    handler: (req: WebRequest) => {
+    handler: async (req: WebRequest) => {
       if (!r.path.startsWith('/api/')) return r.handler(req)
       const denied = guard(req)
       return denied ?? r.handler(req)

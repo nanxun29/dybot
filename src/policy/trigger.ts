@@ -173,7 +173,9 @@ function decideDm(e: ChannelEvent, cfg: DouyinConfig, relation: string): Trigger
 }
 
 function decideGroup(e: ChannelEvent, cfg: DouyinConfig, relation: string, ctx: TriggerContext): TriggerResult {
-  const f = cfg.features.group
+  // 每个群可独立覆盖（whitelist/mentionOnly/mode 等），覆盖只能更保守
+  const override = e.groupId ? cfg.features.group.perGroup?.[e.groupId] : undefined
+  const f = override ? { ...cfg.features.group, ...override } : cfg.features.group
   const mode = resolveMode(cfg.runtime.mode, f.mode)
   if (!f.enabled) return deny('group', mode, 'feature_disabled')
   const gid = e.groupId

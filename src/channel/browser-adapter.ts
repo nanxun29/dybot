@@ -73,6 +73,8 @@ export interface BrowserChannelOptions {
   /** 抽帧执行器（真实环境传 spawn 版，测试传 stub） */
   frameRunner?: Runner
   framesDir?: string
+  /** 视频时长上限（0 = 不限）；超限直接拒绝，避免拖死 ffmpeg */
+  maxVideoDurationSeconds?: number
   now?: () => number
   cdpEndpoint?: string
 }
@@ -354,7 +356,7 @@ export function createBrowserChannel(opts: BrowserChannelOptions): BrowserChanne
       }
     },
 
-    async extractFrames({ workId, seconds, fps }): Promise<Frame[]> {
+    async extractFrames({ workId, seconds, fps, maxEdge }): Promise<Frame[]> {
       if (!opts.frameRunner) throw new NotSupportedError('未配置 ffmpeg 执行器')
       const meta = await this.getWork({ workId })
       const media = await this.fetchMedia({ workId })
@@ -363,6 +365,10 @@ export function createBrowserChannel(opts: BrowserChannelOptions): BrowserChanne
 
       const duration = meta.durationSeconds ?? media[0]?.durationSeconds ?? 0
       if (!duration) throw new NotSupportedError('无法获取视频时长（ffprobe 未就绪）')
+      const limit = opts.maxVideoDurationSeconds ?? 0
+      if (limit > 0 && duration > limit) {
+        throw new NotSupportedError(`视频时长 ${duration}s 超过上限 ${limit}s，拒绝抽帧`)
+      }
 
       const dir = opts.framesDir ?? '/tmp/dsh-douyin-frames'
       const pattern = `${dir}/${workId}_%04d.jpg`
@@ -372,13 +378,13 @@ export function createBrowserChannel(opts: BrowserChannelOptions): BrowserChanne
           source,
           times: seconds,
           dir,
-          maxEdge: undefined,
+          maxEdge,
           namePrefix: workId,
         })
         return frames.map((f) => ({ seconds: f.seconds, localPath: f.path, bytes: 0 }))
       }
 
-      const plan = planExtraction({ input: source, outputPattern: pattern, durationSeconds: duration, fps })
+      const plan = planExtraction({ input: source, outputPattern: pattern, durationSeconds: duration, fps, maxEdge })
       const { frames } = await extractFrames(opts.frameRunner, plan, pattern)
       return frames.map((f) => ({ seconds: f.seconds, localPath: f.path, bytes: 0 }))
     },

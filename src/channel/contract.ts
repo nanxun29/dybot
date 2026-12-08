@@ -94,7 +94,7 @@ export interface DouyinChannel {
   readThread(input: { workId: string; commentId: string }): Promise<CommentNode[]>
   getWork(input: { workId: string }): Promise<WorkMeta>
   fetchMedia(input: { workId: string }): Promise<MediaRef[]>
-  extractFrames(input: { workId: string; seconds?: number[]; fps?: number }): Promise<Frame[]>
+  extractFrames(input: { workId: string; seconds?: number[]; fps?: number; maxEdge?: number }): Promise<Frame[]>
 
   /** 会话与通知（Watcher 轮询的数据源：没有这些，轮询就是空转） */
   listConversations(input?: { limit?: number }): Promise<ConversationRow[]>

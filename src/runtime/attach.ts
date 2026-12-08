@@ -13,6 +13,7 @@ export interface AttachOptions {
   role: 'owner' | 'avatar'
   endpoint: string
   framesDir?: string
+  maxVideoDurationSeconds?: number
   frameRunner?: Runner
   /** 观察到的 WS 帧回调（默认只计数） */
   onFrame?: (frame: { url: string; direction: string; parsed: string; bytes: number }) => void
@@ -32,6 +33,7 @@ export async function attachBrowser(opts: AttachOptions): Promise<Attached> {
     role: opts.role,
     page,
     framesDir: opts.framesDir,
+    maxVideoDurationSeconds: opts.maxVideoDurationSeconds,
     frameRunner: opts.frameRunner,
   })
   const observer = new WsObserver(client, {

@@ -1,5 +1,5 @@
 import type { ChannelEvent, DeliveryDecision, RunMode, SendTarget } from '../types.ts'
-import type { DouyinConfig, TriggerCondition } from '../config/schema.ts'
+import type { DouyinConfig, TriggerCondition, TriggerRule } from '../config/schema.ts'
 import { resolveMode } from '../config/merge.ts'
 import { resolveRule, ruleStillEnabled } from './trigger.ts'
 
@@ -7,6 +7,10 @@ export interface DeliveryStats {
   sendsToday: number
   lastSendAt?: number
   duplicateOperation: boolean
+  /** 同一目标（会话/群/作品）最近一小时发送次数 */
+  sendsToTargetLastHour?: number
+  /** 同一目标最近一次发送时间 */
+  lastSendToTargetAt?: number
 }
 
 export interface DeliveryInput {
@@ -18,6 +22,8 @@ export interface DeliveryInput {
   mode: RunMode
   /** 命中的规则（作品类事件），用于发送前复检 */
   condition?: TriggerCondition
+  /** 规则本体：带 maxPerHour / cooldownMs 等频率限制 */
+  rule?: TriggerRule
   /** 该事件所属功能当前是否仍然开启（发送前现读） */
   featureEnabled: boolean
   now: number
@@ -54,6 +60,18 @@ export function gateDelivery(input: DeliveryInput): DeliveryDecision {
 
   // 幂等：同一操作已存在直接拒绝（上层返回既有回执）
   if (stats.duplicateOperation) return { allow: false, reason: 'duplicate_operation' }
+
+  // 规则级频率限制：配置里写了就必须生效，否则等于没有
+  if (input.rule) {
+    const maxPerHour = input.rule.maxPerHour ?? 0
+    if (maxPerHour > 0 && (stats.sendsToTargetLastHour ?? 0) >= maxPerHour) {
+      return { allow: false, reason: 'rule_hourly_limit' }
+    }
+    const cooldown = input.rule.cooldownMs ?? 0
+    if (cooldown > 0 && stats.lastSendToTargetAt !== undefined && now - stats.lastSendToTargetAt < cooldown) {
+      return { allow: false, reason: 'rule_cooldown' }
+    }
+  }
 
   if (cfg.policy.rateLimitEnabled) {
     if (stats.sendsToday >= cfg.runtime.limits.maxSendsPerDay) {

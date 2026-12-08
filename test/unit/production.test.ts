@@ -96,7 +96,7 @@ test('关闭长期记忆后：已有记忆也不再注入', () => {
   }
 })
 
-test('草稿持久化 + 批准前复检：功能关了就拒绝批准', () => {
+test('草稿持久化 + 批准前复检：功能关了就拒绝批准', async () => {
   const db = openDb(':memory:')
   const c = cfg()
   createDraft(db, {
@@ -108,16 +108,16 @@ test('草稿持久化 + 批准前复检：功能关了就拒绝批准', () => {
     now: 1000,
   })
   const routes = createRoutes({ db, getConfig: () => c, now: () => 2000 })
-  const list = routes.find((x) => x.path === '/api/douyin/drafts' && x.method === 'GET')!.handler({})
+  const list = await routes.find((x) => x.path === '/api/douyin/drafts' && x.method === 'GET')!.handler({})
   assert.equal((list.body as { items: unknown[] }).items.length, 1)
 
   const approve = routes.find((x) => x.path === '/api/douyin/drafts' && x.method === 'POST')!
   c.features.privateMessage.enabled = false
-  const rejected = approve.handler({ body: { id: (list.body as { items: Array<{ id: string }> }).items[0]!.id, action: 'approve' } })
+  const rejected = await approve.handler({ body: { id: (list.body as { items: Array<{ id: string }> }).items[0]!.id, action: 'approve' } })
   assert.equal(rejected.status, 400)
 
   c.features.privateMessage.enabled = true
-  const okRes = approve.handler({ body: { id: (list.body as { items: Array<{ id: string }> }).items[0]!.id, action: 'approve' } })
+  const okRes = await approve.handler({ body: { id: (list.body as { items: Array<{ id: string }> }).items[0]!.id, action: 'approve' } })
   assert.equal(okRes.status, 200)
   assert.equal((okRes.body as { draft: { status: string } }).draft.status, 'approved')
 })

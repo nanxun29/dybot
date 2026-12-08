@@ -31,8 +31,8 @@ function withRuntime(fn: (r: ReturnType<typeof createRuntime>, dir: string) => v
   }
 }
 
-test('运行时：20 个管理接口（控制台/草稿/联系人/群/作品/视频/系统/急停）+ 5 个感知器，且不泄漏真实发送', withRuntime(async (r) => {
-  assert.equal(r.routes.length, 20)
+test('运行时：21 个管理接口（控制台/草稿/联系人/群/作品/视频/系统/急停）+ 5 个感知器，且不泄漏真实发送', withRuntime(async (r) => {
+  assert.equal(r.routes.length, 21)
   assert.deepEqual(r.bus.ids, [
     'OwnerNotificationWatcher',
     'OwnerCreatorWatcher',
@@ -67,7 +67,7 @@ test('运行时：关闭长期记忆后，抽取与注入都不再工作', withR
 
 test('运行时：dashboard 反映真实状态（模式/记忆条数/待办任务）', withRuntime(async (r) => {
   r.rememberFrom({ text: '我叫小林', surface: 'dm', contactUid: '9009' })
-  const dash = r.routes.find((x) => x.path === '/api/douyin/dashboard')!.handler({})
+  const dash = await r.routes.find((x) => x.path === '/api/douyin/dashboard')!.handler({})
   const body = dash.body as Record<string, unknown>
   assert.equal(body.mode, 'auto')
   assert.equal(body.memoryItems, 1)

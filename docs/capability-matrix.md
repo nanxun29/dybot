@@ -52,7 +52,8 @@
 | 发私信 | full | `dy_douyin_dm_send` 精确定位 + 回读验证 | 写接口 + 回执 | P2 |
 | 连续消息合并 | full | 参考实现无 | debounce（默认 8s） | P1 |
 | 图片/表情/视频卡片 | partial | `dsh-douyin/sharepage.js` 可解析分享卡片；图片/表情需 DOM/帧解析 | 媒体管线 | P3 |
-| 语音 | partial | 浏览器侧无原生语音抓取（协议通道已移除） | 有音频才 ASR，否则标「听不到」 | P3 |
+| 语音 / ASR | **部分支持** | `media/audio.ts` 抽音轨已实现；**转写需注入函数**，未注入时明确报「听不到」 | P3 |
+| OCR | 部分支持 | 依赖视觉模型读画面文字，无独立 OCR 步骤 | P3 |
 | 人工接管 / 暂停 | full | DSH sessions + 本地标志 | 会话级 | P1 |
 
 ---

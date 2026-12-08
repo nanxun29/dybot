@@ -236,6 +236,34 @@ node --experimental-strip-types probes/ws-coverage.ts --endpoint http://127.0.0.
 抖音真实页面结构、Owner 通知字段、群 `conversationId` 稳定性、真实 ffmpeg、DSH 宿主工具回传、Linux 容器。
 这些不是"没写"，是"没有环境跑"——工具都在：`probe:shape`、`probe:coverage`、`probe:api`。
 
+## 本轮：把"写了没接"的洞补上
+
+| 洞 | 处理 | 测试 |
+|---|---|---|
+| 草稿批准后没人发 | `pipeline.sendDraft()`：重新过闸门 → 发送 → 更新草稿状态，独立 `draft:<id>` 幂等键 | 「批准后走真实发送」「急停时仍拒发」 |
+| 重启只 requeue 不执行 | `resumeAndRun()`：恢复后逐条执行，幂等靠 `op:<taskId>` 兜底 | 「恢复后真的发出去」「重复恢复不重发」 |
+| `video_cache` 从来没写入 | composer 抽帧后用「作品+时长+模型」写入，命中则跳过抽帧 | 「第二次不再抽帧」 |
+| 规则 `maxPerHour` / `cooldownMs` 不生效 | 闸门新增目标级计数与冷却检查 | 「超过小时上限被拦」 |
+| `perGroup` 存了不生效 | 群决策前合并群级覆盖（只能更保守） | 「关掉某个群不影响别的群」 |
+| 视频时长/分辨率上限没用 | `extractFrames` 接受 `maxEdge`，超时长直接拒绝 | 「超时长拒绝抽帧」 |
+| 帧文件不清理 | `cleanupFrames()`：只删过期图片，不碰别的文件 | 「只删过期图片」 |
+| 单联系人策略只在配置里 | 新增 `POST /contacts` 写 `config.contacts`（触发策略本来就在读） | 「关掉某联系人自动回复后事件被拒」 |
+| ASR 完全没有 | `media/audio.ts`：ffmpeg 抽音轨 + 可注入转写函数；**没有转写能力就明确说"听不到"** | 3 条音频测试 |
+
+## 本轮之后仍然缺的（不掩饰）
+
+| 项 | 状态 | 为什么 |
+|---|---|---|
+| 抖音真实页面结构 / Owner 通知字段 / 群 ID | 未验证 | 无登录态与可达网络（`douyin.com` 在本沙箱不可达） |
+| 真实 ffmpeg 抽帧 | 未验证 | 本机无 ffmpeg 二进制；执行器用 `node` 做过真实进程测试 |
+| 真实 ASR | **不支持** | 无转写提供方；代码路径已在，注入函数即可用 |
+| OCR 独立路径 | 部分 | 目前依赖视觉模型顺带读字，没有独立 OCR 步骤 |
+| 工具返回的帧模型能否看见 | 未验证 | 工具返回的是本地路径文本；除非宿主支持图像工具结果，否则"按需精读"看不到图 |
+| 主人作品自动发现 | **没写** | `userPosts` 接口在，但没接进 CreatorWatch；仍需手工把作品 ID 写进配置 |
+| DSH slots 面板 | 没写 | 只有 `/console` 独立页；slots 需要真实宿主才能验 |
+| 任务失败重试 | 没写 | 只对 `failed` 可重试（`uncertain` 必须人工），暂未实现 |
+| Linux 容器构建 | 未验证 | 本机 Docker daemon 未运行 |
+
 ## 状态汇总（截至本次记录）
 
 | 能力 | 状态 |

@@ -321,12 +321,12 @@ test('管理接口：配置令牌后无令牌被拒绝，带令牌通过', async
   const runtime = createRuntime({ dshHome: dir, config: cfgOf() })
   try {
     const caps = runtime.routes.find((r) => r.path === '/api/douyin/capabilities')!
-    assert.equal(caps.handler({}).status, 401)
-    assert.equal(caps.handler({ headers: { 'x-dybo-token': 'secret-1' } }).status, 200)
-    assert.equal(caps.handler({ query: { token: 'secret-1' } }).status, 200)
+    assert.equal((await caps.handler({})).status, 401)
+    assert.equal((await caps.handler({ headers: { 'x-dybo-token': 'secret-1' } })).status, 200)
+    assert.equal((await caps.handler({ query: { token: 'secret-1' } })).status, 200)
     // 控制台本身不拦（否则没法填令牌）
     const console_ = runtime.routes.find((r) => r.path === '/console')!
-    assert.equal(console_.handler({}).status, 200)
+    assert.equal((await console_.handler({})).status, 200)
   } finally {
     runtime.dispose()
     rmSync(dir, { recursive: true, force: true })
@@ -345,7 +345,7 @@ test('急停：接口改完立刻影响闸门', async () => {
   try {
     runtime.setAgent(fakeAgent('在的'))
     const stop = runtime.routes.find((r) => r.path === '/api/douyin/emergency-stop')!
-    const res = stop.handler({ body: { on: true } })
+    const res = await stop.handler({ body: { on: true } })
     assert.equal(res.status, 200)
     assert.equal(runtime.config.runtime.emergencyStop, true)
 

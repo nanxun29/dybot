@@ -428,3 +428,29 @@ export function listGroupMembers(db: Db, groupId: string): Array<{ uid: string; 
     .prepare('SELECT uid, name, role FROM group_members WHERE group_id = ? ORDER BY uid')
     .all(groupId) as unknown as Array<{ uid: string; name?: string; role?: string }>
 }
+
+/** 待执行任务（重启恢复用）：按创建顺序，避免打乱同一会话的先后 */
+export function listQueuedTasks(db: Db, limit = 100): Array<{ id: string; event_id: string; session_key: string; condition?: string; status: string }> {
+  return db
+    .prepare(
+      `SELECT id, event_id, session_key, condition, status FROM tasks
+       WHERE status = 'queued' ORDER BY created_at ASC LIMIT ?`,
+    )
+    .all(limit) as unknown as Array<{ id: string; event_id: string; session_key: string; condition?: string; status: string }>
+}
+
+/** 某个发送目标在时间窗内的发送次数（规则级频率限制用） */
+export function countSendsForTargetSince(db: Db, targetKey: string, since: number): number {
+  const row = db
+    .prepare("SELECT COUNT(*) AS c FROM sends WHERE at >= ? AND target_json LIKE ?")
+    .get(since, `%${targetKey}%`) as { c: number }
+  return Number(row.c)
+}
+
+/** 最近一次发往该目标的时间（冷却期用） */
+export function lastSendAtForTarget(db: Db, targetKey: string): number | undefined {
+  const row = db
+    .prepare('SELECT MAX(at) AS t FROM sends WHERE target_json LIKE ?')
+    .get(`%${targetKey}%`) as { t: number | null }
+  return row.t == null ? undefined : Number(row.t)
+}
