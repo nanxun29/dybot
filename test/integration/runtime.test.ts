@@ -59,6 +59,8 @@ test('运行时：人格 + 抽取 + 注入 + 记忆检索串起来', withRuntime
 }))
 
 test('运行时：关闭长期记忆后，抽取与注入都不再工作', withRuntime(async (r) => {
+  r.memory.remember({ scope: 'dm:9009', kind: 'fact', text: '小林', importance: 1 })
+  assert.match(r.buildPrompt({ text: '小林', surface: 'dm', contactUid: '9009' }), /你可能记得/)
   r.config.memory.enabled = false
   assert.equal(r.rememberFrom({ text: '我叫小林', surface: 'dm', contactUid: '9009' }), 0)
   const prompt = r.buildPrompt({ text: '小林', surface: 'dm', contactUid: '9009' })
@@ -80,3 +82,26 @@ test('运行时：Owner 通道在任何路径下都发不出去', withRuntime(as
     (e: Error & { code?: string }) => e.code === 'E_OWNER_READONLY',
   )
 }))
+
+
+test('运行时：磁盘配置保存立即更新运行模式，并在重启后恢复', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dy-config-live-'))
+  const r = createRuntime({ dshHome: dir })
+  try {
+    const next = structuredClone(r.config)
+    next.runtime.mode = 'draft'
+    const put = r.routes.find((x) => x.path === '/api/douyin/config' && x.method === 'PUT')!
+    assert.equal(put.handler({ body: next }).status, 200)
+    assert.equal(r.config.runtime.mode, 'draft')
+    const get = r.routes.find((x) => x.path === '/api/douyin/config' && x.method === 'GET')!
+    assert.equal((get.handler({}).body as typeof next).runtime.mode, 'draft')
+  } finally {
+    r.dispose()
+    try {
+      const reopened = createRuntime({ dshHome: dir })
+      try { assert.equal(reopened.config.runtime.mode, 'draft') } finally { reopened.dispose() }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+})
