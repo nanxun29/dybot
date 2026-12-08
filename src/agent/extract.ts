@@ -91,6 +91,30 @@ export function extractCandidates(text: string, max = 5): Candidate[] {
   return out
 }
 
+/**
+ * 规则层 + 模型层两段式抽取。
+ * 传了 refiner 就用它做二次判断（可异步），传不了就纯规则——
+ * 这样「没有模型」时功能仍在，只是召回低一些。
+ */
+export async function extractWithRefiner(
+  text: string,
+  refiner?: (text: string, base: Candidate[]) => Promise<Candidate[]> | Candidate[],
+  max = 5,
+): Promise<Candidate[]> {
+  const base = extractCandidates(text, max)
+  if (!refiner) return base
+  const extra = await refiner(text, base)
+  const merged: Candidate[] = []
+  const seen = new Set<string>()
+  for (const c of [...base, ...extra]) {
+    if (!c?.text || seen.has(c.text)) continue
+    seen.add(c.text)
+    merged.push(c)
+    if (merged.length >= max) break
+  }
+  return merged
+}
+
 /** 从候选里挑出适合写进人物档案的事实（偏好类不算画像事实） */
 export function profileFacts(candidates: Candidate[]): string[] {
   return candidates.filter((c) => c.kind === 'fact').map((c) => c.text)

@@ -3,6 +3,7 @@ import type { DouyinConfig } from '../config/schema.ts'
 import { validateConfig } from '../config/validate.ts'
 import { createMemoryStore } from '../agent/memory.ts'
 import { createPersonaStore, buildPersonaPrompt } from '../agent/persona.ts'
+import { renderConsole } from './panel.ts'
 
 /**
  * Web 管理接口（P5 起逐步补齐页面）。
@@ -17,6 +18,8 @@ export interface WebRequest {
 export interface WebResponse {
   status: number
   body: unknown
+  /** 非 JSON 响应（如控制台 HTML）时指定 */
+  contentType?: string
 }
 
 export interface Route {
@@ -159,6 +162,11 @@ export function createRoutes(deps: WebDeps): Route[] {
       method: 'GET',
       path: '/api/douyin/capabilities',
       handler: () => ok({ items: deps.capabilities ?? [] }),
+    },
+    {
+      method: 'GET',
+      path: '/console',
+      handler: () => ({ status: 200, body: renderConsole(), contentType: 'text/html; charset=utf-8' }),
     },
   ]
 }

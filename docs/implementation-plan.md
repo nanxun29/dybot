@@ -152,12 +152,14 @@ PR-6 起进入 P2 真实接入。**在 PR-5 全绿前不写任何抖音真实通
 |---|---|---|---|
 | PR-6 | CDP 客户端 + 被动 WS 监听（`Network.webSocket*`） | **已完成**（真实 Chrome 验证） | `src/channel/cdp/{client,ws-observer,ws-urls}.ts`、`probes/ws-cdp-probe.ts` |
 | PR-7 | 三种部署模式参数 + Docker Compose（一账号一容器） | **已完成**（未在 Linux 构建） | `src/channel/cdp/launch.ts`、`deploy/*` |
-| PR-8 | 双账号通道装配 + 五 watcher 骨架（Mock 可跑） | **已完成**（Mock 验证） | `src/runtime/watchers.ts`、`src/runtime/mention.ts` |
+| PR-8 | 五感知器骨架 + **真实浏览器通道**（读/写/状态/抽帧） | **已完成**（Mock 验证，待真机） | `src/runtime/watchers.ts`、`src/channel/browser-adapter.ts`、`src/channel/dom/*` |
 | PR-9 | **人格**：版本化存储、Prompt 构建、AI 身份声明、回滚 | **已完成**（Mock 验证） | `src/agent/persona.ts` |
 | PR-10 | **长期记忆**：BM25 检索、重要性、遗忘曲线、scope 隔离 | **已完成**（Mock 验证） | `src/agent/memory.ts` |
 | PR-11 | 记忆提取与人物档案（规则层） | **已完成**（Mock 验证）；LLM 二次判定待做 | `src/agent/extract.ts`、`src/agent/context.ts` |
 | PR-12 | 关系与情绪（可独立关闭） | **已完成**（Mock 验证） | `src/agent/relationship.ts` |
-| PR-13 | 记忆管理**接口**（搜索/列表/删除） | **已完成**（Mock 验证）；页面待做 | `src/web/routes.ts` |
+| PR-13 | 记忆管理接口 + **单文件控制台**（6 个页签） | **已完成**（Mock 验证） | `src/web/{routes,panel}.ts` |
+| PR-14 | 人物档案落库 + 两段式抽取 | **已完成**（Mock 验证） | `src/agent/{profile,extract}.ts` |
+| PR-15 | ffmpeg/ffprobe 真实执行器 | **已完成**（进程语义有测，缺二进制） | `src/media/runner.ts` |
 
 ### 人格与记忆的需求对照（不允许在通道开发中被遗忘）
 

@@ -2,14 +2,13 @@
 
 基于 DeepSeek Harness 的抖音 AI 社交分身：**双账号感知**（Owner 只读 + Avatar 执行）、独立人格、长期记忆、视频理解、可配置自动化。
 
-> **当前状态：P2 主体完成，等真实环境验证。**
-> 已完成：插件骨架、配置层、存储层、通道契约（Owner 只读）、三策略闸门、调度与编排、审计；
-> **五个感知器 + 事件总线**；**人格版本化**、**BM25 长期记忆（含自动抽取、关系、情绪）**；
-> **CDP 被动 WebSocket 监听（真实 Chrome 验证）**；**三种部署模式 + Docker Compose**；
-> **媒体抽帧计划 + 多模态内容组装 + 作品缓存**；**9 个 Web 管理 API**。
-> **113 个测试全绿，`tsc --noEmit` 零错误。**
-> 未验证（环境阻塞）：Linux 容器构建、真实 ffmpeg、抖音真实帧/页面结构、Owner 通知字段、DSH 多模态字段。
-> 逐项证据见 [`docs/probes.md`](docs/probes.md)。
+> **当前状态：P2 代码完成，等真机验证。**
+> 已实现：双账号事件总线 + 五感知器、**真实浏览器通道**（读评论/楼中楼/作品/媒体、发送并回读校验）、
+> 人格版本化、BM25 长期记忆 + 规则/模型两段式抽取 + 人物档案、关系与情绪、
+> CDP 被动 WebSocket 监听、ffmpeg 执行器、媒体缓存、**10 个管理接口 + 单文件控制台**、
+> Linux 三模式 + Docker Compose。
+> **132 个测试全绿，`tsc --noEmit` 零错误。**
+> 仍需真机：抖音页面选择器、Owner 通知字段、群结构、真实 ffmpeg、Linux 容器（见 [`docs/probes.md`](docs/probes.md)）。
 
 ## 权威文档
 
@@ -41,6 +40,8 @@ npm run probe:env       # 环境基线（ffmpeg/docker/浏览器）
 npm run probe:ws        # 用真实 Chrome 验证 CDP 被动监听
 npm run probe:coverage  # 连已登录浏览器，统计各端点的 WS 帧（需 --endpoint/--seconds）
 npm run probe:shape     # 导出通知/评论/群列表结构（--preset notify|comments|groups|login）
+
+# 起来之后，控制台在 /console（DSH 挂载后即 <host>/console）
 ```
 
 测试不需要 DSH 宿主，也不需要登录抖音——编排层对通道只有接口依赖，用 `MockChannel` 驱动。
@@ -52,14 +53,16 @@ src/
 ├── types.ts              事件/账号/回执的唯一词汇表（receivedBy ≠ sendAs）
 ├── agent/                persona · memory(BM25/遗忘/scope) · extract · relationship(关系+情绪) · context(注入)
 ├── channel/cdp/          CDP 客户端 · 被动 WS 监听 · URL 分类 · 启动计划
-├── media/                抽帧计划 · 多模态内容 · 作品缓存
+├── media/                抽帧计划 · 进程执行器 · 多模态内容 · 作品缓存
 ├── config/               schema · 校验（10 条规则）· 保守合并 · 读写
 ├── core/dedupe.ts        四级去重键 + 字段补全（只填空不覆盖）
 ├── store/                SQLite 迁移 + 事件/任务/发送/审计仓储
-├── channel/              通道契约 · Owner 只读 · Mock 适配器
+├── channel/              通道契约 · Owner 只读 · Mock · **browser-adapter(CDP+DOM)**
+├── channel/dom/          选择器（唯一允许出现 CSS 的地方）· 页面脚本
 ├── policy/               trigger（能否入队）· reply（到哪一步）· delivery（能否发）
 ├── runtime/              session-key · scheduler · pipeline · watchers(五感知器) · mention
-├── web/routes.ts         9 个管理 API（纯 handler，易测）
+├── web/routes.ts         10 个管理接口（纯 handler）
+├── web/panel.ts          单文件控制台（6 页签，零构建）
 └── index.ts              DSH 插件入口（装配 + 路由注册 + Prompt 变量）
 ```
 

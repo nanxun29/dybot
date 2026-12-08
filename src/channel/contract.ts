@@ -4,7 +4,7 @@ export interface ChannelStatus {
   role: AccountRole
   loggedIn: boolean
   browser: 'up' | 'down' | 'unknown'
-  transport: 'local-cdp' | 'ssh-exec' | 'mock'
+  transport: 'local-cdp' | 'ssh-exec' | 'remote-cdp' | 'mock'
   passiveListening: boolean
   /** 当前事件来源（被动监听失效时会降级） */
   eventSource: EventSource

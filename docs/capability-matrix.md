@@ -45,7 +45,7 @@
 
 | 能力 | 状态 | 证据 / 限制 | 做法 | 期 |
 |---|---|---|---|---|
-| 收私信（会话发现） | full | `dy_douyin_dm_list` 只读 `/chat` | 读接口 | P2 |
+| 收私信（会话发现） | **已实现（待真机）** | `readChatRowsScript` 解析会话行；会话 ID 需真机核验 | `src/channel/dom/scripts.ts` | P2 |
 | 读历史 | full | `dy_douyin_dm_read`（≤50 条/次） | 读 + 落库 | P2 |
 | 被动 WS 监听 | **已实现 + 真实环境验证（机制）** | CDP `Network.webSocket*` 四个事件在真实 Chrome 158 上双向拿到帧；见 probes §2 | `src/channel/cdp/ws-observer.ts` | P2 ✅ |
 | 轮询级兜底 | 部分支持 | `dm_watch` 3s + 两轮确认 → 3–6s 延迟，仅预览；**不得称为实时推送** | 降级路径，UI 显示 source=poll | P2 |
@@ -61,7 +61,7 @@
 
 | 能力 | 状态 | 证据 / 限制 | 做法 | 期 |
 |---|---|---|---|---|
-| 群结构探针 | **unverified** (V11) | 参考实现依赖协议 threadId，本方案只能靠页面结构，风险更高 | 先实测：群会话 ID、成员列表、@ 表达 | P2 |
+| 群结构探针 | **工具已就绪，待真机** | `readChatRowsScript` + `probes/page-shape.ts --preset groups`；结构未验证 | 先实测再定映射 | P2 |
 | 群聊监听 | **已实现（骨架）+ Mock 验证** | 五个 watcher 已接入总线；真实群结构仍未验（V11） | `src/runtime/watchers.ts` | P2 ✅ |
 | 独立群 Session | full | 设计项 | `dy:{avatar}:group:{gid}` | P1 |
 | 群成员身份识别 | partial | 需群成员列表接口/DOM | 缓存成员表 + 角色 | P5 |
@@ -92,11 +92,11 @@
 
 | 能力 | 状态 | 限制 | 期 |
 |---|---|---|---|
-| 读评论列表 | full | 页内接口优先，DOM 兜底 | P2 |
+| 读评论列表 | **已实现（待真机）** | DOM 脚本多级选择器兜底；解析失败抛错而非返回空 | P2 |
 | 楼中楼 | partial | DOM 最多展开 20 条；接口需 `/comment/list/reply/`（V14） | P2 |
 | @ 提及解析 | unverified (V14) | 需确认 `text_extra` | P4 |
-| 回复评论 | partial | 仅 1 小时内（`E_STALE`）+ 须在热门排序可定位 | P2 |
-| 回复后回读验证 | full | `verified` 字段 | P2 |
+| 回复评论 | **已实现（待真机）** | 聚焦→CDP 原生输入→点击→回读校验；回读不到记 `uncertain` 不重发 | P2 |
+| 回复后回读验证 | **已实现 + Mock 验证** | `submitAndVerifyScript` 回读正文；`verified=false` → uncertain | P2 ✅ |
 | 删除自己评论 | full | 需 confirm，仅 Owner 工具 | P4 |
 | 他人作品下评论 | partial | 技术可行，风险高 | 默认关，`ownerRequestedOnly` |
 
@@ -146,14 +146,14 @@
 | 人格定义与版本 | **已实现 + Mock 验证** | 版本递增、active 唯一、可回滚；Prompt 强制 AI 身份声明（`src/agent/persona.ts`） | P2 ✅ |
 | 人格 Prompt 注入 | **已实现** | DSH `systemPrompt.variable('aurabot_douyin_persona')` 已接线；真实宿主注入待验 | P2 |
 | 跨会话一致 | 已实现 | 人格存库按 id 取 active，所有 Session 共用一份 | P2 ✅ |
-| 联系人档案 | 部分支持 | 表 `contact_profile` 已建，抽取逻辑在 PR-11 | P2 |
+| 联系人档案 | **已实现 + Mock 验证** | `profile.upsert()` 合并事实；`rememberFrom` 自动落档 | `src/agent/profile.ts` | P2 ✅ |
 | 长期记忆写入/检索 | **已实现 + Mock 验证** | 纯 JS BM25 + 重要性加权 + 指数遗忘，无向量库（`src/agent/memory.ts`） | P2 ✅ |
 | 重要性/时间衰减 | **已实现 + Mock 验证** | `bm25 × (0.5+importance) × 0.5^(age/halfLife)`，半衰期可配 | P2 ✅ |
 | 联系人隔离 | **已实现 + Mock 验证** | `readableScopes()` 覆盖私信/群/公开/主人四类，检索层强制 | P2 ✅ |
 | 群记忆与私信记忆隔离 | **已实现 + Mock 验证** | `group:<gid>` 与 `dm:<uid>` 互不可见 | P2 ✅ |
 | 长期记忆自动提取 | 尚未验证 | PR-11 未做（当前只能显式 `remember`） | P2/P4 |
 | 关系记忆 / 情绪衰减 | 尚未验证 | PR-12，可选模块、默认关 | P5 |
-| 记忆编辑/删除/来源追踪 | 部分支持 | 仓储已支持 forget/get/list；UI 在 PR-13 | P5 |
+| 记忆编辑/删除/来源追踪 | **已实现**（仓储 + 控制台删除） | 搜索/列表/删除均可用；批量编辑待做 | P2 ✅ |
 | 记忆自动抽取（规则层） | **已实现 + Mock 验证** | `extractCandidates()` 7 条规则 + `worthRemembering()` 过滤；LLM 二次判定未接 | P2 ✅ |
 | 关系记忆（affinity + 衰减） | **已实现 + Mock 验证** | 关闭即 no-op，不留暗桩；长期不互动回归 0.5 | P2 ✅ |
 | 情绪（nudge + 衰减） | **已实现 + Mock 验证** | 半衰期可配；`describe()` 关闭时返回空串 | P2 ✅ |
@@ -182,7 +182,7 @@
 
 | 页面 | 期 | 依赖 |
 |---|---|---|
-| Dashboard（含双账号状态） | **已实现（API）+ Mock 验证** | 事件/忽略/任务/发送/记忆/人格版本均来自真实查询 | P2 ✅ |
+| Dashboard（含双账号状态） | **已实现（API + 控制台页）+ Mock 验证** | 七个指标全部来自真实查询；`/console` 单文件页 | P2 ✅ |
 | Automation Settings | **已实现（GET/PUT）+ Mock 验证** | PUT 走同一套 `validateConfig`，非法配置 400 且不落盘 | P2 ✅ |
 | Inbox（含忽略原因） | **已实现（API）+ Mock 验证** | 每条事件带 audit 链，可回答「为什么忽略」 | P2 ✅ |
 | Contacts | P2 | `contact` |
