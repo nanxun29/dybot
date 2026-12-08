@@ -118,7 +118,7 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
       groupId: input.groupId,
       isOwnerContact: input.isOwnerContact,
     })
-    const recalled = input.text
+    const recalled = config.memory.enabled && input.text
       ? memory.recall({
           query: input.text,
           scopes,
@@ -168,12 +168,15 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
     db,
     getConfig: () => config,
     setConfig: (next) => {
-      if (!opts.config) saveConfig(configPath, next)
-      else Object.assign(config, next)
+      if (!opts.config) {
+        const saved = saveConfig(configPath, next)
+        if (!saved.ok) return { ok: false, errors: saved.errors }
+      }
+      Object.assign(config, next)
       return { ok: true, errors: [] }
     },
     capabilities: [
-      { id: 'dm.read', support: '已实现' },
+      { id: 'dm.read', support: '尚未验证', reason: '当前插件入口仅装配 Mock 通道' },
       { id: 'ws.passive', support: '真实环境验证（机制）' },
       { id: 'comment.read', support: '尚未验证' },
       { id: 'mention.owner', support: '尚未验证' },
