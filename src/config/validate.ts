@@ -1,5 +1,5 @@
 import type { DouyinConfig } from './schema.ts'
-import { HARD_LIMITS, SCHEMA_VERSION } from './schema.ts'
+import { HARD_LIMITS, SCHEMA_VERSION, TRIGGER_CONDITIONS } from './schema.ts'
 import { clampLimits } from './merge.ts'
 
 export interface ValidationIssue {
@@ -58,8 +58,6 @@ export function validateConfig(input: DouyinConfig): ValidationResult {
   const featureChecks: Array<[string, string]> = [
     ['features.privateMessage.mode', config.features.privateMessage.mode],
     ['features.group.mode', config.features.group.mode],
-    ['features.mention.mode', config.features.mention.mode],
-    ['features.commentReply.mode', config.features.commentReply.mode],
     ['features.creatorWatch.mode', config.features.creatorWatch.mode],
     ['features.otherWorks.mode', config.features.otherWorks.mode],
   ]
@@ -67,6 +65,32 @@ export function validateConfig(input: DouyinConfig): ValidationResult {
     if (!FEATURE_MODES.has(value)) err(path, `非法模式 ${value}`)
   }
   if (!MEDIA_STRATEGIES.has(config.media.strategy)) err('media.strategy', `非法值 ${config.media.strategy}`)
+
+  // R1b 触发矩阵：每个条件都要有规则，且枚举合法
+  const RULE_MEDIA = new Set(['inherit', 'disabled', 'metadata', 'keyframes', 'detailed'])
+  const RULE_MEMORY = new Set(['inherit', 'off', 'contact', 'public'])
+  for (const scope of ['ownerWorks', 'otherWorks'] as const) {
+    const matrix = config.features.triggers[scope]
+    for (const condition of TRIGGER_CONDITIONS) {
+      const rule = matrix[condition]
+      const path = `features.triggers.${scope}.${condition}`
+      if (!rule) {
+        err(path, '缺少规则')
+        continue
+      }
+      if (!FEATURE_MODES.has(rule.mode)) err(`${path}.mode`, `非法模式 ${rule.mode}`)
+      if (!RULE_MEDIA.has(rule.mediaPolicy)) err(`${path}.mediaPolicy`, `非法值 ${rule.mediaPolicy}`)
+      if (!RULE_MEMORY.has(rule.memoryPolicy)) err(`${path}.memoryPolicy`, `非法值 ${rule.memoryPolicy}`)
+      if (rule.maxPerHour < 0) err(`${path}.maxPerHour`, '不能为负')
+      if (rule.cooldownMs < 0) err(`${path}.cooldownMs`, '不能为负')
+      if (rule.commentMaxAgeHours < 0) err(`${path}.commentMaxAgeHours`, '不能为负')
+    }
+  }
+
+  // R1c 非公开接口：写操作永远不得用于发送链路
+  if (config.channel.unofficialApi.writes && !config.channel.unofficialApi.enabled) {
+    err('channel.unofficialApi.writes', '启用写入前必须先启用 unofficialApi.enabled')
+  }
   if (!ASR_PROVIDERS.has(config.media.asrProvider)) err('media.asrProvider', `非法值 ${config.media.asrProvider}`)
   if (!CW_TRIGGERS.has(config.features.creatorWatch.trigger)) {
     err('features.creatorWatch.trigger', `非法值 ${config.features.creatorWatch.trigger}`)

@@ -100,6 +100,10 @@ export function completeEvent(existing: ChannelEvent, incoming: ChannelEvent): {
       filled.push(String(field))
     }
   }
+  if (!existing.mentionedUserIds?.length && incoming.mentionedUserIds?.length) {
+    merged.mentionedUserIds = incoming.mentionedUserIds
+    filled.push('mentionedUserIds')
+  }
   // 可信度只升不降；来源更精确（notify-ids / page-query）时升级
   if (existing.confidence === 'low' && incoming.confidence === 'high') {
     merged.confidence = 'high'

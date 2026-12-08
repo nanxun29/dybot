@@ -27,6 +27,7 @@ function rowToEvent(row: Row): ChannelEvent {
     conversationId: (row.conversation_id as string) ?? undefined,
     seq: (row.seq as string) ?? undefined,
     text: (row.text as string) ?? undefined,
+    mentionedUserIds: row.mentioned_json ? (JSON.parse(String(row.mentioned_json)) as string[]) : undefined,
     source: row.source as ChannelEvent['source'],
     confidence: row.confidence as ChannelEvent['confidence'],
     locator: (row.locator as string) ?? undefined,
@@ -73,7 +74,8 @@ export function appendEvent(db: Db, incoming: ChannelEvent): AppendResult {
         `UPDATE events SET
            actor_id = ?, actor_relation = ?, actor_name = ?, work_id = ?, work_author_id = ?,
            thread_id = ?, comment_id = ?, parent_comment_id = ?, reply_target_id = ?, group_id = ?,
-           conversation_id = ?, seq = ?, text = ?, confidence = ?, locator = ?
+           conversation_id = ?, seq = ?, text = ?, confidence = ?, locator = ?,
+           mentioned_json = COALESCE(mentioned_json, ?)
          WHERE id = ?`,
       ).run(
         n(merged.actorId),
@@ -91,6 +93,7 @@ export function appendEvent(db: Db, incoming: ChannelEvent): AppendResult {
         n(merged.text),
         merged.confidence,
         n(merged.locator),
+        merged.mentionedUserIds ? JSON.stringify(merged.mentionedUserIds) : null,
         merged.id,
       )
     }
@@ -103,8 +106,8 @@ export function appendEvent(db: Db, incoming: ChannelEvent): AppendResult {
     `INSERT INTO events (
        id, type, at, received_by, send_as, actor_id, actor_relation, actor_name,
        work_id, work_author_id, thread_id, comment_id, parent_comment_id, reply_target_id,
-       group_id, conversation_id, seq, text, source, confidence, locator, status
-     ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'new')`,
+       group_id, conversation_id, seq, text, source, confidence, locator, mentioned_json, status
+     ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'new')`,
   ).run(
     incoming.id,
     incoming.type,
@@ -127,6 +130,7 @@ export function appendEvent(db: Db, incoming: ChannelEvent): AppendResult {
     incoming.source,
     incoming.confidence,
     n(incoming.locator),
+    incoming.mentionedUserIds ? JSON.stringify(incoming.mentionedUserIds) : null,
   )
   const insKey = db.prepare('INSERT OR IGNORE INTO event_keys (key, event_id) VALUES (?, ?)')
   for (const key of keys) insKey.run(key, incoming.id)
@@ -146,6 +150,7 @@ export interface TaskRow {
   created_at: number
   updated_at: number
   reason?: string
+  condition?: string
 }
 
 export interface CreateTaskInput {
@@ -156,6 +161,8 @@ export interface CreateTaskInput {
   priority?: number
   replyTargetId?: string
   reason?: string
+  /** 命中的触发条件（用于发送前复检规则是否还开着） */
+  condition?: string
   now?: number
 }
 
@@ -180,11 +187,12 @@ export function createTask(db: Db, input: CreateTaskInput): { task: TaskRow; isN
     created_at: now,
     updated_at: now,
     reason: input.reason,
+    condition: input.condition,
   }
   db.prepare(
     `INSERT INTO tasks (id, event_id, session_key, intent, mode, status, priority, attempts,
-                        idempotency_key, created_at, updated_at, reason)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+                        idempotency_key, created_at, updated_at, reason, condition)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
   ).run(
     task.id,
     task.event_id,
@@ -198,6 +206,7 @@ export function createTask(db: Db, input: CreateTaskInput): { task: TaskRow; isN
     task.created_at,
     task.updated_at,
     n(task.reason),
+    input.condition ?? null,
   )
   return { task, isNew: true }
 }
@@ -311,3 +320,84 @@ export function getEvent(db: Db, eventId: string): ChannelEvent | undefined {
 }
 
 export type { SendStatus }
+
+
+export interface DraftRow {
+  id: string
+  task_id?: string
+  event_id?: string
+  session_key?: string
+  target_json: string
+  content: string
+  status: string
+  edited: number
+  created_at: number
+  updated_at: number
+  reason?: string
+}
+
+export function createDraft(
+  db: Db,
+  input: { taskId: string; eventId: string; sessionKey: string; target: unknown; content: string; reason?: string; now?: number },
+): DraftRow {
+  const now = input.now ?? Date.now()
+  const existing = db.prepare('SELECT * FROM drafts WHERE task_id = ?').get(input.taskId) as unknown as DraftRow | undefined
+  if (existing) return existing
+  const row: DraftRow = {
+    id: randomUUID(),
+    task_id: input.taskId,
+    event_id: input.eventId,
+    session_key: input.sessionKey,
+    target_json: JSON.stringify(input.target ?? null),
+    content: input.content,
+    status: 'pending',
+    edited: 0,
+    created_at: now,
+    updated_at: now,
+    reason: input.reason,
+  }
+  db.prepare(
+    `INSERT INTO drafts (id, task_id, event_id, session_key, target_json, content, status, edited, created_at, updated_at, reason)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+  ).run(row.id, row.task_id!, row.event_id!, row.session_key!, row.target_json, row.content, row.status, 0, now, now, row.reason ?? null)
+  return row
+}
+
+export function listDrafts(db: Db, status = 'pending', limit = 50): DraftRow[] {
+  return db.prepare('SELECT * FROM drafts WHERE status = ? ORDER BY created_at DESC LIMIT ?').all(status, limit) as unknown as DraftRow[]
+}
+
+export function getDraft(db: Db, id: string): DraftRow | undefined {
+  return db.prepare('SELECT * FROM drafts WHERE id = ?').get(id) as unknown as DraftRow | undefined
+}
+
+export function updateDraft(db: Db, id: string, patch: { content?: string; status?: string; reason?: string }, now = Date.now()): DraftRow | undefined {
+  const cur = getDraft(db, id)
+  if (!cur) return undefined
+  const content = patch.content ?? cur.content
+  const status = patch.status ?? cur.status
+  db.prepare('UPDATE drafts SET content = ?, status = ?, edited = edited + ?, updated_at = ?, reason = ? WHERE id = ?').run(
+    content,
+    status,
+    patch.content !== undefined && patch.content !== cur.content ? 1 : 0,
+    now,
+    patch.reason ?? cur.reason ?? null,
+    id,
+  )
+  return getDraft(db, id)
+}
+
+/** 发送前先落一条 pending，崩溃后据此判定 uncertain，避免重复发送 */
+export function beginSend(db: Db, input: { operationId: string; eventId?: string; taskId?: string; target: unknown; at: number }): void {
+  db.prepare(
+    `INSERT INTO sends (operation_id, event_id, task_id, target_json, status, at)
+     VALUES (?,?,?,?, 'pending', ?)
+     ON CONFLICT(operation_id) DO NOTHING`,
+  ).run(input.operationId, n(input.eventId), n(input.taskId), JSON.stringify(input.target ?? null), input.at)
+}
+
+/** 启动时把卡在 pending 的发送标记为 uncertain（不自动重发） */
+export function settlePendingSends(db: Db, now = Date.now()): number {
+  const res = db.prepare("UPDATE sends SET status = 'uncertain', code = 'E_CRASHED_BEFORE_RECEIPT', at = ? WHERE status = 'pending'").run(now)
+  return Number(res.changes ?? 0)
+}

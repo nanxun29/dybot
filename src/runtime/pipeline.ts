@@ -1,6 +1,6 @@
 import type { Db } from '../store/db.ts'
 import type { ChannelEvent, Outbound, SendReceipt, SendTarget } from '../types.ts'
-import type { DouyinConfig } from '../config/schema.ts'
+import type { DouyinConfig, TriggerCondition } from '../config/schema.ts'
 import type { DouyinChannel } from '../channel/contract.ts'
 import { primaryKey } from '../core/dedupe.ts'
 import { relationOf } from '../config/merge.ts'
@@ -11,6 +11,9 @@ import { sessionKeyFor } from './session-key.ts'
 import { Scheduler } from './scheduler.ts'
 import {
   appendEvent,
+  beginSend,
+  createDraft,
+  settlePendingSends,
   countSendsSince,
   createTask,
   getEvent,
@@ -55,6 +58,8 @@ export interface PipelineDeps {
   compose?: (event: ChannelEvent, cfg: DouyinConfig) => Promise<string | undefined> | string | undefined
   /** 内容是否敏感（隐私/商务/争议），默认不敏感 */
   isSensitive?: (event: ChannelEvent) => boolean
+  /** 一轮处理结束后的钩子：记忆提取、档案/关系/情绪更新都挂这里 */
+  onTurnComplete?: (input: { event: ChannelEvent; text: string; replied: boolean }) => void | Promise<void>
 }
 
 const startOfDay = (now: number): number => {
@@ -79,6 +84,10 @@ export class Pipeline {
   /** 进程启动时调用：把中断的任务重新排队 */
   resume(): number {
     const n = recoverTasks(this.db, this.now())
+    const settled = settlePendingSends(this.db, this.now())
+    if (settled > 0) {
+      this.audit({ stage: 'recovery', decision: 'uncertain', reason: `${settled} 条发送在崩溃前未拿到回执，标记 uncertain（不自动重发）`, at: this.now() })
+    }
     if (n > 0) {
       this.audit({ stage: 'recovery', decision: 'requeue', reason: `${n} 个任务从 running 恢复到 queued`, at: this.now() })
     }
@@ -122,6 +131,7 @@ export class Pipeline {
       conversationId: input.conversationId,
       seq: input.seq,
       text: input.text,
+      mentionedUserIds: input.mentionedUserIds,
       media: input.media,
       source: input.source ?? 'ws',
       // 公开评论类默认低可信，除非上游给了定位依据
@@ -173,6 +183,7 @@ export class Pipeline {
       intent: trigger.intent,
       mode: trigger.mode,
       replyTargetId: stored.replyTargetId ?? stored.commentId,
+      condition: trigger.condition,
       now: this.now(),
     })
 
@@ -189,11 +200,11 @@ export class Pipeline {
       at: this.now(),
     })
 
-    return this.scheduler.run(sessionKey, () => this.execute(task.id, stored.id))
+    return this.scheduler.run(sessionKey, () => this.execute(task.id, stored.id, sessionKey, trigger.condition))
   }
 
   /** 执行一个任务：回复决策 → 闸门 → 发送 */
-  private async execute(taskId: string, eventId: string): Promise<PipelineResult> {
+  private async execute(taskId: string, eventId: string, sessionKey: string, condition?: TriggerCondition): Promise<PipelineResult> {
     const cfg = this.deps.getConfig()
     const stored = this.requireEvent(eventId)
 
@@ -204,7 +215,7 @@ export class Pipeline {
       return { status: 'awaiting_agent', reason: 'composer_not_ready', eventId, taskId }
     }
 
-    const mode = featureModeOf(cfg, stored)
+    const mode = featureModeOf(cfg, stored, condition)
     const sensitive = this.deps.isSensitive?.(stored) ?? false
     const reply = decideReply(
       {
@@ -222,6 +233,17 @@ export class Pipeline {
       return { status: 'dropped', reason: reply.reason, eventId, taskId }
     }
     if (reply.action === 'draft' || reply.action === 'approval') {
+      const target = this.buildTarget(stored)
+      // 草稿必须持久化：只记状态不给内容，等于没有审核能力
+      createDraft(this.db, {
+        taskId,
+        eventId,
+        sessionKey,
+        target,
+        content: text,
+        reason: reply.reason,
+        now: this.now(),
+      })
       setTaskStatus(this.db, taskId, reply.action, reply.reason, this.now())
       return { status: 'awaiting_agent', reason: reply.reason, eventId, taskId }
     }
@@ -242,7 +264,8 @@ export class Pipeline {
       sendAs: stored.sendAs,
       target,
       mode,
-      featureEnabled: isFeatureStillEnabled(cfg, stored),
+      featureEnabled: isFeatureStillEnabled(cfg, stored, condition),
+      condition,
       now,
       stats: {
         sendsToday: countSendsSince(this.db, startOfDay(now)),
@@ -258,6 +281,8 @@ export class Pipeline {
     }
 
     setTaskStatus(this.db, taskId, 'running', undefined, now)
+    // 先记 pending 再发：崩溃/断网后据此判定 uncertain，避免重复发送
+    beginSend(this.db, { operationId, eventId, taskId, target, at: now })
     let receipt: SendReceipt
     try {
       const outbound: Outbound = { target, content: text }
@@ -281,6 +306,7 @@ export class Pipeline {
     if (receipt.status === 'confirmed') {
       setTaskStatus(this.db, taskId, 'sent', undefined, this.now())
       setEventStatus(this.db, eventId, 'handled')
+      await this.deps.onTurnComplete?.({ event: stored, text, replied: true })
       return { status: 'sent', reason: 'confirmed', eventId, taskId, receipt }
     }
 

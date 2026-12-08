@@ -88,6 +88,7 @@ test('图集作品没有 video：返回空媒体列表，而不是伪造视频�
 test('发送评论：聚焦→输入→提交→回读，确认才算 confirmed', async () => {
   const { page, typed } = fakePage({
     responses: [
+      { ok: true, visible: true }, // 目标评论可见
       { ok: true, tag: 'DIV' }, // focus
       { ok: true, verified: true }, // submit + verify
     ],
@@ -102,7 +103,7 @@ test('发送评论：聚焦→输入→提交→回读，确认才算 confirmed'
 })
 
 test('回读不到自己的话 → uncertain，绝不自动重发', async () => {
-  const { page } = fakePage({ responses: [{ ok: true }, { ok: true, verified: false }] })
+  const { page } = fakePage({ responses: [{ ok: true, hit: true }, { ok: true, tag: 'DIV' }, { ok: true, verified: false }] })
   const ch = createBrowserChannel({ role: 'avatar', page, api: noApi })
   const receipt = await ch.send({ target: { kind: 'dm', conversationId: 'conv1' }, content: '在吗' }, 'op-2')
   assert.equal(receipt.status, 'uncertain')
@@ -110,11 +111,20 @@ test('回读不到自己的话 → uncertain，绝不自动重发', async () => 
 })
 
 test('找不到输入框 → failed，带明确错误码', async () => {
-  const { page } = fakePage({ responses: [{ ok: false, reason: 'input_not_found' }] })
+  const { page } = fakePage({ responses: [{ ok: true, hit: true }, { ok: false, reason: 'input_not_found' }] })
   const ch = createBrowserChannel({ role: 'avatar', page, api: noApi })
-  const receipt = await ch.send({ target: { kind: 'dm', conversationId: 'c' }, content: 'x' }, 'op-3')
+  const receipt = await ch.send({ target: { kind: 'dm', conversationId: 'conv1' }, content: 'x' }, 'op-3')
   assert.equal(receipt.status, 'failed')
   assert.match(String(receipt.code), /INPUT_NOT_FOUND/)
+})
+
+test('目标会话找不到 → 拒发，不带病发送', async () => {
+  const { page, typed } = fakePage({ responses: [{ ok: true, hit: false }] })
+  const ch = createBrowserChannel({ role: 'avatar', page, api: noApi })
+  const receipt = await ch.send({ target: { kind: 'dm', conversationId: 'missing' }, content: 'hi' }, 'op-t')
+  assert.equal(receipt.status, 'failed')
+  assert.match(String(receipt.code), /E_TARGET_UNVERIFIED/)
+  assert.deepEqual(typed, [], '未通过校验时绝不能输入内容')
 })
 
 test('Owner 通道发送：直接抛只读错误，连页面都不碰', async () => {

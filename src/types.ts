@@ -44,6 +44,8 @@ export interface ChannelEvent {
 
   actorId?: string
   actorRelation?: ActorRelation
+  /** 这条内容里被 @ 的稳定 uid 列表 */
+  mentionedUserIds?: string[]
   actorName?: string
 
   workId?: string

@@ -1,6 +1,7 @@
 import type { ChannelEvent, DeliveryDecision, RunMode, SendTarget } from '../types.ts'
-import type { DouyinConfig } from '../config/schema.ts'
+import type { DouyinConfig, TriggerCondition } from '../config/schema.ts'
 import { resolveMode } from '../config/merge.ts'
+import { resolveRule, ruleStillEnabled } from './trigger.ts'
 
 export interface DeliveryStats {
   sendsToday: number
@@ -15,6 +16,8 @@ export interface DeliveryInput {
   sendAs: 'owner' | 'avatar'
   target?: SendTarget
   mode: RunMode
+  /** 命中的规则（作品类事件），用于发送前复检 */
+  condition?: TriggerCondition
   /** 该事件所属功能当前是否仍然开启（发送前现读） */
   featureEnabled: boolean
   now: number
@@ -64,47 +67,35 @@ export function gateDelivery(input: DeliveryInput): DeliveryDecision {
   return { allow: true, reason: 'allowed' }
 }
 
-/** 发送前复检：功能开关是否仍然开启（热更新后可能已关） */
-export function isFeatureStillEnabled(cfg: DouyinConfig, event: ChannelEvent): boolean {
+/** 发送前复检：功能/规则是否仍然开启（热更新后可能已关） */
+export function isFeatureStillEnabled(cfg: DouyinConfig, event: ChannelEvent, condition?: TriggerCondition): boolean {
   switch (event.type) {
     case 'dm.received':
       return cfg.features.privateMessage.enabled
     case 'group.received':
     case 'group.mention':
       return cfg.features.group.enabled
-    case 'avatar.mention':
     case 'comment.created':
+    case 'avatar.mention':
     case 'owner.mention':
-      return cfg.features.mention.enabled
     case 'comment.replied':
     case 'owner.comment.replied':
-      return cfg.features.commentReply.enabled
+      return ruleStillEnabled(cfg, condition, event.workAuthorId)
     default:
       return true
   }
 }
 
-export function featureModeOf(cfg: DouyinConfig, event: ChannelEvent): RunMode {
+export function featureModeOf(cfg: DouyinConfig, event: ChannelEvent, condition?: TriggerCondition): RunMode {
   switch (event.type) {
     case 'dm.received':
       return resolveMode(cfg.runtime.mode, cfg.features.privateMessage.mode)
     case 'group.received':
     case 'group.mention':
       return resolveMode(cfg.runtime.mode, cfg.features.group.mode)
-    case 'owner.mention':
-      return resolveMode(
-        cfg.runtime.mode,
-        cfg.features.mention.triggers.anyoneMentionsOwner.mode === 'inherit'
-          ? cfg.features.mention.mode
-          : cfg.features.mention.triggers.anyoneMentionsOwner.mode,
-      )
-    case 'avatar.mention':
-    case 'comment.created':
-      return resolveMode(cfg.runtime.mode, cfg.features.mention.mode)
-    case 'comment.replied':
-    case 'owner.comment.replied':
-      return resolveMode(cfg.runtime.mode, cfg.features.commentReply.mode)
-    default:
-      return cfg.runtime.mode
+    default: {
+      const rule = resolveRule(cfg, condition, event.workAuthorId)
+      return rule ? resolveMode(cfg.runtime.mode, rule.mode) : cfg.runtime.mode
+    }
   }
 }

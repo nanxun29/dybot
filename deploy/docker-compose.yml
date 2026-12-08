@@ -51,9 +51,14 @@ services:
     ports:
       - "127.0.0.1:6081:6080"
 
-  # 插件宿主。需要预先按 DSH 官方方式装好 dsh 并挂载 DSH_HOME。
+  # 插件宿主：构建时装入 DSH，启动即真实宿主（不再用 env-probe 占位）
   app:
-    image: node:22-bookworm-slim
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.app
+      args:
+        DSH_PACKAGE: ${DSH_PACKAGE:-}
+    image: dsh-aurabot-douyin/app:local
     profiles: ["app"]
     restart: unless-stopped
     depends_on:
@@ -61,17 +66,18 @@ services:
         condition: service_healthy
       browser-avatar:
         condition: service_healthy
-    working_dir: /app
+    env_file:
+      - path: .env
+        required: false
     volumes:
-      - ..:/app:ro
       - dsh-home:/data/dsh
+      - media:/data/media
     environment:
       DSH_HOME: /data/dsh
+      DYBO_MODE: production
       # 两个账号各自的 CDP 端点（容器内域名，不经过公网）
       DOUYIN_OWNER_CDP: http://browser-owner:9222
       DOUYIN_AVATAR_CDP: http://browser-avatar:9222
-      NODE_OPTIONS: --experimental-strip-types
-    command: ["node", "probes/env-probe.ts"]
     networks: [internal]
     ports:
       - "127.0.0.1:8080:8080" # Web 管理界面（P5）
@@ -84,3 +90,4 @@ volumes:
   profile-owner:
   profile-avatar:
   dsh-home:
+  media:

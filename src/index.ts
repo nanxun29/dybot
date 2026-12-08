@@ -16,10 +16,9 @@ import { createProfileStore } from './agent/profile.ts'
 import { buildInjection, wrapUntrusted } from './agent/context.ts'
 import { createVideoCache } from './media/content.ts'
 import { createRoutes, toServerRoutes, type Route } from './web/routes.ts'
-import { CdpClient } from './channel/cdp/client.ts'
-import { WsObserver } from './channel/cdp/ws-observer.ts'
-import { createBrowserChannel, createPageOps } from './channel/browser-adapter.ts'
-import type { Runner } from './media/frames.ts'
+import { bootstrapChannels, type BootstrapResult } from './runtime/bootstrap.ts'
+import type { AgentHostCtx } from './agent/dsh-agent.ts'
+import type { CapabilityEntry } from './capability/registry.ts'
 
 export const name = 'dsh-aurabot-douyin'
 export const inject = ['agents', 'sessions', 'systemPrompt', 'llm']
@@ -50,6 +49,12 @@ export interface Runtime {
   profile: ReturnType<typeof createProfileStore>
   routes: Route[]
   /** 组装给 agent/pre-step 的注入文本（含人格、关系、心情、记忆） */
+  /** 把真实通道换进运行时（bootstrap 成功后调用） */
+  useChannels: (next: { owner?: DouyinChannel; avatar?: DouyinChannel }) => void
+  /** 记录装配结果：换通道、更新能力清单、启动 Watcher */
+  setBoot: (boot: BootstrapResult) => void
+  /** 装配结果（未完成时为 undefined） */
+  readonly boot?: BootstrapResult
   buildPrompt: (input: { text?: string; surface?: 'dm' | 'group' | 'comment' | 'owner'; contactUid?: string; groupId?: string; isOwnerContact?: boolean }) => string
   /** 抽取并写入长期记忆；返回写入条数 */
   rememberFrom: (input: { text: string; surface: 'dm' | 'group' | 'comment' | 'owner'; contactUid?: string; groupId?: string; importance?: number }) => number
@@ -81,8 +86,10 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
   const db = openDb(dbPath)
 
   // PR-8 之前只有 Mock 通道；真实通道在 channel/cdp 就绪后替换这两行
-  const owner = opts.owner ?? createMockChannel({ role: 'owner', loggedIn: false })
-  const avatar = opts.avatar ?? createMockChannel({ role: 'avatar', loggedIn: false })
+  let ownerRef: DouyinChannel = opts.owner ?? createMockChannel({ role: 'owner', loggedIn: false })
+  let avatarRef: DouyinChannel = opts.avatar ?? createMockChannel({ role: 'avatar', loggedIn: false })
+  const owner = ownerRef
+  const avatar = avatarRef
 
   const pipeline = new Pipeline({
     db,
@@ -92,16 +99,47 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
     scheduler: new Scheduler({ maxConcurrent: config.runtime.limits.maxConcurrentSessions }),
     compose: opts.compose,
     now: opts.now,
+    onTurnComplete: async ({ event, text, replied }) => {
+      if (!config.memory.enabled || !config.memory.automaticExtraction) return
+      const contactUid = event.actorId
+      const surface = event.type === 'dm.received' ? 'dm' : event.type.startsWith('group.') ? 'group' : 'comment'
+      const candidates = extractCandidates(text).filter(worthRemembering)
+      const scope = writeScope({ kind: surface, contactUid, groupId: event.groupId })
+      for (const c of candidates) {
+        memory.remember({
+          scope,
+          kind: c.kind,
+          text: c.text,
+          importance: c.importance,
+          contactUid,
+          sourceRef: event.id,
+          now: opts.now?.(),
+        })
+      }
+      if (contactUid && (surface === 'dm' || surface === 'group')) {
+        const facts = candidates.filter((c) => c.kind === 'fact').map((c) => c.text)
+        if (facts.length) profile.upsert({ uid: contactUid, facts, now: opts.now?.() })
+      }
+      if (replied && contactUid) {
+        if (config.relationship.enabled) relationship.interact(contactUid, 0.02, `event:${event.id}`)
+        if (config.mood.enabled) mood.nudge(0.05)
+      }
+    },
   })
   pipeline.resume()
 
   const persona = createPersonaStore(db)
   const memory = createMemoryStore(db)
   const relationship = createRelationshipStore(db, {
-    enabled: () => config.memory.enabled,
+    enabled: () => config.relationship.enabled,
     now: opts.now,
+    halfLifeDays: config.relationship.halfLifeDays,
   })
-  const mood = createMoodStore(db, { enabled: () => config.memory.enabled, now: opts.now })
+  const mood = createMoodStore(db, {
+    enabled: () => config.mood.enabled,
+    now: opts.now,
+    halfLifeHours: config.mood.halfLifeHours,
+  })
   const videoCache = createVideoCache(db)
   const profile = createProfileStore(db)
 
@@ -125,7 +163,7 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
       groupId: input.groupId,
       isOwnerContact: input.isOwnerContact,
     })
-    const recalled = input.text
+    const recalled = config.memory.enabled && input.text
       ? memory.recall({
           query: input.text,
           scopes,
@@ -142,7 +180,7 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
       surface: input.surface,
       recalled,
       relationship: input.contactUid ? relationship.get(input.contactUid) : undefined,
-      mood: config.memory.enabled ? mood.describe() : '',
+      mood: config.mood.enabled ? mood.describe() : '',
     })
   }
 
@@ -176,30 +214,67 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
     return n
   }
 
+  let capabilitiesRef: CapabilityEntry[] = [
+    { id: 'boot', support: '尚未验证', reason: '运行时装配尚未完成' },
+  ]
+
   const routes = createRoutes({
     db,
     getConfig: () => config,
     setConfig: (next) => {
-      if (!opts.config) saveConfig(configPath, next)
-      else Object.assign(config, next)
+      if (!opts.config) {
+        const saved = saveConfig(configPath, next)
+        if (!saved.ok) return { ok: false, errors: saved.errors }
+      }
+      // 热更新：必须同时更新内存里的运行配置，Watcher/Router/媒体策略都读它
+      Object.assign(config, next)
       return { ok: true, errors: [] }
     },
-    capabilities: [
-      { id: 'dm.read', support: '已实现' },
-      { id: 'ws.passive', support: '真实环境验证（机制）' },
-      { id: 'comment.read', support: '尚未验证' },
-      { id: 'mention.owner', support: '尚未验证' },
-      { id: 'group.chat', support: '尚未验证' },
-      { id: 'video.understand', support: '尚未验证' },
-    ],
+    capabilitiesProvider: () => capabilitiesRef,
     now: opts.now,
   })
+
+  let busRef = bus
+  let runtimeBoot: BootstrapResult | undefined
+
+  const useChannels = (next: { owner?: DouyinChannel; avatar?: DouyinChannel }) => {
+    if (next.owner) {
+      ownerRef = next.owner
+      ;(pipeline as unknown as { deps: { owner?: DouyinChannel } }).deps.owner = next.owner
+    }
+    if (next.avatar) {
+      avatarRef = next.avatar
+      ;(pipeline as unknown as { deps: { avatar: DouyinChannel } }).deps.avatar = next.avatar
+    }
+    // 总线持有通道引用，必须重建，否则 Watcher 还盯着旧（Mock）通道
+    busRef.stop()
+    busRef = new WatcherBus({
+      pipeline,
+      owner: ownerRef,
+      avatar: avatarRef,
+      ctx: { ownerUid: config.accounts.owner.uid, avatarUid: config.accounts.avatar.uid },
+      watchWorks: () => (config.features.creatorWatch.enabled ? config.works.filter((w) => w.watch !== false).map((w) => w.id) : []),
+      now: opts.now,
+    })
+  }
 
   return {
     config,
     db,
     pipeline,
-    bus,
+    useChannels,
+    setBoot: (b: BootstrapResult) => {
+      runtimeBoot = b
+      capabilitiesRef = b.capabilities
+      if (b.owner.kind === 'real' || b.owner.kind === 'mock') useChannels({ owner: b.owner.channel })
+      if (b.avatar.kind === 'real' || b.avatar.kind === 'mock') useChannels({ avatar: b.avatar.channel })
+    },
+    get boot() {
+      return runtimeBoot
+    },
+    get bus() {
+      return busRef
+    },
     owner,
     avatar,
     persona,
@@ -224,10 +299,16 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
 
 /**
  * DSH 插件入口。
- * 当前只装配 Mock 通道：即使被加载也不会发出真实消息。
+ *
+ * 生产模式（默认）：
+ *   - 必须提供两个 CDP 端点，否则**通道不可用**并把原因写进能力清单；
+ *   - **不会**静默退回 Mock；
+ *   - Agent 走 DSH 原生服务，缺失则任务停在 awaiting_agent，不伪造回复。
+ * 开发/测试：`DYBO_MODE=development|test` 且 `channel.mock.enabled` 才允许 Mock。
  */
 export function apply(ctx: PluginCtx): (() => void) | undefined {
   const dshHome = ctx.dshHome ?? process.env.DSH_HOME ?? process.cwd()
+  const mode = (process.env.DYBO_MODE ?? 'production') as 'production' | 'development' | 'test'
   const runtime = createRuntime({ dshHome })
 
   ctx.systemPrompt?.variable('aurabot_douyin_persona', () => {
@@ -235,7 +316,6 @@ export function apply(ctx: PluginCtx): (() => void) | undefined {
     return active ? buildPersonaPrompt(active) : runtime.config.accounts.avatar.nickname || '抖音分身'
   })
 
-  // Web 管理接口（P5 页面在 DSH slots 里，这里先挂 API）
   for (const route of toServerRoutes(runtime.routes)) {
     try {
       ctx.webServer?.register({ path: route.path, method: route.method, handler: route.handler })
@@ -244,58 +324,40 @@ export function apply(ctx: PluginCtx): (() => void) | undefined {
     }
   }
 
-  ctx.logger?.info?.(`[dsh-aurabot-douyin] 已加载（${runtime.config.runtime.mode}），通道=mock`)
+  // 异步装配真实通道与 Agent；失败不降级到 Mock，只记录阻塞原因
+  void (async () => {
+    const boot = await bootstrapChannels({
+      config: runtime.config,
+      mode,
+      endpoints: {
+        owner: process.env.DOUYIN_OWNER_CDP,
+        avatar: process.env.DOUYIN_AVATAR_CDP,
+      },
+      host: ctx as unknown as AgentHostCtx,
+    })
+    runtime.setBoot(boot)
+
+    if (boot.blockers.length) {
+      for (const b of boot.blockers) ctx.logger?.warn?.(`[dsh-aurabot-douyin] 通道阻塞：${b}`)
+    }
+    if (boot.agent.available) {
+      ctx.logger?.info?.('[dsh-aurabot-douyin] Agent Loop 已接入 DSH')
+    } else {
+      ctx.logger?.warn?.(`[dsh-aurabot-douyin] Agent 不可用：${boot.agent.reason ?? 'unknown'}`)
+    }
+
+    const anyReal = boot.owner.kind === 'real' || boot.avatar.kind === 'real'
+    if (!anyReal && mode === 'production') {
+      ctx.logger?.error?.('[dsh-aurabot-douyin] 生产模式没有可用通道，已停止自动回复（不降级 Mock）')
+      return
+    }
+    runtime.bus.start(Math.max(60_000, runtime.config.features.creatorWatch.pollingIntervalSeconds * 1000))
+    ctx.logger?.info?.('[dsh-aurabot-douyin] Watcher 已启动')
+  })().catch((e) => ctx.logger?.error?.(`[dsh-aurabot-douyin] 装配失败：${(e as Error).message}`))
 
   const disposer = () => runtime.dispose()
   ctx.effect?.(() => disposer, 'dsh-aurabot-douyin: 生命周期')
   return disposer
 }
 
-export { wrapUntrusted }
-
-
-/**
- * 把真实浏览器通道接到运行时上（P2 的装配入口）。
- *
- * 诚实说明：WS 帧到业务的映射需要先跑 `probes/ws-coverage.ts` 拿到真实端点，
- * 所以这里只做三件事：连 CDP、建通道、挂观察器统计帧；**不做猜测性解析**。
- */
-export interface AttachOptions {
-  role: 'owner' | 'avatar'
-  endpoint: string
-  framesDir?: string
-  frameRunner?: Runner
-  /** 观察到的 WS 帧回调（默认只计数） */
-  onFrame?: (frame: { url: string; direction: string; parsed: string; bytes: number }) => void
-}
-
-export interface Attached {
-  role: 'owner' | 'avatar'
-  channel: ReturnType<typeof createBrowserChannel>
-  observer: WsObserver
-  close: () => void
-}
-
-export async function attachBrowser(opts: AttachOptions): Promise<Attached> {
-  const { client } = await CdpClient.connect(opts.endpoint)
-  const page = createPageOps(client)
-  const channel = createBrowserChannel({
-    role: opts.role,
-    page,
-    framesDir: opts.framesDir,
-    frameRunner: opts.frameRunner,
-  })
-  const observer = new WsObserver(client, {
-    onFrame: (f) => opts.onFrame?.({ url: f.url, direction: f.direction, parsed: f.parsed, bytes: f.bytes }),
-  })
-  await observer.start()
-  return {
-    role: opts.role,
-    channel,
-    observer,
-    close: () => {
-      observer.stop()
-      client.close()
-    },
-  }
-}
+export { attachBrowser } from './runtime/attach.ts'

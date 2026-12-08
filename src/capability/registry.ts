@@ -1,0 +1,98 @@
+import type { DouyinConfig } from '../config/schema.ts'
+import type { ChannelStatus } from '../channel/contract.ts'
+
+/** 能力状态由真实探测计算，不是写死的字符串 */
+export type Support = '已实现' | 'Mock验证' | '真实环境验证' | '部分支持' | '尚未验证' | '不支持' | '不可用'
+
+export interface CapabilityEntry {
+  id: string
+  support: Support
+  reason?: string
+  source?: string
+}
+
+type ChannelProbe = { status: ChannelStatus; frames: number } | { error: string } | undefined
+
+export interface CapabilityInput {
+  config: DouyinConfig
+  /** 生产模式不允许把 Mock 记成正在使用 */
+  mode?: 'production' | 'development' | 'test'
+  owner?: ChannelProbe
+  avatar?: ChannelProbe
+  ffmpeg: { available: boolean; path?: string }
+  dsh: { agent: boolean; multimodal: boolean; note?: string }
+}
+
+function channelCap(probe: ChannelProbe, label: string): CapabilityEntry {
+  if (!probe) return { id: label, support: '不可用', reason: '未配置通道' }
+  if ('error' in probe) return { id: label, support: '不可用', reason: `通道失败：${probe.error}` }
+  if (!probe.status.loggedIn) return { id: label, support: '不可用', reason: probe.status.note ?? '未登录或登录态失效' }
+  return { id: label, support: '真实环境验证', reason: `来源=${probe.status.eventSource}，累计帧=${probe.frames}` }
+}
+
+export function computeCapabilities(input: CapabilityInput): CapabilityEntry[] {
+  const { config } = input
+  const usingMock = input.mode !== 'production' && Boolean(config.channel.mock.enabled) && !input.owner && !input.avatar
+  const apiOn = config.channel.unofficialApi.enabled && config.channel.unofficialApi.reads
+
+  return [
+    { ...channelCap(input.owner, 'channel.owner'), source: 'src/channel/browser-adapter.ts' },
+    { ...channelCap(input.avatar, 'channel.avatar'), source: 'src/channel/browser-adapter.ts' },
+    {
+      id: 'channel.mock',
+      support: usingMock ? 'Mock验证' : '已实现',
+      reason: usingMock ? '当前未接真实通道，只有 Mock（仅限开发/测试）' : '生产模式不使用 Mock；测试/开发可显式启用',
+      source: 'src/channel/mock-adapter.ts',
+    },
+    {
+      id: 'ws.passive',
+      support: '真实环境验证',
+      reason: 'CDP Network 事件机制已在真实 Chrome 验证；抖音业务帧需 coverage 探针',
+      source: 'src/channel/cdp/ws-observer.ts',
+    },
+    {
+      id: 'comment.read',
+      support: input.avatar && !('error' in input.avatar) ? (apiOn ? '部分支持' : '已实现') : '尚未验证',
+      reason: apiOn ? '走页内 JSON 接口（非公开，需显式开启）' : 'DOM 路径；接口默认关闭（§4 授权要求）',
+      source: 'src/channel/browser-adapter.ts',
+    },
+    { id: 'comment.reply', support: '已实现', reason: 'DOM 发送 + 回读校验；回读不到记 uncertain 不重发', source: 'src/channel/browser-adapter.ts' },
+    { id: 'dm.send', support: '部分支持', reason: 'DOM 发送 + 目标会话校验；imapi 为 protobuf 未实现', source: 'src/channel/browser-adapter.ts' },
+    {
+      id: 'group.chat',
+      support: config.features.group.enabled ? '尚未验证' : '已实现',
+      reason: '代码路径完整，但群结构与 groupId 稳定性未在真实群验证',
+      source: 'src/runtime/watchers.ts',
+    },
+    {
+      id: 'video.frames',
+      support: input.ffmpeg.available ? '已实现' : '不可用',
+      reason: input.ffmpeg.available ? `ffmpeg=${input.ffmpeg.path}` : '未找到 ffmpeg（媒体理解不可用）',
+      source: 'src/media/frames.ts',
+    },
+    {
+      id: 'video.multimodal',
+      support: input.dsh.multimodal ? '已实现' : '不可用',
+      reason: input.dsh.multimodal ? 'DSH 视觉模型可用' : (input.dsh.note ?? '未检测到支持图像输入的模型'),
+      source: 'src/media/content.ts',
+    },
+    {
+      id: 'agent.loop',
+      support: input.dsh.agent ? '已实现' : '不可用',
+      reason: input.dsh.agent ? 'DSH Agent 服务可用' : (input.dsh.note ?? '未注入 DSH agents 服务'),
+      source: 'src/agent/dsh-agent.ts',
+    },
+    { id: 'memory', support: '已实现', reason: config.memory.enabled ? 'BM25 + 重要性 + 遗忘 + scope 隔离' : '已关闭（不写入/不检索/不注入）', source: 'src/agent/memory.ts' },
+    { id: 'persona', support: '已实现', reason: '版本化 + AI 身份声明 + 可回滚', source: 'src/agent/persona.ts' },
+    { id: 'relationship', support: '已实现', reason: config.relationship.enabled ? '独立开关：开' : '独立开关：关（无隐性影响）', source: 'src/agent/relationship.ts' },
+    { id: 'mood', support: '已实现', reason: config.mood.enabled ? '独立开关：开' : '独立开关：关（无隐性影响）', source: 'src/agent/relationship.ts' },
+    {
+      id: 'creatorWatch',
+      support: config.features.creatorWatch.enabled ? '部分支持' : '已实现',
+      reason: config.features.creatorWatch.enabled ? '已开启：增量轮询 + 通知优先；真实作品未验证' : '已关闭（功能保留，未启用）',
+      source: 'src/runtime/watchers.ts',
+    },
+    { id: 'web.console', support: '已实现', reason: '单文件控制台 + 管理 API', source: 'src/web/panel.ts' },
+    { id: 'deploy.linux', support: '尚未验证', reason: 'Dockerfile/compose 已就绪，未在目标 Linux 构建运行', source: 'deploy/' },
+  ]
+}

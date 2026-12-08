@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path'
 import type { DouyinConfig } from './schema.ts'
 import { DEFAULT_CONFIG, SCHEMA_VERSION } from './schema.ts'
 import { validateConfig, type ValidationResult } from './validate.ts'
+import { migrateConfig } from './migrate.ts'
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v)
@@ -38,9 +39,12 @@ export function loadConfig(path?: string): LoadResult {
   if (!path || !existsSync(path)) {
     return { ...validateConfig(structuredClone(DEFAULT_CONFIG)), path: path ?? '', created: true }
   }
-  const raw = JSON.parse(readFileSync(path, 'utf8')) as unknown
+  let raw = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
+  if (typeof raw.schemaVersion === 'number' && raw.schemaVersion < SCHEMA_VERSION) {
+    raw = migrateConfig(raw)
+  }
   const merged = deepMerge(structuredClone(DEFAULT_CONFIG), raw)
-  if (isPlainObject(raw) && typeof raw.schemaVersion === 'number') merged.schemaVersion = raw.schemaVersion
+  merged.schemaVersion = SCHEMA_VERSION
   const result = validateConfig(merged)
   return { ...result, path, created: false }
 }

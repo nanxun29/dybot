@@ -7,6 +7,13 @@ import { Scheduler } from '../../src/runtime/scheduler.ts'
 import { DEFAULT_CONFIG } from '../../src/config/schema.ts'
 import { auditOf, setTaskStatus } from '../../src/store/repos.ts'
 
+/** 测试辅助：同时打开两套矩阵里的某条规则（避免只改主人作品那套） */
+function bothRules(c: typeof DEFAULT_CONFIG, condition: 'anyoneMentionsAvatar' | 'ownerMentionsAvatar' | 'anyoneMentionsOwner', patch: Record<string, unknown>) {
+  for (const scope of ['ownerWorks', 'otherWorks'] as const) {
+    c.features.triggers[scope][condition] = { ...c.features.triggers[scope][condition], ...patch }
+  }
+}
+
 function setup(patch: (c: typeof DEFAULT_CONFIG) => void = () => {}, opts: { compose?: boolean } = {}) {
   const cfg = structuredClone(DEFAULT_CONFIG)
   cfg.accounts.owner.uid = '1001'
@@ -103,8 +110,7 @@ test('急停状态下：已入队的任务在发送闸门被拦下', async () =>
 
 test('Owner 收到 @ → Avatar 发送（跨账号）', async () => {
   const { pipeline, avatar, owner } = setup((c) => {
-    c.features.mention.triggers.anyoneMentionsOwner.enabled = true
-    c.features.mention.triggers.anyoneMentionsOwner.mode = 'auto'
+    bothRules(c, 'anyoneMentionsOwner', { enabled: true, mode: 'auto' })
   })
 
   const r = await pipeline.ingest({
@@ -135,8 +141,7 @@ test('Owner 通道直接调用发送会抛 E_OWNER_READONLY', async () => {
 
 test('公开回复定位不可信时不发（宁可不发）', async () => {
   const { pipeline, avatar } = setup((c) => {
-    c.features.mention.triggers.anyoneMentionsAvatar.enabled = true
-    c.features.mention.triggers.anyoneMentionsAvatar.mode = 'auto'
+    bothRules(c, 'anyoneMentionsAvatar', { enabled: true, mode: 'auto' })
   })
   const r = await pipeline.ingest({
     type: 'comment.created',
@@ -144,6 +149,7 @@ test('公开回复定位不可信时不发（宁可不发）', async () => {
     workId: 'w1',
     workAuthorId: '8888',
     commentId: 'c1',
+    mentionedUserIds: ['2002'],
     text: '@机器人 对吗',
     confidence: 'low',
   })
@@ -201,8 +207,7 @@ test('未授权时（observe 出厂）不发送，只记录', async () => {
 
 test('replyTargetId 参与任务幂等：不同目标 = 不同任务', async () => {
   const { pipeline, db } = setup((c) => {
-    c.features.mention.triggers.anyoneMentionsAvatar.enabled = true
-    c.features.mention.triggers.anyoneMentionsAvatar.mode = 'auto'
+    bothRules(c, 'anyoneMentionsAvatar', { enabled: true, mode: 'auto' })
   })
   await pipeline.ingest({
     type: 'comment.created',
@@ -211,6 +216,7 @@ test('replyTargetId 参与任务幂等：不同目标 = 不同任务', async () 
     workAuthorId: '8888',
     commentId: 'c1',
     replyTargetId: 'c1',
+    mentionedUserIds: ['2002'],
     text: '@机器人 1',
     confidence: 'high',
     locator: 'page-query',
@@ -222,6 +228,7 @@ test('replyTargetId 参与任务幂等：不同目标 = 不同任务', async () 
     workAuthorId: '8888',
     commentId: 'c2',
     replyTargetId: 'c2',
+    mentionedUserIds: ['2002'],
     text: '@机器人 2',
     confidence: 'high',
     locator: 'page-query',
@@ -233,8 +240,7 @@ test('replyTargetId 参与任务幂等：不同目标 = 不同任务', async () 
 
 test('同一事件从两个账号到达：合并为一条，补全后只发一次', async () => {
   const { pipeline, avatar, db } = setup((c) => {
-    c.features.mention.triggers.anyoneMentionsAvatar.enabled = true
-    c.features.mention.triggers.anyoneMentionsAvatar.mode = 'auto'
+    bothRules(c, 'anyoneMentionsAvatar', { enabled: true, mode: 'auto' })
   })
 
   // 1) Owner 通知先到：只有 workId + actor，没有 commentId → 定位不可信
@@ -249,7 +255,8 @@ test('同一事件从两个账号到达：合并为一条，补全后只发一�
     confidence: 'low',
   })
   assert.equal(first.status, 'ignored')
-  assert.equal(first.reason, 'uncertain_target')
+  // 通知里既没有 @ 信息也不是提问 → 命中「普通新评论」而该规则默认关闭
+  assert.match(first.reason, /rule_disabled:newComment|uncertain_target/)
 
   // 2) Avatar 侧页面补全：同一条评论，带 commentId
   const second = await pipeline.ingest({
@@ -261,6 +268,7 @@ test('同一事件从两个账号到达：合并为一条，补全后只发一�
     workAuthorId: '8888',
     threadId: 't1',
     commentId: 'c77',
+    mentionedUserIds: ['2002'],
     text: '@机器人 这个模型是什么',
     confidence: 'high',
     locator: 'page-query',

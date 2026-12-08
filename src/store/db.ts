@@ -185,6 +185,28 @@ const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_video_cache_work ON video_cache(work_id);
     `,
   },
+  {
+    version: 4,
+    sql: `
+      ALTER TABLE events ADD COLUMN mentioned_json TEXT;
+      ALTER TABLE tasks ADD COLUMN condition TEXT;
+
+      CREATE TABLE IF NOT EXISTS drafts (
+        id          TEXT PRIMARY KEY,
+        task_id     TEXT,
+        event_id    TEXT,
+        session_key TEXT,
+        target_json TEXT,
+        content     TEXT NOT NULL,
+        status      TEXT NOT NULL DEFAULT 'pending',
+        edited      INTEGER NOT NULL DEFAULT 0,
+        created_at  INTEGER NOT NULL,
+        updated_at  INTEGER NOT NULL,
+        reason      TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_drafts_status ON drafts(status, created_at);
+    `,
+  },
 ]
 
 export function openDb(path = ':memory:'): Db {

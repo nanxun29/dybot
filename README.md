@@ -2,13 +2,14 @@
 
 基于 DeepSeek Harness 的抖音 AI 社交分身：**双账号感知**（Owner 只读 + Avatar 执行）、独立人格、长期记忆、视频理解、可配置自动化。
 
-> **当前状态：P2 代码完成，等真机验证。**
+> **当前状态：生产接线完成，等真机验证。**
 > 已实现：双账号事件总线 + 五感知器、**真实浏览器通道**（读评论/楼中楼/作品/媒体、发送并回读校验）、
 > 人格版本化、BM25 长期记忆 + 规则/模型两段式抽取 + 人物档案、关系与情绪、
 > CDP 被动 WebSocket 监听、ffmpeg 执行器、媒体缓存、**10 个管理接口 + 单文件控制台**、
 > Linux 三模式 + Docker Compose。
-> **132 个测试全绿，`tsc --noEmit` 零错误。**
-> 仍需真机：抖音页面选择器、Owner 通知字段、群结构、真实 ffmpeg、Linux 容器（见 [`docs/probes.md`](docs/probes.md)）。
+> **150 个测试全绿，`tsc --noEmit` 零错误。**
+> 生产模式**不再装配 Mock**：没有 CDP 端点即判定通道不可用；Agent 缺失时任务停在 awaiting_agent，不伪造回复。
+> 仍需真机：抖音页面选择器、Owner 通知字段、群结构、真实 ffmpeg、DSH 宿主、Linux 容器（见 [`docs/probes.md`](docs/probes.md)）。
 
 ## 权威文档
 

@@ -2,6 +2,7 @@ import type { Db } from '../store/db.ts'
 import type { DouyinConfig } from '../config/schema.ts'
 import { validateConfig } from '../config/validate.ts'
 import { createMemoryStore } from '../agent/memory.ts'
+import { createDraft, getDraft, listDrafts, updateDraft } from '../store/repos.ts'
 import { createPersonaStore, buildPersonaPrompt } from '../agent/persona.ts'
 import { renderConsole } from './panel.ts'
 
@@ -33,6 +34,8 @@ export interface WebDeps {
   getConfig: () => DouyinConfig
   setConfig?: (next: DouyinConfig) => { ok: boolean; errors: Array<{ path: string; message: string }> }
   capabilities?: Array<{ id: string; support: string; reason?: string }>
+  /** 动态能力清单（优先于静态数组） */
+  capabilitiesProvider?: () => Array<{ id: string; support: string; reason?: string }>
   now?: () => number
 }
 
@@ -161,7 +164,43 @@ export function createRoutes(deps: WebDeps): Route[] {
     {
       method: 'GET',
       path: '/api/douyin/capabilities',
-      handler: () => ok({ items: deps.capabilities ?? [] }),
+      handler: () => ok({ items: deps.capabilitiesProvider?.() ?? deps.capabilities ?? [] }),
+    },
+    {
+      method: 'GET',
+      path: '/api/douyin/drafts',
+      handler: (req) => {
+        const status = req.query?.status ?? 'pending'
+        return ok({ items: listDrafts(deps.db, status, Math.min(Number(req.query?.limit ?? 50) || 50, 200)) })
+      },
+    },
+    {
+      method: 'POST',
+      path: '/api/douyin/drafts',
+      handler: (req) => {
+        const body = req.body as { id?: string; action?: 'approve' | 'reject' | 'edit'; content?: string } | undefined
+        if (!body?.id || !body.action) return bad('需要 id 与 action')
+        const draft = getDraft(deps.db, body.id)
+        if (!draft) return { status: 404, body: { error: '草稿不存在' } }
+        if (draft.status !== 'pending') return bad(`草稿状态为 ${draft.status}，不能再次处理`)
+
+        if (body.action === 'edit') {
+          if (typeof body.content !== 'string' || !body.content.trim()) return bad('编辑需要 content')
+          return ok({ draft: updateDraft(deps.db, body.id, { content: body.content }) })
+        }
+        if (body.action === 'reject') {
+          return ok({ draft: updateDraft(deps.db, body.id, { status: 'rejected', reason: 'manual_reject' }) })
+        }
+        // approve：先复检当前配置允许不允许发（不信任草稿生成时的判断）
+        const cfg = deps.getConfig()
+        const target = draft.target_json ? (JSON.parse(draft.target_json) as { kind?: string }) : null
+        if (!target?.kind) return bad('草稿缺少发送目标')
+        const featureOn =
+          target.kind === 'dm' ? cfg.features.privateMessage.enabled : target.kind === 'group' ? cfg.features.group.enabled : true
+        if (!featureOn) return bad('对应功能已关闭，拒绝批准')
+        if (cfg.runtime.emergencyStop) return bad('全局急停中，拒绝批准')
+        return ok({ draft: updateDraft(deps.db, body.id, { status: 'approved' }) })
+      },
     },
     {
       method: 'GET',

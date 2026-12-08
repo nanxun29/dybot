@@ -3,7 +3,7 @@ import type { ChannelStatus, CommentNode, CommentPage, DouyinChannel, Frame, Wor
 import { NotSupportedError, OwnerReadOnlyError } from './contract.ts'
 import type { CdpClient } from './cdp/client.ts'
 import { SCRIPTS } from './dom/scripts.ts'
-import { extractFrames, planExtraction, type Runner } from '../media/frames.ts'
+import { extractFrames, extractFramesAt, planExtraction, type Runner } from '../media/frames.ts'
 import { createDouyinApi, DouyinApiError, type CommentDto, type DouyinApi } from './douyin-api.ts'
 
 /** 页面操作的最小抽象：测试里可整体替换，不依赖真浏览器 */
@@ -53,6 +53,10 @@ export function createPageOps(client: CdpClient): PageOps {
 export interface BrowserChannelOptions {
   role: AccountRole
   page: PageOps
+  /** 是否允许使用非公开 web 接口（默认 false：§4 授权要求） */
+  allowUnofficialApi?: boolean
+  /** 由 WS 观察器提供的实时状态，用于 status() 不再硬编码 */
+  observerState?: () => { frames: number; active: boolean }
   /** 默认由 page 自动构造；测试可注入假实现 */
   api?: DouyinApi
   pageLoadedAt?: number
@@ -68,6 +72,8 @@ export interface BrowserChannel extends DouyinChannel {
   push(event: ChannelEvent): void
   /** 打开作品页（工具会用到） */
   openWork(workId: string): Promise<void>
+  /** 发送前校验目标身份 */
+  verifyTarget(target: Outbound['target']): Promise<{ ok: boolean; reason: string }>
 }
 
 const toNode = (c: CommentDto): CommentNode => ({
@@ -85,6 +91,7 @@ const asRecord = (v: unknown): Record<string, unknown> =>
 export function createBrowserChannel(opts: BrowserChannelOptions): BrowserChannel {
   const { role, page } = opts
   // 接口优先、DOM 兜底：JSON 接口比抓 DOM 稳，但不是所有场景都可用
+  const apiAllowed = opts.allowUnofficialApi === true
   const api: DouyinApi = opts.api ?? createDouyinApi(page, { pageLoadedAt: opts.pageLoadedAt })
   const readOnly = role === 'owner'
   const now = opts.now ?? (() => Date.now())
@@ -109,14 +116,16 @@ export function createBrowserChannel(opts: BrowserChannelOptions): BrowserChanne
         const captcha = s.captcha === true
         const hasLogin = s.hasLoginButton === true
         lastStatus = captcha || hasLogin ? 'down' : 'up'
+        const obs = opts.observerState?.()
         return {
           role,
           loggedIn: !captcha && !hasLogin,
           browser: lastStatus,
           transport: 'remote-cdp',
-          passiveListening: true,
-          eventSource: 'ws',
-          note: captcha ? '页面出现验证码，需人工处理' : hasLogin ? '未登录或登录态失效' : undefined,
+          // 只有观察器真的在跑并且收到过帧，才敢说被动监听可用
+          passiveListening: Boolean(obs?.active),
+          eventSource: obs?.active ? 'ws' : 'poll',
+          note: captcha ? '页面出现验证码，需人工处理' : hasLogin ? '未登录或登录态失效' : obs?.active ? undefined : '被动监听未就绪，当前只能轮询',
         }
       } catch (e) {
         lastStatus = 'down'
@@ -136,8 +145,57 @@ export function createBrowserChannel(opts: BrowserChannelOptions): BrowserChanne
       await page.navigate(`https://www.douyin.com/video/${workId}`)
     },
 
+    /**
+     * 发送前校验目标：宁可拒发，也不把消息发到「当前恰好打开的窗口」。
+     */
+    async verifyTarget(target: Outbound['target']): Promise<{ ok: boolean; reason: string }> {
+      try {
+        if (target.kind === 'comment') {
+          await ensureWorkOpen(target.workId)
+          const url = await page.currentUrl()
+          if (!url.includes(target.workId)) return { ok: false, reason: 'work_not_open' }
+          // 目标评论必须当前可见，避免回错楼
+          const snapshot = await call(`(() => {
+            const id = ${JSON.stringify(target.commentId)};
+            const el = document.querySelector('[data-comment-id="' + id + '"]');
+            return JSON.stringify({ ok: true, visible: Boolean(el) });
+          })()`)
+          if (snapshot.visible !== true) return { ok: false, reason: 'comment_not_visible' }
+          return { ok: true, reason: 'ok' }
+        }
+
+        if (target.kind === 'dm') {
+          await page.navigate('https://www.douyin.com/chat')
+          const state = await call(`(() => {
+            const want = ${JSON.stringify(target.conversationId)};
+            const rows = [...document.querySelectorAll('[data-e2e="conversation-item"]')];
+            const hit = rows.find((n) => (n.getAttribute('data-conversation-id') || n.getAttribute('data-id')) === want);
+            return JSON.stringify({ ok: true, hit: Boolean(hit), rows: rows.length });
+          })()`)
+          if (state.hit !== true) return { ok: false, reason: 'conversation_not_found' }
+          return { ok: true, reason: 'ok' }
+        }
+
+        if (target.kind === 'group') {
+          await page.navigate('https://www.douyin.com/chat')
+          const state = await call(`(() => {
+            const want = ${JSON.stringify(target.groupId)};
+            const hit = [...document.querySelectorAll('[data-e2e="conversation-item"]')]
+              .find((n) => (n.getAttribute('data-conversation-id') || n.getAttribute('data-id')) === want);
+            return JSON.stringify({ ok: true, hit: Boolean(hit) });
+          })()`)
+          if (state.hit !== true) return { ok: false, reason: 'group_not_found' }
+          return { ok: true, reason: 'ok' }
+        }
+        return { ok: false, reason: 'unknown_target' }
+      } catch (e) {
+        return { ok: false, reason: `verify_error:${(e as Error).message}` }
+      }
+    },
+
     async listComments({ workId, limit = 20 }): Promise<CommentPage> {
       try {
+        if (!apiAllowed) throw new Error('unofficial_api_disabled')
         const items = await api.commentList({ awemeId: workId, count: limit })
         return { workId, items: items.map(toNode), hasMore: items.length >= limit }
       } catch (apiError) {
@@ -163,6 +221,7 @@ export function createBrowserChannel(opts: BrowserChannelOptions): BrowserChanne
 
     async readThread({ workId, commentId }): Promise<CommentNode[]> {
       try {
+        if (!apiAllowed) throw new Error('unofficial_api_disabled')
         const items = await api.commentReplies({ awemeId: workId, commentId, count: 50 })
         return items.map(toNode)
       } catch (apiError) {
@@ -238,40 +297,30 @@ export function createBrowserChannel(opts: BrowserChannelOptions): BrowserChanne
 
       const dir = opts.framesDir ?? '/tmp/dsh-douyin-frames'
       const pattern = `${dir}/${workId}_%04d.jpg`
-      const plan = planExtraction({
-        input: source,
-        outputPattern: pattern,
-        durationSeconds: duration,
-        fps,
-        ...(seconds?.length ? { count: seconds.length } : {}),
-      })
+      if (seconds?.length) {
+        // 指定时间点：逐点 seek，不是「按数量抽完再改时间戳」
+        const { frames } = await extractFramesAt(opts.frameRunner, {
+          source,
+          times: seconds,
+          dir,
+          maxEdge: undefined,
+          namePrefix: workId,
+        })
+        return frames.map((f) => ({ seconds: f.seconds, localPath: f.path, bytes: 0 }))
+      }
+
+      const plan = planExtraction({ input: source, outputPattern: pattern, durationSeconds: duration, fps })
       const { frames } = await extractFrames(opts.frameRunner, plan, pattern)
-      // 若调用方指定了时间点，用真实时间覆盖等距时间
-      return frames.map((f, i) => ({ seconds: seconds?.[i] ?? f.seconds, localPath: f.path, bytes: 0 }))
+      return frames.map((f) => ({ seconds: f.seconds, localPath: f.path, bytes: 0 }))
     },
 
     async send(out: Outbound, operationId: string): Promise<SendReceipt> {
       if (readOnly) throw new OwnerReadOnlyError()
 
-      // 公共评论：优先走 publish 接口（返回 cid 即确认）
-      if (out.target.kind === 'comment') {
-        try {
-          const r = await api.publishComment({
-            awemeId: out.target.workId,
-            text: out.content,
-            replyId: out.target.commentId,
-          })
-          if (r.cid) {
-            return { status: 'confirmed', messageId: r.cid, at: now() }
-          }
-          return { status: 'uncertain', code: 'E_NO_CID', at: now() }
-        } catch (e) {
-          if (e instanceof DouyinApiError && /^E_STATUS_/.test(e.code)) {
-            // 服务端明确拒绝（如 8610）→ failed，不重试
-            return { status: 'failed', code: e.code, at: now() }
-          }
-          // 接口不可用 → 退 DOM，继续走下面的流程
-        }
+      // 写操作一律走浏览器 UI：非公开 publish 接口不接入发送链路（§4）
+      const targetCheck = await this.verifyTarget(out.target)
+      if (!targetCheck.ok) {
+        return { status: 'failed', code: `E_TARGET_UNVERIFIED:${targetCheck.reason}`, at: now() }
       }
 
       const kind = out.target.kind === 'comment' ? 'comment' : 'chat'

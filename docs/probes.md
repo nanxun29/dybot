@@ -194,6 +194,27 @@ node --experimental-strip-types probes/ws-coverage.ts --endpoint http://127.0.0.
 
 ---
 
+## 本轮：生产接线与安全修正（代码已实现，未做真机验证）
+
+| 项 | 处理 | 位置 |
+|---|---|---|
+| 生产默认装配 Mock | **已移除**：`apply()` 走 `bootstrapChannels`，生产无端点即「通道不可用」，不降级 | `src/index.ts`、`src/runtime/bootstrap.ts` |
+| Mock 仅测试/开发 | 仅 `DYBO_MODE=development|test` 且 `channel.mock.enabled` 才启用 | 同上 |
+| Agent Loop 未接线 | 新增 `createDshAgentRunner`：有宿主就用，没有就 `available=false` 并拒绝调用（不伪造回复） | `src/agent/dsh-agent.ts` |
+| 能力清单写死 | 改为按真实探测计算（通道状态/帧数/ffmpeg/Agent/开关） | `src/capability/registry.ts` |
+| 非公开接口当默认能力 | **默认全关**（`channel.unofficialApi`），且**写操作不接入发送链路**；发送只走浏览器 UI + 目标校验 | `src/channel/browser-adapter.ts` |
+| 发送前未校验目标 | 新增 `verifyTarget`：会话/群/评论三类目标必须命中，否则 `E_TARGET_UNVERIFIED` 拒发 | 同上 |
+| 指定时间点抽帧是伪造时间戳 | 改为逐点 `-ss` 单独取帧（`extractFramesAt`），有测试断言调用次数与参数 | `src/media/frames.ts` |
+| 崩溃后重复发送 | 发送前先写 `pending`，启动时把残留 pending 置 `uncertain` 且不自动重发 | `src/store/repos.ts`、`src/runtime/pipeline.ts` |
+| 草稿只有状态没内容 | 新增 `drafts` 表 + 列表/编辑/批准/拒绝接口；批准前复检功能开关与急停 | `src/store/repos.ts`、`src/web/routes.ts` |
+| 热更新只改磁盘 | 保存成功后再更新内存配置（PR #1 修复已纳入） | `src/index.ts` |
+| 关闭记忆仍注入 | `buildPrompt` 增加 `config.memory.enabled` 前置判断（PR #1 修复已纳入） | 同上 |
+| 关系/情绪共用 memory 开关 | 拆成 `relationship.enabled` / `mood.enabled`，关闭即 no-op | `src/agent/relationship.ts` |
+| 触发只有一个全局矩阵 | 拆成 `triggers.ownerWorks` / `triggers.otherWorks` 两套矩阵 × 8 条件 × 每条 18 字段 | `src/config/schema.ts`、`src/policy/trigger.ts` |
+| 配置 v1 无迁移 | 新增 `migrateConfig`：旧 mention/commentReply 映射到新矩阵 | `src/config/migrate.ts` |
+| Docker 用探针当启动命令 | 新增 `deploy/Dockerfile.app`（装 DSH + 跑 `dsh --profile web --patch`），compose 接上 | `deploy/` |
+| 无 CI | 新增 GitHub Actions：tsc + 测试 | `.github/workflows/ci.yml` |
+
 ## 状态汇总（截至本次记录）
 
 | 能力 | 状态 |

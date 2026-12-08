@@ -114,24 +114,33 @@ test('接口：HTTP 失败带上状态码，便于区分风控与网络', async 
 
 test('通道：评论读取优先用接口，接口挂了才退 DOM', async () => {
   const { page } = pageReturning([json({ status_code: 0, comments: [{ cid: 'c9', text: '接口来的', user: { uid: '9009' } }] })])
-  const ch = createBrowserChannel({ role: 'avatar', page })
+  const ch = createBrowserChannel({ role: 'avatar', page, allowUnofficialApi: true })
   const res = await ch.listComments({ workId: 'w1', limit: 20 })
   assert.equal(res.items[0]?.commentId, 'c9')
   assert.equal(res.items[0]?.text, '接口来的')
 })
 
-test('通道：发评论成功返回 cid 即 confirmed', async () => {
-  const { page } = pageReturning([json({ status_code: 0, comment: { cid: 'new-cid' } })])
-  const ch = createBrowserChannel({ role: 'avatar', page })
+test('写路径不走非公开接口：发送只经浏览器 UI', async () => {
+  let publishCalled = 0
+  const api = {
+    commentList: async () => [],
+    commentReplies: async () => [],
+    publishComment: async () => { publishCalled += 1; return { cid: 'x' } },
+    deleteComment: async () => {},
+    awemeDetail: async () => ({ awemeId: 'w1', desc: '', authorUid: '', isImages: false }),
+    userPosts: async () => [],
+    selfProfile: async () => ({}),
+  }
+  const { page } = pageReturning([{ ok: true, visible: true }, { ok: true, tag: 'DIV' }, { ok: true, verified: true }])
+  const ch = createBrowserChannel({ role: 'avatar', page, api })
   const receipt = await ch.send({ target: { kind: 'comment', workId: 'w1', commentId: 'c1' }, content: '答：V4' }, 'op-9')
   assert.equal(receipt.status, 'confirmed')
-  assert.equal(receipt.messageId, 'new-cid')
+  assert.equal(publishCalled, 0, 'publish 接口不得进入发送链路')
 })
 
-test('通道：服务端明确拒绝 → failed，不重试也不假装成功', async () => {
-  const { page } = pageReturning([json({ status_code: 8610, comment: null })])
+test('接口读取默认关闭：未显式开启时不会调用 commentList', async () => {
+  const { page, exprs } = pageReturning([{ ok: true, items: [], count: 0 }])
   const ch = createBrowserChannel({ role: 'avatar', page })
-  const receipt = await ch.send({ target: { kind: 'comment', workId: 'w1', commentId: 'c1' }, content: 'x' }, 'op-10')
-  assert.equal(receipt.status, 'failed')
-  assert.match(String(receipt.code), /8610/)
+  await ch.listComments({ workId: 'w1' })
+  assert.equal(exprs.some((e) => e.includes('comment/list')), false, '默认必须走 DOM，不碰非公开接口')
 })

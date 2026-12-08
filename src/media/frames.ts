@@ -101,6 +101,37 @@ export async function extractFrames(
   return { frames, code, stderr }
 }
 
+/**
+ * 按**指定时间点**逐帧取图：每个时间点单独跑一次 `-ss`（关键帧精确 seek）。
+ * 之前是「按数量抽帧再把时间戳改成指定值」，那是伪造时间戳，已废弃。
+ */
+export async function extractFramesAt(
+  runner: Runner,
+  input: { source: string; times: number[]; dir: string; maxEdge?: number; namePrefix?: string },
+): Promise<{ frames: ExtractedFrame[]; failures: Array<{ seconds: number; code: number; stderr?: string }> }> {
+  const frames: ExtractedFrame[] = []
+  const failures: Array<{ seconds: number; code: number; stderr?: string }> = []
+  const prefix = input.namePrefix ?? 'f'
+
+  for (const [index, seconds] of input.times.entries()) {
+    const out = `${input.dir}/${prefix}_${String(index + 1).padStart(4, '0')}_${Math.round(seconds * 1000)}.jpg`
+    const plan = planExtraction({
+      input: input.source,
+      outputPattern: out,
+      durationSeconds: Number.MAX_SAFE_INTEGER,
+      atSeconds: seconds,
+      maxEdge: input.maxEdge,
+    })
+    const r = await runner(plan.args)
+    if (r.code !== 0) {
+      failures.push({ seconds, code: r.code, stderr: r.stderr })
+      continue
+    }
+    frames.push({ index, seconds, path: out })
+  }
+  return { frames, failures }
+}
+
 /** 时长探测命令（ffprobe） */
 export function planProbe(input: string): string[] {
   return [

@@ -1,6 +1,6 @@
 import type { AccountRole, RunMode } from '../types.ts'
 
-export const SCHEMA_VERSION = 1
+export const SCHEMA_VERSION = 2
 
 export type FeatureMode = RunMode | 'inherit'
 
@@ -52,29 +52,114 @@ export interface GroupFeature {
   understandSharedVideo: boolean
 }
 
-export interface MentionTriggers {
-  ownerMentionsAvatar: { enabled: boolean; mode: FeatureMode }
-  trustedUserMentionsAvatar: { enabled: boolean; mode: FeatureMode }
-  anyoneMentionsAvatar: { enabled: boolean; mode: FeatureMode }
-  anyoneMentionsOwner: { enabled: boolean; mode: FeatureMode }
-}
-
-export interface MentionFeature {
+/** 单条触发规则的完整开关集（§11 要求每条规则独立配置） */
+export interface TriggerRule {
   enabled: boolean
   mode: FeatureMode
-  triggers: MentionTriggers
+  approvalRequired: boolean
+  requireVideoUnderstanding: boolean
+  mediaPolicy: 'inherit' | 'disabled' | 'metadata' | 'keyframes' | 'detailed'
+  memoryPolicy: 'inherit' | 'off' | 'contact' | 'public'
+  allowedUsers: string[]
+  deniedUsers: string[]
+  workWhitelist: string[]
+  workBlacklist: string[]
+  authorWhitelist: string[]
+  authorBlacklist: string[]
+  cooldownMs: number
+  maxPerHour: number
+  maxTurns: number
+  skipOwnerReplied: boolean
+  skipAvatarReplied: boolean
+  /** 只处理这个小时数内的评论；0 = 不限 */
+  commentMaxAgeHours: number
+  model: string
+}
+
+export type TriggerCondition =
+  | 'ownerMentionsAvatar'
+  | 'anyoneMentionsAvatar'
+  | 'anyoneMentionsOwner'
+  | 'replyToAvatarComment'
+  | 'replyToOwnerComment'
+  | 'newComment'
+  | 'questionComment'
+  | 'ownerTask'
+
+export type TriggerMatrix = Record<TriggerCondition, TriggerRule>
+
+export const TRIGGER_CONDITIONS: TriggerCondition[] = [
+  'ownerMentionsAvatar',
+  'anyoneMentionsAvatar',
+  'anyoneMentionsOwner',
+  'replyToAvatarComment',
+  'replyToOwnerComment',
+  'newComment',
+  'questionComment',
+  'ownerTask',
+]
+
+export function defaultRule(over: Partial<TriggerRule> = {}): TriggerRule {
+  return {
+    enabled: false,
+    mode: 'inherit',
+    approvalRequired: false,
+    requireVideoUnderstanding: false,
+    mediaPolicy: 'inherit',
+    memoryPolicy: 'inherit',
+    allowedUsers: [],
+    deniedUsers: [],
+    workWhitelist: [],
+    workBlacklist: [],
+    authorWhitelist: [],
+    authorBlacklist: [],
+    cooldownMs: 0,
+    maxPerHour: 0,
+    maxTurns: 3,
+    skipOwnerReplied: false,
+    skipAvatarReplied: false,
+    commentMaxAgeHours: 0,
+    model: '',
+    ...over,
+  }
+}
+
+/** 主人作品 / 其他作者作品：两套完全独立的矩阵 */
+export function defaultOwnerWorksMatrix(): TriggerMatrix {
+  return {
+    ownerMentionsAvatar: defaultRule({ enabled: true, mode: 'inherit' }),
+    anyoneMentionsAvatar: defaultRule({ enabled: false, mode: 'draft', approvalRequired: true }),
+    anyoneMentionsOwner: defaultRule({ enabled: false, mode: 'inherit', approvalRequired: true }),
+    replyToAvatarComment: defaultRule({ enabled: false, mode: 'inherit' }),
+    replyToOwnerComment: defaultRule({ enabled: false, mode: 'inherit', approvalRequired: true }),
+    newComment: defaultRule({ enabled: false, mode: 'draft' }),
+    questionComment: defaultRule({ enabled: false, mode: 'draft' }),
+    ownerTask: defaultRule({ enabled: true, mode: 'inherit' }),
+  }
+}
+
+export function defaultOtherWorksMatrix(): TriggerMatrix {
+  return {
+    ownerMentionsAvatar: defaultRule({ enabled: true, mode: 'inherit' }),
+    anyoneMentionsAvatar: defaultRule({ enabled: false, mode: 'approval' }),
+    anyoneMentionsOwner: defaultRule({ enabled: false, mode: 'approval', approvalRequired: true }),
+    replyToAvatarComment: defaultRule({ enabled: false, mode: 'draft' }),
+    replyToOwnerComment: defaultRule({ enabled: false, mode: 'approval' }),
+    newComment: defaultRule({ enabled: false, mode: 'disabled' }),
+    questionComment: defaultRule({ enabled: false, mode: 'approval' }),
+    ownerTask: defaultRule({ enabled: true, mode: 'inherit' }),
+  }
+}
+
+export interface TriggersFeature {
+  /** 主人作品下的规则矩阵 */
+  ownerWorks: TriggerMatrix
+  /** 其他作者作品下的规则矩阵 */
+  otherWorks: TriggerMatrix
   scopes: { ownerWorks: boolean; otherWorks: boolean }
   requireVideoUnderstanding: boolean
   replyTarget: 'triggering_comment' | 'original_question' | 'thread_root' | 'owner_specified' | 'agent_choice'
   maxRepliesPerWorkPerHour: number
-}
-
-export interface CommentReplyFeature {
-  enabled: boolean
-  mode: FeatureMode
-  ownerOnly: boolean
-  maxConversationTurns: number
-  stopWhenResolved: boolean
 }
 
 export interface CreatorWatchFeature {
@@ -182,18 +267,26 @@ export interface DouyinConfig {
       restartOnCrash: boolean
     }
     mock: { enabled: boolean }
+    /**
+     * 非公开 web 接口（页内 fetch）。
+     * 依据 §4：未经平台授权的非公开接口不得成为生产默认能力，
+     * 因此默认全关；`writes` 仅用于探针诊断，**不接入发送链路**。
+     */
+    unofficialApi: { enabled: boolean; reads: boolean; writes: boolean }
   }
   features: {
     privateMessage: PrivateMessageFeature
     group: GroupFeature
-    mention: MentionFeature
-    commentReply: CommentReplyFeature
+    triggers: TriggersFeature
     creatorWatch: CreatorWatchFeature
     otherWorks: OtherWorksFeature
   }
   media: MediaConfig
   memory: MemoryConfig
   policy: PolicyConfig
+  /** 关系与情绪各自独立开关（不再共用 memory.enabled） */
+  relationship: { enabled: boolean; halfLifeDays: number }
+  mood: { enabled: boolean; halfLifeHours: number }
   /** L3/L4 覆盖表 */
   works: WorkOverride[]
   contacts: ContactOverride[]
@@ -249,6 +342,7 @@ export const DEFAULT_CONFIG: DouyinConfig = {
       restartOnCrash: true,
     },
     mock: { enabled: true },
+    unofficialApi: { enabled: false, reads: false, writes: false },
   },
   features: {
     privateMessage: {
@@ -276,26 +370,13 @@ export const DEFAULT_CONFIG: DouyinConfig = {
       proactiveDiscussion: false,
       understandSharedVideo: true,
     },
-    mention: {
-      enabled: true,
-      mode: 'inherit',
-      triggers: {
-        ownerMentionsAvatar: { enabled: true, mode: 'inherit' },
-        trustedUserMentionsAvatar: { enabled: false, mode: 'approval' },
-        anyoneMentionsAvatar: { enabled: false, mode: 'draft' },
-        anyoneMentionsOwner: { enabled: false, mode: 'inherit' },
-      },
+    triggers: {
+      ownerWorks: defaultOwnerWorksMatrix(),
+      otherWorks: defaultOtherWorksMatrix(),
       scopes: { ownerWorks: true, otherWorks: true },
-      requireVideoUnderstanding: true,
+      requireVideoUnderstanding: false,
       replyTarget: 'original_question',
       maxRepliesPerWorkPerHour: 10,
-    },
-    commentReply: {
-      enabled: false,
-      mode: 'inherit',
-      ownerOnly: false,
-      maxConversationTurns: 3,
-      stopWhenResolved: true,
     },
     creatorWatch: {
       enabled: false,
@@ -368,6 +449,8 @@ export const DEFAULT_CONFIG: DouyinConfig = {
     rateLimitEnabled: true,
     untrustedContentPolicy: 'wrap',
   },
+  relationship: { enabled: false, halfLifeDays: 30 },
+  mood: { enabled: false, halfLifeHours: 6 },
   works: [],
   contacts: [],
 }
