@@ -1,0 +1,40 @@
+{
+  "name": "dsh-aurabot-douyin",
+  "version": "0.1.0",
+  "description": "基于 DeepSeek Harness 的抖音 AI 社交分身：双账号感知、独立人格与长期记忆、视频理解、可配置自动化",
+  "type": "module",
+  "main": "src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "files": [
+    "src",
+    "cordis.patch.yml",
+    "docs"
+  ],
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test test/unit/*.test.ts test/integration/*.test.ts",
+    "test:unit": "node --experimental-strip-types --test test/unit/*.test.ts",
+    "probe:env": "node --experimental-strip-types probes/env-probe.ts",
+    "probe:ws": "node --experimental-strip-types probes/ws-cdp-probe.ts",
+    "probe:coverage": "node --experimental-strip-types probes/ws-coverage.ts",
+    "probe:shape": "node --experimental-strip-types probes/page-shape.ts"
+  },
+  "license": "MIT",
+  "private": true,
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^5.6.0"
+  }
+}

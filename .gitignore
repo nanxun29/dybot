@@ -1,0 +1,13 @@
+node_modules/
+dist/
+*.log
+.DS_Store
+
+# 参考仓库浅克隆产物：不提交，用 scripts/fetch-research.sh 复现
+research/vendor/
+
+# 本地运行数据
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

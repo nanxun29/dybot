@@ -1,0 +1,147 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { openDb } from '../../src/store/db.ts'
+import { createMockChannel } from '../../src/channel/mock-adapter.ts'
+import { Pipeline } from '../../src/runtime/pipeline.ts'
+import { Scheduler } from '../../src/runtime/scheduler.ts'
+import { AvatarGroupWatcher, AvatarNotificationWatcher, OwnerCreatorWatcher, OwnerNotificationWatcher, WatcherBus } from '../../src/runtime/watchers.ts'
+import { DEFAULT_CONFIG } from '../../src/config/schema.ts'
+
+const ctxIds = { ownerUid: '1001', avatarUid: '2002' }
+
+test('Owner 通知：有评论 ID 才是高可信，否则低可信', () => {
+  const ch = createMockChannel({ role: 'owner' })
+  const w = new OwnerNotificationWatcher(ch, ctxIds)
+  const withId = w.map({ type: 'owner.mention', actorId: '9009', workId: 'w1', commentId: 'c1' }, 1000)!
+  assert.equal(withId.confidence, 'high')
+  assert.equal(withId.locator, 'notify-ids')
+
+  const noId = w.map({ type: 'owner.mention', actorId: '9009', workId: 'w1' }, 1000)!
+  assert.equal(noId.confidence, 'low')
+  assert.equal(noId.receivedBy, 'owner')
+  assert.equal(noId.sendAs, 'avatar', 'Owner 收到，但发送账号永远是 Avatar')
+})
+
+test('Owner 作品监控：跳过主人自己的评论，且增量不重复', async () => {
+  const comments = {
+    w1: [
+      { commentId: 'c1', authorId: '9009', authorName: '甲', text: '这是什么模型' },
+      { commentId: 'c2', authorId: '1001', authorName: '主人', text: '我自己的评论' },
+    ],
+  }
+  const ch = createMockChannel({ role: 'owner', comments })
+  const w = new OwnerCreatorWatcher(ch, ctxIds, () => ['w1'])
+
+  const first = await w.poll()
+  assert.equal(first.length, 1, '主人的评论必须被跳过')
+  assert.equal(first[0]?.commentId, 'c1')
+  assert.equal(first[0]?.workAuthorId, '1001')
+
+  const second = await w.poll()
+  assert.equal(second.length, 0, '同一评论不应重复产出')
+})
+
+test('群聊 @ 判定只看 uid：@ 了别人才算普通群消息', () => {
+  const ch = createMockChannel({ role: 'avatar' })
+  const w = new AvatarGroupWatcher(ch, ctxIds)
+
+  const mentioned = w.map({ type: 'group.received', groupId: 'g1', actorId: '9009', text: '在吗', mentionedUserIds: ['2002'] }, 1)!
+  assert.equal(mentioned.type, 'group.mention')
+  assert.equal(mentioned.locator, 'mention')
+
+  const other = w.map({ type: 'group.received', groupId: 'g1', actorId: '9009', text: '@别人', mentionedUserIds: ['3333'] }, 1)!
+  assert.equal(other.type, 'group.received')
+})
+
+test('私信 watcher：会话对得上即高可信，事件来源如实记录', () => {
+  const ch = createMockChannel({ role: 'avatar' })
+  const bus = new WatcherBus({
+    pipeline: {} as never,
+    owner: createMockChannel({ role: 'owner' }),
+    avatar: ch,
+    ctx: ctxIds,
+  })
+  assert.equal(bus.ids.length, 5)
+  assert.ok(bus.ids.includes('AvatarDMWatcher'))
+
+  const dm = bus.watchers.find((x) => x.id === 'AvatarDMWatcher')!
+  const e = dm.map({ type: 'dm.received', conversationId: 'conv1', actorId: '9009', text: '在吗', source: 'ws' }, 1)!
+  assert.equal(e.confidence, 'high')
+  assert.equal(e.source, 'ws')
+  assert.equal(e.conversationId, 'conv1')
+})
+
+test('总线：群 @ 事件走通 pipeline 并发出，且只发一次', async () => {
+  const cfg = structuredClone(DEFAULT_CONFIG)
+  cfg.accounts.owner.uid = '1001'
+  cfg.accounts.avatar.uid = '2002'
+  cfg.runtime.mode = 'auto'
+  cfg.features.group.enabled = true
+  cfg.features.group.mode = 'auto'
+  cfg.features.group.mentionOnly = true
+
+  const db = openDb(':memory:')
+  const owner = createMockChannel({ role: 'owner' })
+  const avatar = createMockChannel({ role: 'avatar' })
+  const pipeline = new Pipeline({
+    db,
+    getConfig: () => cfg,
+    owner,
+    avatar,
+    scheduler: new Scheduler({ maxConcurrent: 1 }),
+    compose: () => '好的',
+  })
+
+  const bus = new WatcherBus({ pipeline, owner, avatar, ctx: ctxIds })
+  const r = await bus.deliver({
+    type: 'group.received',
+    groupId: 'g1',
+    actorId: '9009',
+    text: '@机器人 在吗',
+    mentionedUserIds: ['2002'],
+    seq: '11',
+  })
+
+  assert.equal(r?.watcher, 'AvatarGroupWatcher')
+  assert.equal(r?.status, 'sent')
+  assert.equal(avatar.sent().length, 1)
+  assert.deepEqual(avatar.sent()[0]?.target, { kind: 'group', groupId: 'g1' })
+
+  // 同一条再来一次：合并 + 幂等，不再发送
+  const again = await bus.deliver({
+    type: 'group.received',
+    groupId: 'g1',
+    actorId: '9009',
+    text: '@机器人 在吗',
+    mentionedUserIds: ['2002'],
+    seq: '11',
+  })
+  assert.equal(again?.status, 'duplicate_task')
+  assert.equal(avatar.sent().length, 1)
+})
+
+test('未 @ 机器人的群消息：记录但不回复', async () => {
+  const cfg = structuredClone(DEFAULT_CONFIG)
+  cfg.accounts.avatar.uid = '2002'
+  cfg.accounts.owner.uid = '1001'
+  cfg.runtime.mode = 'auto'
+  cfg.features.group.enabled = true
+  cfg.features.group.mentionOnly = true
+
+  const db = openDb(':memory:')
+  const owner = createMockChannel({ role: 'owner' })
+  const avatar = createMockChannel({ role: 'avatar' })
+  const pipeline = new Pipeline({ db, getConfig: () => cfg, owner, avatar, compose: () => 'x' })
+  const bus = new WatcherBus({ pipeline, owner, avatar, ctx: ctxIds })
+
+  const r = await bus.deliver({ type: 'group.received', groupId: 'g1', actorId: '9009', text: '随便聊聊', mentionedUserIds: [] })
+  assert.equal(r?.status, 'ignored')
+  assert.equal(r?.reason, 'not_mentioned')
+  assert.equal(avatar.sent().length, 0)
+})
+
+test('Avatar 通知 watcher 只接 @ 与评论回复两类', () => {
+  const w = new AvatarNotificationWatcher(createMockChannel({ role: 'avatar' }), ctxIds)
+  assert.equal(w.map({ type: 'avatar.mention', actorId: '9009', commentId: 'c1', workId: 'w1' }, 1)!.type, 'avatar.mention')
+  assert.equal(w.map({ type: 'dm.received' } as never, 1), null)
+})

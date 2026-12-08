@@ -1,0 +1,312 @@
+import type { Db } from '../store/db.ts'
+import type { ChannelEvent, Outbound, SendReceipt, SendTarget } from '../types.ts'
+import type { DouyinConfig } from '../config/schema.ts'
+import type { DouyinChannel } from '../channel/contract.ts'
+import { primaryKey } from '../core/dedupe.ts'
+import { relationOf } from '../config/merge.ts'
+import { decideTrigger } from '../policy/trigger.ts'
+import { decideReply } from '../policy/reply.ts'
+import { gateDelivery, featureModeOf, isFeatureStillEnabled } from '../policy/delivery.ts'
+import { sessionKeyFor } from './session-key.ts'
+import { Scheduler } from './scheduler.ts'
+import {
+  appendEvent,
+  countSendsSince,
+  createTask,
+  getEvent,
+  getSend,
+  lastSendAt,
+  logAudit,
+  recordSend,
+  recoverTasks,
+  setEventStatus,
+  setTaskStatus,
+  touchContact,
+} from '../store/repos.ts'
+
+export type IngestStatus =
+  | 'ignored'
+  | 'recorded'
+  | 'awaiting_agent'
+  | 'dropped'
+  | 'no_target'
+  | 'blocked'
+  | 'sent'
+  | 'send_failed'
+  | 'send_uncertain'
+  | 'duplicate_task'
+
+export interface PipelineResult {
+  status: IngestStatus
+  reason: string
+  eventId?: string
+  taskId?: string
+  receipt?: SendReceipt
+}
+
+export interface PipelineDeps {
+  db: Db
+  getConfig: () => DouyinConfig
+  avatar: DouyinChannel
+  owner?: DouyinChannel
+  scheduler?: Scheduler
+  now?: () => number
+  /** 生成回复正文；P1 未接 Agent 时返回 undefined → 任务停在 awaiting_agent */
+  compose?: (event: ChannelEvent, cfg: DouyinConfig) => Promise<string | undefined> | string | undefined
+  /** 内容是否敏感（隐私/商务/争议），默认不敏感 */
+  isSensitive?: (event: ChannelEvent) => boolean
+}
+
+const startOfDay = (now: number): number => {
+  const d = new Date(now)
+  d.setHours(0, 0, 0, 0)
+  return d.getTime()
+}
+
+export class Pipeline {
+  private readonly db: Db
+  private readonly deps: PipelineDeps
+  private readonly scheduler: Scheduler
+  private readonly now: () => number
+
+  constructor(deps: PipelineDeps) {
+    this.deps = deps
+    this.db = deps.db
+    this.scheduler = deps.scheduler ?? new Scheduler({ maxConcurrent: deps.getConfig().runtime.limits.maxConcurrentSessions })
+    this.now = deps.now ?? (() => Date.now())
+  }
+
+  /** 进程启动时调用：把中断的任务重新排队 */
+  resume(): number {
+    const n = recoverTasks(this.db, this.now())
+    if (n > 0) {
+      this.audit({ stage: 'recovery', decision: 'requeue', reason: `${n} 个任务从 running 恢复到 queued`, at: this.now() })
+    }
+    return n
+  }
+
+  private audit(entry: Parameters<typeof logAudit>[1]): void {
+    logAudit(this.db, entry)
+  }
+
+  /** 事件入口。返回结果便于测试断言；生产可 fire-and-forget。 */
+  async ingest(input: Partial<ChannelEvent> & Pick<ChannelEvent, 'type'>): Promise<PipelineResult> {
+    const cfg = this.deps.getConfig()
+    const at = input.at ?? this.now()
+    const actorId = input.actorId
+    const relation = input.actorRelation ?? relationOf(cfg, actorId)
+    const isCommentLike =
+      input.type === 'comment.created' ||
+      input.type === 'owner.mention' ||
+      input.type === 'avatar.mention' ||
+      input.type === 'comment.replied' ||
+      input.type === 'owner.comment.replied'
+
+    const event: ChannelEvent = {
+      id: 'pending',
+      at,
+      receivedBy: input.receivedBy ?? 'avatar',
+      // 决策 D2：Owner 只读，任何事件最终都由 Avatar 执行
+      sendAs: 'avatar',
+      type: input.type,
+      actorId,
+      actorRelation: relation,
+      actorName: input.actorName,
+      workId: input.workId,
+      workAuthorId: input.workAuthorId,
+      threadId: input.threadId,
+      commentId: input.commentId,
+      parentCommentId: input.parentCommentId,
+      replyTargetId: input.replyTargetId,
+      groupId: input.groupId,
+      conversationId: input.conversationId,
+      seq: input.seq,
+      text: input.text,
+      media: input.media,
+      source: input.source ?? 'ws',
+      // 公开评论类默认低可信，除非上游给了定位依据
+      confidence: input.confidence ?? (isCommentLike ? 'low' : 'high'),
+      locator: input.locator,
+    }
+    event.id = primaryKey(event)
+
+    const appended = appendEvent(this.db, event)
+    const stored = appended.event
+
+    if (!appended.isNew) {
+      this.audit({
+        stage: 'dedupe',
+        eventId: stored.id,
+        decision: 'merged',
+        reason: `命中 ${appended.matchedKey ?? 'unknown'}`,
+        detail: { filled: appended.filled },
+        at: this.now(),
+      })
+    }
+
+    if (actorId) touchContact(this.db, actorId, relation, at, event.actorName)
+
+    const trigger = decideTrigger(stored, cfg)
+    this.audit({
+      stage: 'trigger',
+      eventId: stored.id,
+      decision: trigger.allow ? `allow:${trigger.intent}` : 'deny',
+      reason: trigger.reason,
+      detail: { feature: trigger.feature, mode: trigger.mode, triggerId: trigger.triggerId },
+      at: this.now(),
+    })
+
+    if (!trigger.allow) {
+      setEventStatus(this.db, stored.id, 'ignored')
+      return { status: 'ignored', reason: trigger.reason, eventId: stored.id }
+    }
+
+    if (trigger.intent === 'record') {
+      setEventStatus(this.db, stored.id, 'recorded')
+      return { status: 'recorded', reason: trigger.reason, eventId: stored.id }
+    }
+
+    const sessionKey = sessionKeyFor(stored, cfg)
+    const { task, isNew } = createTask(this.db, {
+      eventId: stored.id,
+      sessionKey,
+      intent: trigger.intent,
+      mode: trigger.mode,
+      replyTargetId: stored.replyTargetId ?? stored.commentId,
+      now: this.now(),
+    })
+
+    if (!isNew) {
+      return { status: 'duplicate_task', reason: 'task_exists', eventId: stored.id, taskId: task.id }
+    }
+
+    this.audit({
+      stage: 'route',
+      eventId: stored.id,
+      taskId: task.id,
+      decision: 'enqueued',
+      reason: sessionKey,
+      at: this.now(),
+    })
+
+    return this.scheduler.run(sessionKey, () => this.execute(task.id, stored.id))
+  }
+
+  /** 执行一个任务：回复决策 → 闸门 → 发送 */
+  private async execute(taskId: string, eventId: string): Promise<PipelineResult> {
+    const cfg = this.deps.getConfig()
+    const stored = this.requireEvent(eventId)
+
+    const text = await this.deps.compose?.(stored, cfg)
+    if (!text) {
+      setTaskStatus(this.db, taskId, 'awaiting_agent', 'no_composer', this.now())
+      this.audit({ stage: 'reply', eventId, taskId, decision: 'awaiting_agent', reason: 'composer_not_ready', at: this.now() })
+      return { status: 'awaiting_agent', reason: 'composer_not_ready', eventId, taskId }
+    }
+
+    const mode = featureModeOf(cfg, stored)
+    const sensitive = this.deps.isSensitive?.(stored) ?? false
+    const reply = decideReply(
+      {
+        mode,
+        confidence: stored.confidence,
+        isPublic: stored.type !== 'dm.received' && stored.type !== 'group.received' && stored.type !== 'group.mention',
+        sensitive,
+      },
+      cfg,
+    )
+    this.audit({ stage: 'reply', eventId, taskId, decision: reply.action, reason: reply.reason, at: this.now() })
+
+    if (reply.action === 'drop') {
+      setTaskStatus(this.db, taskId, 'dropped', reply.reason, this.now())
+      return { status: 'dropped', reason: reply.reason, eventId, taskId }
+    }
+    if (reply.action === 'draft' || reply.action === 'approval') {
+      setTaskStatus(this.db, taskId, reply.action, reply.reason, this.now())
+      return { status: 'awaiting_agent', reason: reply.reason, eventId, taskId }
+    }
+
+    const target = this.buildTarget(stored)
+    if (!target) {
+      setTaskStatus(this.db, taskId, 'blocked', 'no_target', this.now())
+      this.audit({ stage: 'delivery', eventId, taskId, decision: 'blocked', reason: 'no_target', at: this.now() })
+      return { status: 'no_target', reason: 'no_target', eventId, taskId }
+    }
+
+    const operationId = `op:${taskId}`
+    const existing = getSend(this.db, operationId)
+    const now = this.now()
+    const gate = gateDelivery({
+      event: stored,
+      cfg,
+      sendAs: stored.sendAs,
+      target,
+      mode,
+      featureEnabled: isFeatureStillEnabled(cfg, stored),
+      now,
+      stats: {
+        sendsToday: countSendsSince(this.db, startOfDay(now)),
+        lastSendAt: lastSendAt(this.db),
+        duplicateOperation: Boolean(existing),
+      },
+    })
+
+    if (!gate.allow) {
+      setTaskStatus(this.db, taskId, 'blocked', gate.reason, now)
+      this.audit({ stage: 'delivery', eventId, taskId, decision: 'blocked', reason: gate.reason, at: now })
+      return { status: 'blocked', reason: gate.reason, eventId, taskId }
+    }
+
+    setTaskStatus(this.db, taskId, 'running', undefined, now)
+    let receipt: SendReceipt
+    try {
+      const outbound: Outbound = { target, content: text }
+      receipt = await this.deps.avatar.send(outbound, operationId)
+    } catch (error) {
+      const code = (error as { code?: string }).code ?? 'E_SEND'
+      receipt = { status: 'failed', code, at: this.now() }
+    }
+
+    recordSend(this.db, { operationId, eventId, taskId, target, receipt })
+    this.audit({
+      stage: 'send',
+      eventId,
+      taskId,
+      decision: receipt.status,
+      reason: receipt.code,
+      detail: { target },
+      at: this.now(),
+    })
+
+    if (receipt.status === 'confirmed') {
+      setTaskStatus(this.db, taskId, 'sent', undefined, this.now())
+      setEventStatus(this.db, eventId, 'handled')
+      return { status: 'sent', reason: 'confirmed', eventId, taskId, receipt }
+    }
+
+    const status: IngestStatus = receipt.status === 'uncertain' ? 'send_uncertain' : 'send_failed'
+    setTaskStatus(this.db, taskId, receipt.status, receipt.code, this.now())
+    return { status, reason: receipt.code ?? receipt.status, eventId, taskId, receipt }
+  }
+
+  private buildTarget(e: ChannelEvent): SendTarget | undefined {
+    if (e.type === 'dm.received') {
+      if (!e.conversationId) return undefined
+      return { kind: 'dm', conversationId: e.conversationId }
+    }
+    if (e.type === 'group.received' || e.type === 'group.mention') {
+      if (!e.groupId) return undefined
+      return { kind: 'group', groupId: e.groupId }
+    }
+    const workId = e.workId
+    const commentId = e.replyTargetId ?? e.commentId
+    if (!workId || !commentId) return undefined
+    return { kind: 'comment', workId, commentId }
+  }
+
+  private requireEvent(eventId: string): ChannelEvent {
+    const e = getEvent(this.db, eventId)
+    if (!e) throw new Error(`事件不存在：${eventId}`)
+    return e
+  }
+}

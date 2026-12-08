@@ -1,0 +1,168 @@
+# 探针记录（真实结果，不是计划）
+
+> 每条记录都注明：**在哪台机器、什么时间、跑的命令、原始输出要点、结论**。
+> 状态词只有六种，不允许含糊：
+> **已实现**（代码在仓库里）· **Mock 验证**（单测用假通道跑通）· **真实环境验证**（真浏览器/真容器跑通）·
+> **部分支持**（可行但有硬限制）· **尚未验证**（没跑过）· **不支持**（无合规路径或本期不做）。
+
+---
+
+## 探针 1 · 环境基线
+
+- 时间：2026-12-08 16:0x（GMT+8）
+- 机器：Windows 11，Node v22.23.4，Chrome 158.0.8127.108
+- 命令：`node --experimental-strip-types probes/env-probe.ts`
+
+| 项 | 结果 | 说明 |
+|---|---|---|
+| platform | win32 x64 | 非目标部署平台 |
+| node | v22.23.4 | 满足 `node:sqlite` 要求（≥22.13） |
+| node:sqlite | ✓ DatabaseSync + FTS5 | 本项目只用普通表 + 自研 BM25 |
+| ffmpeg / ffprobe | ✗ 未安装 | **P3 媒体管线在本机无法验证** |
+| browser | ✓ Chrome 158 | 可用于 CDP 探针 |
+| docker | client ✓ / **daemon 未运行** | **容器方案本机无法验证** |
+| DISPLAY | 空 | Windows 无 X11 |
+| linux-runtime | ✗（Windows） | **Linux 结论必须在目标机复跑本探针** |
+
+**结论**：本机能验证「CDP 机制」与「纯逻辑」，**不能验证 Linux/容器/ffmpeg**。这三项都必须在目标环境复跑，未跑之前一律按「尚未验证」处理。
+
+---
+
+## 探针 2 · V12：CDP 原生 Network 事件被动监听（真实环境验证 ✅）
+
+- 目的：确认**不修改页面 WebSocket 构造函数、不包 send**，只用 CDP 原生事件能否看到页面既有连接上的双向帧。
+- 做法：本地起 HTTP+WS 服务 → 页面自己 `new WebSocket()` 并收发改 JSON → Chrome（headless=new）+ `Network.enable` → 只监听四个事件。
+- 命令：`node --experimental-strip-types probes/ws-cdp-probe.ts`
+- 代码：`probes/ws-cdp-probe.ts`、`src/channel/cdp/{client,ws-observer}.ts`
+
+原始输出要点：
+
+```json
+{
+  "browser": "Chrome/158.0.8127.108",
+  "created": 1,
+  "frames": 2,
+  "received": 1,
+  "sent": 1,
+  "jsonParsed": 2,
+  "sample": [
+    "sent:{\"hello\":1,\"from\":\"page\"}",
+    "received:{\"echo\":\"{\\\"hello\\\":1,\\\"from\\\":\\\"page\\\"}\",\"from\":\"server\"}"
+  ],
+  "serverSawClientFrame": "{\"hello\":1,\"from\":\"page\"}",
+  "verdict": "CDP 原生 Network 事件可以被动观测既有 WebSocket（机制可用）"
+}
+```
+
+**已验证**：
+1. `Network.webSocketCreated` 能拿到新建连接（含 URL，可用于分类）。
+2. `Network.webSocketFrameSent` / `FrameReceived` 双向都能拿到 payload，且与服务端/页面侧数据完全一致。
+3. 全程页面侧无任何注入证据（页面 `window.__probe` 只记录它自己的逻辑）。
+4. 二进制帧会被标为 `binary-unparsed`，不会被当成已理解。
+
+**未验证（明确列出，不要外推）**：
+- 抖音真实端点是否也走 WS、URL 能否按 `ws-urls.ts` 的启发式分类。
+- 抖音 IM 帧是否为 protobuf/加密——若是，则 `parsed` 恒为 `binary-unparsed`，业务必须回退 DOM/轮询。
+- 私信/群聊/评论通知/@ 通知四类事件在 WS 上的**真实覆盖率**。
+- 长时间运行的帧量、内存与限流阈值是否合适（当前默认 256KB/帧、120 帧/秒）。
+
+**结论**：机制 = **真实环境验证通过**；抖音覆盖 = **尚未验证**（需登录态，属 V12 剩余部分）。
+
+---
+
+## 探针 3 · G1：`ctx.im` 第三方平台注册
+
+- 状态：**尚未验证（环境阻塞）**
+- 原因：本机没有 DSH 运行时（无 `dsh` CLI、无宿主进程），无法加载探针插件。
+- 影响：不阻塞 P2 的浏览器通道开发，但**影响事件持久化/回执/重试/Session 集成是"复用 ctx.im"还是"自建 ledger"**。
+- 计划：在装有 DSH 的目标机执行 `probes/g1-im-probe.ts`（待写），判据：
+  1. `imConnector.registerPlatform({ id: 'douyin', ... })` 是否被接受；
+  2. 事件能否落 `im_messages` 且 `seq` 递增；
+  3. `ctx.im.send` 的 `confirmed/failed/uncertain` 三态是否与我们的 `SendReceipt` 语义一致；
+  4. `sessions.deliver` 的 `steer/followup/inject` 是否能映射到我们的调度器。
+
+---
+
+## 探针 4 · V10/V15：双 Profile 同时在线
+
+- 状态：**尚未验证（环境阻塞）**
+- 已就绪：`deploy/docker-compose.yml` 已按「一账号一容器」拆好两个 sidecar（`profile-owner` / `profile-avatar` 独立卷），`deploy/start-chrome.sh` 用 `--user-data-dir` 隔离、CDP 绑回环、socat 转发。
+- 本机不可验证的原因：Docker daemon 未运行；WSL 被安全策略禁止（不绕过）。
+- 复跑方式（目标机）：`docker compose -f deploy/docker-compose.yml up -d` → 分别 `curl 127.0.0.1:9223/json/version`（容器内）→ noVNC 两个端口分别扫码 → 观察 `profile-*` 卷各自出现 `Cookies`。
+- 判据：两账号同时在线 30 分钟不掉线；一边登出不影响另一边；重启容器后登录态仍在。
+
+---
+
+## 探针 5 · Linux 三种运行模式
+
+| 模式 | 状态 | 备注 |
+|---|---|---|
+| `headless` | 尚未验证 | 参数已由 `planLaunch()` 生成并有单测；真机未跑 |
+| `xvfb` | 尚未验证 | `deploy/Dockerfile.browser` + supervisord 已就绪；未构建 |
+| `remote-cdp` | 尚未验证 | compose 已按 sidecar 形态写好；未联调 |
+
+已知风险（来自参考实现，需自行验证）：
+- 无头下扫码/过验证码不可行 → 必须用 `xvfb` + noVNC 完成首次登录，再用 `headless` 长跑。
+- 机房 IP 风控比家庭宽带严，评论/私信频率要更保守。
+- ≤2G 内存跑两个 Chromium 很紧张 → compose 里限制并发、不要同机跑更多实例。
+
+---
+
+## 探针 6 · V9：Owner 通知字段完整性
+
+- 状态：**尚未验证（无登录态）**
+- 已知（来自源码阅读，非实测）：机器人账号通知面板类型为 `mention / comment_reply / like_danmaku / follow`，对象字段以展示文本为主，**未见 workId/commentId**。
+- 影响：决定 CreatorWatch 是「通知驱动」还是「通知触发 + 页面补全」。当前实现按后者设计（`locator: 'notify-ids' | 'page-query'`）。
+- 复跑方式：Owner 账号登录后，`probes/owner-notify-probe.ts`（待写）导出通知对象的 JSON 全字段，检查是否含 ID。
+
+---
+
+## 探针 7 · V4 群聊结构 / V2-V3 评论 @ 与楼中楼
+
+- 状态：**尚未验证（无登录态）**
+- 已就绪：`WsObserver` + `classifyWsUrl`（启发式）+ 评论/群聊的领域模型（`CommentNode` / `group_members` 表）。
+- 判据：
+  - V4：群会话是否有稳定 `groupId`、成员是否有稳定 `uid`、@ 是否以 `mentionedUserIds` 形式出现、引用消息能否拿到被引内容。
+  - V2：评论对象是否含 `text_extra`（@ 解析）与 `reply_comment_total`。
+  - V3：`/comment/list/reply/` 是否可用、楼中楼是否可分页。
+
+---
+
+## 探针工具清单（已实现，等待目标机执行）
+
+| 工具 | 用途 | 对应验证项 | 状态 |
+|---|---|---|---|
+| `probes/env-probe.ts` | 环境基线（node/sqlite/ffmpeg/浏览器/docker/DISPLAY） | 部署前提 | **已在本机运行** |
+| `probes/ws-cdp-probe.ts` | 本地起 WS 服务 + 真 Chrome，验证 CDP 原生事件能被动看到双向帧 | V12（机制） | **真实环境验证通过** |
+| `probes/ws-coverage.ts` | 连到**已登录**的 CDP，按端点统计帧（文本/二进制/双向），用于判断私信/群/评论/通知各走哪条连接 | V12 覆盖、V4、V2 | **已实现，未运行**（无登录态） |
+| `probes/page-shape.ts --preset login\|notify\|comments\|groups` | 在已登录页面导出结构（含 `text_extra`/commentId/awemeId 线索），拿不到就报 `found:false` | V9、V4、V2、V3 | **已实现，未运行** |
+
+用法示例（目标机）：
+
+```bash
+node --experimental-strip-types probes/page-shape.ts --endpoint http://127.0.0.1:9222 --preset notify
+node --experimental-strip-types probes/ws-coverage.ts --endpoint http://127.0.0.1:9222 --seconds 60
+```
+
+> 注意：`ws-coverage` 的样本帧可能含用户内容，脚本已截断到 160 字符并替换长 hash；落盘前仍需自行判断。
+
+---
+
+## 状态汇总（截至本次记录）
+
+| 能力 | 状态 |
+|---|---|
+| CDP 客户端 / 被动 WS 监听机制 | **真实环境验证** |
+| 双账号 Profile 隔离（配置与部署脚本） | **已实现**，未在 Linux 验证 |
+| 三种运行模式参数生成 | **已实现 + Mock 验证** |
+| Docker Compose 部署 | **已实现**，未构建验证 |
+| 五个感知器（Owner 通知/主人作品、Avatar 通知/私信/群） | **已实现 + Mock 验证**（总线投递、@ 判定、增量不重复） |
+| 人格版本化 / BM25 记忆 / scope 隔离 | **已实现 + Mock 验证** |
+| 记忆自动抽取（规则层）/ 关系 / 情绪 | **已实现 + Mock 验证** |
+| 媒体抽帧计划 / 多模态内容组装 / 作品缓存 | **已实现 + Mock 验证**；真实 ffmpeg 未跑 |
+| Web 管理 API（9 个端点） | **已实现 + Mock 验证**；DSH slots 页面未做 |
+| 事件去重 / 三层幂等 / 发送闸门 / 急停 | **已实现 + Mock 验证** |
+| ffmpeg 抽帧（真实执行） | 代码已就绪；**本机 ffmpeg 缺失 → 尚未验证** |
+| DSH 多模态调用 | **尚未验证**（无 DSH 运行时，V13） |
+| 抖音私信/群聊/评论/@ 真实事件 | **尚未验证**（无登录态） |
+| Owner 通知字段完整性 | **尚未验证**（工具已就绪） |

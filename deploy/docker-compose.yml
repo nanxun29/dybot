@@ -1,0 +1,86 @@
+# 双账号浏览器 sidecar + 插件宿主
+#
+# 设计要点（对应 decisions.md D1/D2 与「Linux 硬性要求」）：
+#   - 一个账号 = 一个浏览器容器 = 一个 Profile = 一条 CDP 连接；
+#   - CDP（9222）**不映射到宿主**，只在 internal 网络内可达；
+#   - noVNC（6080）只绑到宿主 127.0.0.1，供人工扫码/过验证码，绝不暴露公网；
+#   - 两个账号各自独立重启，互不牵连。
+#
+# 用法：
+#   docker compose -f deploy/docker-compose.yml up -d                    # 只起浏览器
+#   docker compose -f deploy/docker-compose.yml --profile app up -d       # 连插件宿主一起起
+#   人工登录：ssh -L 6080:127.0.0.1:6080 <host> 然后本地打开 http://127.0.0.1:6080/vnc.html
+
+name: dsh-aurabot-douyin
+
+x-browser: &browser
+  build:
+    context: .
+    dockerfile: Dockerfile.browser
+  image: dsh-aurabot-douyin/browser:local
+  restart: unless-stopped
+  shm_size: 1gb
+  environment:
+    SCREEN: 1440x900x24
+    CDP_PORT: "9222"
+    HTTP_PROXY: ""
+    HTTPS_PROXY: ""
+    ALL_PROXY: ""
+    http_proxy: ""
+    https_proxy: ""
+    all_proxy: ""
+  networks: [internal]
+  security_opt:
+    - no-new-privileges:true
+
+services:
+  browser-owner:
+    <<: *browser
+    container_name: dy-browser-owner
+    volumes:
+      - profile-owner:/profile
+    ports:
+      # noVNC 只给本机；CDP 一个端口都不映射
+      - "127.0.0.1:6080:6080"
+
+  browser-avatar:
+    <<: *browser
+    container_name: dy-browser-avatar
+    volumes:
+      - profile-avatar:/profile
+    ports:
+      - "127.0.0.1:6081:6080"
+
+  # 插件宿主。需要预先按 DSH 官方方式装好 dsh 并挂载 DSH_HOME。
+  app:
+    image: node:22-bookworm-slim
+    profiles: ["app"]
+    restart: unless-stopped
+    depends_on:
+      browser-owner:
+        condition: service_healthy
+      browser-avatar:
+        condition: service_healthy
+    working_dir: /app
+    volumes:
+      - ..:/app:ro
+      - dsh-home:/data/dsh
+    environment:
+      DSH_HOME: /data/dsh
+      # 两个账号各自的 CDP 端点（容器内域名，不经过公网）
+      DOUYIN_OWNER_CDP: http://browser-owner:9222
+      DOUYIN_AVATAR_CDP: http://browser-avatar:9222
+      NODE_OPTIONS: --experimental-strip-types
+    command: ["node", "probes/env-probe.ts"]
+    networks: [internal]
+    ports:
+      - "127.0.0.1:8080:8080" # Web 管理界面（P5）
+
+networks:
+  internal:
+    driver: bridge
+
+volumes:
+  profile-owner:
+  profile-avatar:
+  dsh-home:

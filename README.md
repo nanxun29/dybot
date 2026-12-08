@@ -1,0 +1,84 @@
+# dsh-aurabot-douyin
+
+基于 DeepSeek Harness 的抖音 AI 社交分身：**双账号感知**（Owner 只读 + Avatar 执行）、独立人格、长期记忆、视频理解、可配置自动化。
+
+> **当前状态：P2 主体完成，等真实环境验证。**
+> 已完成：插件骨架、配置层、存储层、通道契约（Owner 只读）、三策略闸门、调度与编排、审计；
+> **五个感知器 + 事件总线**；**人格版本化**、**BM25 长期记忆（含自动抽取、关系、情绪）**；
+> **CDP 被动 WebSocket 监听（真实 Chrome 验证）**；**三种部署模式 + Docker Compose**；
+> **媒体抽帧计划 + 多模态内容组装 + 作品缓存**；**9 个 Web 管理 API**。
+> **113 个测试全绿，`tsc --noEmit` 零错误。**
+> 未验证（环境阻塞）：Linux 容器构建、真实 ffmpeg、抖音真实帧/页面结构、Owner 通知字段、DSH 多模态字段。
+> 逐项证据见 [`docs/probes.md`](docs/probes.md)。
+
+## 权威文档
+
+| 文档 | 作用 |
+|---|---|
+| [`docs/decisions.md`](docs/decisions.md) | **决策记录（ADR），最高权威**。D1–D6 与待验证项 V9–V15 |
+| [`docs/research.md`](docs/research.md) | 13 个参考仓库的真实能力、许可证、可复用边界 |
+| [`docs/architecture.md`](docs/architecture.md) | 双账号、五感知器、事件模型、会话键、并发与安全 |
+| [`docs/capability-matrix.md`](docs/capability-matrix.md) | 每项能力的状态与原因（full/partial/unavailable/unverified） |
+| [`docs/configuration.md`](docs/configuration.md) | 配置 schema、6 层优先级、校验、热更新语义 |
+| [`docs/implementation-plan.md`](docs/implementation-plan.md) | 阶段出口标准、32 条验收映射、决策门 |
+| [`docs/compatibility.md`](docs/compatibility.md) | 版本矩阵、部署形态、许可矩阵、已知坑 |
+| [`docs/probes.md`](docs/probes.md) | **真实探针记录**（含原始输出与明确的能力边界） |
+| [`deploy/README.md`](deploy/README.md) | Linux 三模式部署、一账号一容器、noVNC 登录 |
+
+## 三条被调研推翻的原始假设
+
+1. **不要自建事件总线/队列/会话路由。** DSH 已内建 `ctx.im`（消息落地、per-chat seq、去重、托管会话、幂等回执、`im/message` 与 `im/before-send` 瀑布）。
+2. **不要把它做成 Aurabot 模块。** Aurabot 模块 API 语义绑死 `private:<QQ>` 与 OneBot 消息段，评论线程与策略引擎映射不进去。
+3. **「网友 @ 主人」不是全站实时事件。** 机器人账号的通知面板只有它自己的通知；Owner 通知需独立登录 + 页面补全，且有延迟。
+
+## 运行测试
+
+```bash
+npm install          # 仅 typescript 与 @types/node
+npm test             # node --experimental-strip-types --test
+npm run typecheck    # tsc --noEmit
+npm run probe:env       # 环境基线（ffmpeg/docker/浏览器）
+npm run probe:ws        # 用真实 Chrome 验证 CDP 被动监听
+npm run probe:coverage  # 连已登录浏览器，统计各端点的 WS 帧（需 --endpoint/--seconds）
+npm run probe:shape     # 导出通知/评论/群列表结构（--preset notify|comments|groups|login）
+```
+
+测试不需要 DSH 宿主，也不需要登录抖音——编排层对通道只有接口依赖，用 `MockChannel` 驱动。
+
+## 代码结构（当前）
+
+```
+src/
+├── types.ts              事件/账号/回执的唯一词汇表（receivedBy ≠ sendAs）
+├── agent/                persona · memory(BM25/遗忘/scope) · extract · relationship(关系+情绪) · context(注入)
+├── channel/cdp/          CDP 客户端 · 被动 WS 监听 · URL 分类 · 启动计划
+├── media/                抽帧计划 · 多模态内容 · 作品缓存
+├── config/               schema · 校验（10 条规则）· 保守合并 · 读写
+├── core/dedupe.ts        四级去重键 + 字段补全（只填空不覆盖）
+├── store/                SQLite 迁移 + 事件/任务/发送/审计仓储
+├── channel/              通道契约 · Owner 只读 · Mock 适配器
+├── policy/               trigger（能否入队）· reply（到哪一步）· delivery（能否发）
+├── runtime/              session-key · scheduler · pipeline · watchers(五感知器) · mention
+├── web/routes.ts         9 个管理 API（纯 handler，易测）
+└── index.ts              DSH 插件入口（装配 + 路由注册 + Prompt 变量）
+```
+
+## 已实现的关键不变量（都有测试守着）
+
+- **Owner 永远不能发送**：只读通道的 `send` 直接抛 `E_OWNER_READONLY`；发送闸门也会拒绝 `sendAs !== 'avatar'`。
+- **急停压倒一切**：trigger 与 delivery 两处都检查，任意时刻生效。
+- **低可信目标不公开回复**：`confidence='low'` 的评论/@ 事件直接拒绝，宁可不发。
+- **同一事件只回一次**：事件去重 → 任务幂等 → 发送幂等，三层。
+- **模式只能更保守**：全局 `draft` + 联系人 `auto` 仍是 `draft`。
+- **观察模式不发送**：出厂 `observe`，只记录不回复。
+- **被动监听不改造页面**：只用 CDP `Network.webSocket*` 事件，不劫持页面 `WebSocket`/`send`。
+- **二进制帧不冒充已理解**：解不出来的帧标 `binary-unparsed`，业务退回 DOM/轮询。
+- **记忆按 scope 物理隔离**：公开评论会话读不到任何私信记忆（检索层强制）。
+- **关系/情绪关闭即 no-op**：关掉后读接口返回中性值、写接口不落库，不会偷偷影响回复。
+- **只发一次**：同一事件从 Owner 通知与 Avatar 页面各到一次，合并成一条事件、一个任务。
+
+## 许可与风险
+
+- 本项目代码 MIT。
+- 复用边界见 [`docs/compatibility.md`](docs/compatibility.md) §4 与 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)：**两个无 License 仓库（`dsh-douyin`、`dsh-bot-v2`）只作行为规格，不复制代码**。
+- 抖音未提供此类用途的官方接口；自动化操作**可能导致账号被限制或封禁**。本项目默认关闭一切自动发送，不提供绕过验证码/风控的能力。
