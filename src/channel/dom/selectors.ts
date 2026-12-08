@@ -1,6 +1,12 @@
 /**
  * 页面选择器集中管理：**只有这个文件可以出现 CSS 选择器**。
- * 每个目标给多个候选（data-e2e → class 前缀 → 语义兜底），
+ *
+ * 取值来源（不是猜的）：可运行参考实现里真机验证过的选择器
+ * - `research/vendor/dsh-douyin/bridge/cdp-bridge.js`（评论列表项/会话项）
+ * - `research/vendor/dsh-douyin/lib/service.js`（data-e2e="comment-item" 等）
+ * - `research/vendor/dsh-bot-v2/dsh-aurabot/src/douyin/site.js`（页内接口与元素）
+ *
+ * 多个候选按「data-e2e → class 前缀 → 语义兜底」排序；
  * 抖音改版时只改这里，不改业务。
  */
 export const SELECTORS = {
@@ -15,10 +21,13 @@ export const SELECTORS = {
     'iframe[src*="verify"]',
     'iframe[src*="captcha"]',
   ],
+  // dsh-douyin/bridge/cdp-bridge.js 原始写法，一字不差
   commentItem: [
     '[data-e2e="comment-item"]',
     '[class*="comment-item"]',
+    '[class*="CommentItem"]',
   ],
+  commentList: ['[data-e2e="comment-list"]'],
   commentText: [
     '[class*="comment-content"]',
     '[data-e2e="comment-content"]',
@@ -30,13 +39,15 @@ export const SELECTORS = {
   commentInput: [
     '[data-e2e="comment-input"]',
     '.comment-input-container textarea',
+    '[class*="comment-input"] div[contenteditable="true"]',
     'div[contenteditable="true"]',
   ],
   commentSubmit: [
     '[data-e2e="comment-publish"]',
     'button:has-text("发送")',
   ],
-  videoTag: ['video', 'video source'],
+  // dsh-douyin/bridge/cdp-bridge.js 用 querySelectorAll('video,audio') 探测播放器
+  videoTag: ['video', 'video source', 'audio'],
   workTitle: [
     '[data-e2e="video-desc"]',
     '[class*="video-info-detail"] h1',
@@ -45,11 +56,14 @@ export const SELECTORS = {
     '[data-e2e="video-author"]',
     '[class*="author-name"]',
   ],
+  // dsh-douyin：会话项 + 私信入口（im-entry）
   chatListRow: [
     '[data-e2e="conversation-item"]',
+    '[data-e2e="listDlgTest-container"] [class*="conversation"]',
     '[class*="conversation-item"]',
     '[class*="session-item"]',
   ],
+  chatEntry: ['[data-e2e="im-entry"]'],
   chatInput: [
     '[data-e2e="chat-input"]',
     'div[contenteditable="true"]',

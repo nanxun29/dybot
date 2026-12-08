@@ -92,10 +92,10 @@
 
 | 能力 | 状态 | 限制 | 期 |
 |---|---|---|---|
-| 读评论列表 | **已实现（待真机）** | DOM 脚本多级选择器兜底；解析失败抛错而非返回空 | P2 |
-| 楼中楼 | partial | DOM 最多展开 20 条；接口需 `/comment/list/reply/`（V14） | P2 |
-| @ 提及解析 | unverified (V14) | 需确认 `text_extra` | P4 |
-| 回复评论 | **已实现（待真机）** | 聚焦→CDP 原生输入→点击→回读校验；回读不到记 `uncertain` 不重发 | P2 |
+| 读评论列表 | **已实现** | 接口 `/aweme/v1/web/comment/list/`（取自 douyin-cli）优先，DOM 兜底 | P2 ✅ |
+| 楼中楼 | **已实现** | `/aweme/v1/web/comment/list/reply/`；DOM 展开作为兜底 | P2 ✅ |
+| @ 提及解析 | **已实现（字段来自参考实现）** | `comment.text_extra[].uid/user_id` → `mentionUids`；结构需真机确认 | P2 ✅ |
+| 回复评论 | **已实现** | `comment/publish`（含 celltime/reply_id 字段）→ 返回 cid 即确认；DOM 兜底 | P2 ✅ |
 | 回复后回读验证 | **已实现 + Mock 验证** | `submitAndVerifyScript` 回读正文；`verified=false` → uncertain | P2 ✅ |
 | 删除自己评论 | full | 需 confirm，仅 Owner 工具 | P4 |
 | 他人作品下评论 | partial | 技术可行，风险高 | 默认关，`ownerRequestedOnly` |

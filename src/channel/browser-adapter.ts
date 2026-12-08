@@ -4,6 +4,7 @@ import { NotSupportedError, OwnerReadOnlyError } from './contract.ts'
 import type { CdpClient } from './cdp/client.ts'
 import { SCRIPTS } from './dom/scripts.ts'
 import { extractFrames, planExtraction, type Runner } from '../media/frames.ts'
+import { createDouyinApi, DouyinApiError, type CommentDto, type DouyinApi } from './douyin-api.ts'
 
 /** 页面操作的最小抽象：测试里可整体替换，不依赖真浏览器 */
 export interface PageOps {
@@ -52,6 +53,9 @@ export function createPageOps(client: CdpClient): PageOps {
 export interface BrowserChannelOptions {
   role: AccountRole
   page: PageOps
+  /** 默认由 page 自动构造；测试可注入假实现 */
+  api?: DouyinApi
+  pageLoadedAt?: number
   /** 抽帧执行器（真实环境传 spawn 版，测试传 stub） */
   frameRunner?: Runner
   framesDir?: string
@@ -66,11 +70,22 @@ export interface BrowserChannel extends DouyinChannel {
   openWork(workId: string): Promise<void>
 }
 
+const toNode = (c: CommentDto): CommentNode => ({
+  commentId: c.cid,
+  authorId: c.uid,
+  authorName: c.nickname,
+  text: c.text,
+  replyCount: c.replyTotal,
+  mentionIds: c.mentionUids,
+})
+
 const asRecord = (v: unknown): Record<string, unknown> =>
   typeof v === 'object' && v !== null ? (v as Record<string, unknown>) : {}
 
 export function createBrowserChannel(opts: BrowserChannelOptions): BrowserChannel {
   const { role, page } = opts
+  // 接口优先、DOM 兜底：JSON 接口比抓 DOM 稳，但不是所有场景都可用
+  const api: DouyinApi = opts.api ?? createDouyinApi(page, { pageLoadedAt: opts.pageLoadedAt })
   const readOnly = role === 'owner'
   const now = opts.now ?? (() => Date.now())
   const handlers = new Set<(e: ChannelEvent) => void>()
@@ -122,55 +137,93 @@ export function createBrowserChannel(opts: BrowserChannelOptions): BrowserChanne
     },
 
     async listComments({ workId, limit = 20 }): Promise<CommentPage> {
-      await ensureWorkOpen(workId)
-      const res = await call(SCRIPTS.readCommentsScript(limit))
-      if (res.ok !== true) throw new NotSupportedError(`读取评论失败：${String(res.reason ?? 'unknown')}`)
-      const items = (res.items as Array<Record<string, unknown>> | undefined) ?? []
-      const nodes: CommentNode[] = items.map((it) => ({
-        commentId: String(it.commentId ?? ''),
-        authorId: String(it.authorId ?? ''),
-        authorName: it.authorName ? String(it.authorName) : undefined,
-        text: String(it.text ?? ''),
-        mentionIds: undefined,
-        replyCount: it.replyCountText ? Number(it.replyCountText) : undefined,
-      }))
-      return { workId, items: nodes, hasMore: nodes.length >= limit }
+      try {
+        const items = await api.commentList({ awemeId: workId, count: limit })
+        return { workId, items: items.map(toNode), hasMore: items.length >= limit }
+      } catch (apiError) {
+        // 接口不可用（风控/改版/未登录）才退回 DOM，并把两边原因都带上
+        await ensureWorkOpen(workId)
+        const res = await call(SCRIPTS.readCommentsScript(limit))
+        if (res.ok !== true) {
+          throw new NotSupportedError(
+            `读取评论失败：接口=${(apiError as Error).message}；DOM=${String(res.reason ?? 'unknown')}`,
+          )
+        }
+        const items = (res.items as Array<Record<string, unknown>> | undefined) ?? []
+        const nodes: CommentNode[] = items.map((it) => ({
+          commentId: String(it.commentId ?? ''),
+          authorId: String(it.authorId ?? ''),
+          authorName: it.authorName ? String(it.authorName) : undefined,
+          text: String(it.text ?? ''),
+          replyCount: it.replyCountText ? Number(it.replyCountText) : undefined,
+        }))
+        return { workId, items: nodes, hasMore: nodes.length >= limit }
+      }
     },
 
     async readThread({ workId, commentId }): Promise<CommentNode[]> {
-      await ensureWorkOpen(workId)
-      const res = await call(SCRIPTS.readThreadScript(commentId))
-      if (res.ok !== true) throw new NotSupportedError(`读取楼中楼失败：${String(res.reason ?? 'unknown')}`)
-      return ((res.items as Array<Record<string, unknown>> | undefined) ?? []).map((it) => ({
-        commentId: String(it.commentId ?? ''),
-        authorId: String(it.authorId ?? ''),
-        text: String(it.text ?? ''),
-      }))
+      try {
+        const items = await api.commentReplies({ awemeId: workId, commentId, count: 50 })
+        return items.map(toNode)
+      } catch (apiError) {
+        await ensureWorkOpen(workId)
+        const res = await call(SCRIPTS.readThreadScript(commentId))
+        if (res.ok !== true) {
+          throw new NotSupportedError(
+            `读取楼中楼失败：接口=${(apiError as Error).message}；DOM=${String(res.reason ?? 'unknown')}`,
+          )
+        }
+        return ((res.items as Array<Record<string, unknown>> | undefined) ?? []).map((it) => ({
+          commentId: String(it.commentId ?? ''),
+          authorId: String(it.authorId ?? ''),
+          text: String(it.text ?? ''),
+        }))
+      }
     },
 
     async getWork({ workId }): Promise<WorkMeta> {
-      await ensureWorkOpen(workId)
-      const res = await call(SCRIPTS.readWorkMetaScript())
-      if (res.ok !== true) throw new NotSupportedError(`读取作品信息失败：${String(res.reason ?? 'unknown')}`)
-      return {
-        workId: String(res.workId || workId),
-        title: res.title ? String(res.title) : undefined,
-        authorName: res.author ? String(res.author) : undefined,
-        durationSeconds: typeof res.durationSeconds === 'number' ? res.durationSeconds : undefined,
-        isImages: res.isImages === true,
+      try {
+        const d = await api.awemeDetail(workId)
+        return {
+          workId: d.awemeId || workId,
+          title: d.desc || undefined,
+          authorId: d.authorUid || undefined,
+          authorName: d.authorName,
+          durationSeconds: d.durationMs ? Math.round(d.durationMs / 1000) : undefined,
+          isImages: d.isImages,
+        }
+      } catch (apiError) {
+        await ensureWorkOpen(workId)
+        const res = await call(SCRIPTS.readWorkMetaScript())
+        if (res.ok !== true) {
+          throw new NotSupportedError(`读取作品信息失败：接口=${(apiError as Error).message}`)
+        }
+        return {
+          workId: String(res.workId || workId),
+          title: res.title ? String(res.title) : undefined,
+          authorName: res.author ? String(res.author) : undefined,
+          durationSeconds: typeof res.durationSeconds === 'number' ? res.durationSeconds : undefined,
+          isImages: res.isImages === true,
+        }
       }
     },
 
     async fetchMedia({ workId }): Promise<MediaRef[]> {
-      await ensureWorkOpen(workId)
-      const res = await call(SCRIPTS.readVideoSrcScript())
-      if (res.ok !== true) {
-        // 图集作品没有 video 元素：明确返回空，让上层走图集分支，而不是谎称拿到视频
-        return []
+      try {
+        const d = await api.awemeDetail(workId)
+        const refs: MediaRef[] = []
+        if (d.videoUrl) {
+          refs.push({ kind: 'video', url: d.videoUrl, durationSeconds: d.durationMs ? Math.round(d.durationMs / 1000) : undefined })
+        }
+        for (const img of d.images ?? []) refs.push({ kind: 'image', url: img })
+        return refs
+      } catch (apiError) {
+        await ensureWorkOpen(workId)
+        const res = await call(SCRIPTS.readVideoSrcScript())
+        if (res.ok !== true) return [] // 图集/未登录：明确返回空，不伪造视频流
+        const src = String(res.src ?? '')
+        return src ? [{ kind: 'video', url: src }] : []
       }
-      const src = String(res.src ?? '')
-      if (!src) return []
-      return [{ kind: 'video', url: src, durationSeconds: typeof res.durationSeconds === 'number' ? res.durationSeconds : undefined }]
     },
 
     async extractFrames({ workId, seconds, fps }): Promise<Frame[]> {
@@ -199,12 +252,31 @@ export function createBrowserChannel(opts: BrowserChannelOptions): BrowserChanne
 
     async send(out: Outbound, operationId: string): Promise<SendReceipt> {
       if (readOnly) throw new OwnerReadOnlyError()
-      const kind = out.target.kind === 'comment' ? 'comment' : 'chat'
+
+      // 公共评论：优先走 publish 接口（返回 cid 即确认）
       if (out.target.kind === 'comment') {
-        await ensureWorkOpen(out.target.workId)
-      } else if (out.target.kind === 'dm') {
-        await page.navigate('https://www.douyin.com/chat')
+        try {
+          const r = await api.publishComment({
+            awemeId: out.target.workId,
+            text: out.content,
+            replyId: out.target.commentId,
+          })
+          if (r.cid) {
+            return { status: 'confirmed', messageId: r.cid, at: now() }
+          }
+          return { status: 'uncertain', code: 'E_NO_CID', at: now() }
+        } catch (e) {
+          if (e instanceof DouyinApiError && /^E_STATUS_/.test(e.code)) {
+            // 服务端明确拒绝（如 8610）→ failed，不重试
+            return { status: 'failed', code: e.code, at: now() }
+          }
+          // 接口不可用 → 退 DOM，继续走下面的流程
+        }
       }
+
+      const kind = out.target.kind === 'comment' ? 'comment' : 'chat'
+      if (out.target.kind === 'comment') await ensureWorkOpen(out.target.workId)
+      else await page.navigate('https://www.douyin.com/chat')
 
       const focus = await call(SCRIPTS.focusInputScript(kind))
       if (focus.ok !== true) {

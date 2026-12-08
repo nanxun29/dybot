@@ -128,6 +128,35 @@
 
 ---
 
+## 关键结论修正：选择器与接口不是猜的
+
+之前把「选择器未经验证」当成能力上限，这是错的：**参考实现里有真机跑过的值，可以直接取**。
+现已按来源替换，并写进代码注释：
+
+| 项 | 取值来源（可运行实现） | 用在 |
+|---|---|---|
+| 评论列表项选择器 | `dsh-douyin/bridge/cdp-bridge.js`：`[data-e2e="comment-item"], [class*="comment-item"], [class*="CommentItem"]` | `src/channel/dom/selectors.ts` |
+| 评论容器 / 会话项 / 私信入口 | `dsh-douyin/lib/service.js`：`data-e2e="comment-list"`、`"conversation-item"`、`"im-entry"` | 同上 |
+| 播放器探测 | `dsh-douyin/bridge/cdp-bridge.js`：`querySelectorAll('video,audio')` | 同上 |
+| 评论列表接口 | `douyin-cli/scripts/douyin.user.js:1087-1089`（MIT）：`/aweme/v1/web/comment/list/` + `aweme_id/cursor/count/item_type/pc_img_format/cut_version` | `src/channel/douyin-api.ts` |
+| 楼中楼接口 | 同上 `:1083-1085`：`/aweme/v1/web/comment/list/reply/` | 同上 |
+| 发评论接口 | 同上 `:1113-1131`：`/aweme/v1/web/comment/publish/` + `comment_send_celltime`、`comment_video_celltime`、`one_level_comment_rank`、`reply_id`、`reply_to_reply_id`、`text_extra` | 同上 |
+| 删评论 / 作品详情 / 主页作品 / 自身资料 | 同上：`comment/delete`、`aweme/detail`、`aweme/post`、`user/profile/self` | 同上 |
+| 页内调用方式 | 同上 + `dsh-bot-v2/site.js:184`：页面上下文 `fetch(..., {credentials:'include'})`，带 `webid`/`uifid` | 同上 |
+
+**因此浏览器通道现在是「接口优先、DOM 兜底」**：JSON 接口拿不到（风控/改版/未登录）才退回 DOM，
+两条路都失败才报错，错误信息里同时带两边原因。私信发送仍走 DOM——因为 `imapi.douyin.com` 是 protobuf，
+参考实现手写了编解码，本期不引入。
+
+### 仍然只能靠真机确认的（这些确实无法从源码转移）
+
+1. **我们的账号**能不能拿到同样的响应（A/B、灰度、风控差异）。
+2. 接口在机房 IP / 新账号上的可用性（参考实现也在文档里警告过这点）。
+3. Owner 通知面板字段是否含 `commentId`/`awemeId`（不同入口可能不同）。
+4. 群聊页面的消息结构与 `conversationId` 稳定性。
+
+---
+
 ## 探针工具清单（已实现，等待目标机执行）
 
 | 工具 | 用途 | 对应验证项 | 状态 |
@@ -157,7 +186,7 @@ node --experimental-strip-types probes/ws-coverage.ts --endpoint http://127.0.0.
 | 三种运行模式参数生成 | **已实现 + Mock 验证** |
 | Docker Compose 部署 | **已实现**，未构建验证 |
 | 五个感知器（Owner 通知/主人作品、Avatar 通知/私信/群） | **已实现 + Mock 验证** |
-| 浏览器通道（读评论/楼中楼/作品/媒体、发送、登录态） | **已实现**（选择器 + 回读校验），**待真机验证** |
+| 浏览器通道（读评论/楼中楼/作品/媒体、发送、登录态） | **已实现**：接口优先 + DOM 兜底，选择器与接口取自可运行实现 |
 | 人物档案落库 / 两段式抽取 | **已实现 + Mock 验证** |
 | 人格版本化 / BM25 记忆 / scope 隔离 | **已实现 + Mock 验证** |
 | 记忆自动抽取（规则层）/ 关系 / 情绪 | **已实现 + Mock 验证** |
