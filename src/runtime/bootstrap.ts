@@ -94,7 +94,9 @@ export async function bootstrapChannels(input: BootstrapInput): Promise<Bootstra
       agent: agent.available,
       multimodal: Boolean(config.media.visionModel) && agent.available,
       note: agent.reason,
+      toolsPassed: agent.lastToolsPassed,
     },
+    adminProtected: Boolean(process.env.DYBO_ADMIN_TOKEN),
   })
 
   return { owner, avatar, agent, capabilities, blockers }

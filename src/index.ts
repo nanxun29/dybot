@@ -4,7 +4,9 @@ import type { DouyinConfig } from './config/schema.ts'
 import { loadConfig, saveConfig } from './config/load.ts'
 import { createMockChannel } from './channel/mock-adapter.ts'
 import type { DouyinChannel } from './channel/contract.ts'
+import type { ChannelEvent } from './types.ts'
 import { openDb, type Db } from './store/db.ts'
+import { createCursorStore, logAudit, upsertGroupMember } from './store/repos.ts'
 import { Pipeline } from './runtime/pipeline.ts'
 import { Scheduler } from './runtime/scheduler.ts'
 import { WatcherBus } from './runtime/watchers.ts'
@@ -17,7 +19,9 @@ import { buildInjection, wrapUntrusted } from './agent/context.ts'
 import { createVideoCache } from './media/content.ts'
 import { createRoutes, toServerRoutes, type Route } from './web/routes.ts'
 import { bootstrapChannels, type BootstrapResult } from './runtime/bootstrap.ts'
-import type { AgentHostCtx } from './agent/dsh-agent.ts'
+import type { AgentHostCtx, AgentRunner } from './agent/dsh-agent.ts'
+import { createComposer } from './agent/composer.ts'
+import { createAgentTools, actorOf } from './agent/tools.ts'
 import type { CapabilityEntry } from './capability/registry.ts'
 
 export const name = 'dsh-aurabot-douyin'
@@ -51,6 +55,8 @@ export interface Runtime {
   /** 组装给 agent/pre-step 的注入文本（含人格、关系、心情、记忆） */
   /** 把真实通道换进运行时（bootstrap 成功后调用） */
   useChannels: (next: { owner?: DouyinChannel; avatar?: DouyinChannel }) => void
+  /** 把 DSH Agent 接进编排（bootstrap 成功后调用）；不可用时不接，任务停在 awaiting_agent */
+  setAgent: (agent: AgentRunner) => void
   /** 记录装配结果：换通道、更新能力清单、启动 Watcher */
   setBoot: (boot: BootstrapResult) => void
   /** 装配结果（未完成时为 undefined） */
@@ -143,6 +149,10 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
   const videoCache = createVideoCache(db)
   const profile = createProfileStore(db)
 
+  const cursors = createCursorStore(db, opts.now)
+  const groupMembers = (groupId: string, members: Array<{ uid: string; name?: string }>) => {
+    for (const m of members) upsertGroupMember(db, groupId, m.uid, 'member', m.name, opts.now?.())
+  }
   const bus = new WatcherBus({
     pipeline,
     owner,
@@ -152,6 +162,8 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
       config.features.creatorWatch.enabled
         ? config.works.filter((w) => w.watch !== false).map((w) => w.id)
         : [],
+    cursors,
+    onGroupMembers: groupMembers,
     now: opts.now,
   })
 
@@ -231,11 +243,92 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
       return { ok: true, errors: [] }
     },
     capabilitiesProvider: () => capabilitiesRef,
+    adminToken: () => process.env.DYBO_ADMIN_TOKEN || undefined,
+    setEmergencyStop: (on) => {
+      const next: DouyinConfig = { ...config, runtime: { ...config.runtime, emergencyStop: on } }
+      if (!opts.config) {
+        const saved = saveConfig(configPath, next)
+        if (!saved.ok) return { ok: false, errors: saved.errors }
+      }
+      Object.assign(config, next)
+      // 急停立刻作用于在途任务：闸门每次发送前都现读配置
+      logAudit(db, {
+        stage: 'delivery',
+        decision: on ? 'emergency_stop_on' : 'emergency_stop_off',
+        reason: 'manual',
+        at: opts.now?.() ?? Date.now(),
+      })
+      return { ok: true, errors: [] }
+    },
     now: opts.now,
   })
 
   let busRef = bus
   let runtimeBoot: BootstrapResult | undefined
+
+  // 通道代理：工具与 composer 都通过它访问「当前」Avatar 通道，
+  // 避免 bootstrap 换通道后还握着旧引用（Mock）
+  const avatarProxy = {
+    get role() {
+      return avatarRef.role
+    },
+    get readOnly() {
+      return avatarRef.readOnly
+    },
+    status: () => avatarRef.status(),
+    listComments: (i: Parameters<DouyinChannel['listComments']>[0]) => avatarRef.listComments(i),
+    readThread: (i: Parameters<DouyinChannel['readThread']>[0]) => avatarRef.readThread(i),
+    getWork: (i: Parameters<DouyinChannel['getWork']>[0]) => avatarRef.getWork(i),
+    fetchMedia: (i: Parameters<DouyinChannel['fetchMedia']>[0]) => avatarRef.fetchMedia(i),
+    extractFrames: (i: Parameters<DouyinChannel['extractFrames']>[0]) => avatarRef.extractFrames(i),
+    listConversations: (i?: Parameters<DouyinChannel['listConversations']>[0]) => avatarRef.listConversations(i),
+    readMessages: (i: Parameters<DouyinChannel['readMessages']>[0]) => avatarRef.readMessages(i),
+    listNotifications: (i?: Parameters<DouyinChannel['listNotifications']>[0]) => avatarRef.listNotifications(i),
+    openConversation: (id: string) => avatarRef.openConversation(id),
+    send: (o: Parameters<DouyinChannel['send']>[0], op: string) => avatarRef.send(o, op),
+    subscribe: (h: (e: ChannelEvent) => void) => avatarRef.subscribe(h),
+  } as DouyinChannel
+
+  const actorRef: { surface: 'dm' | 'group' | 'comment'; contactUid?: string; groupId?: string } = { surface: 'dm' }
+
+  const tools = createAgentTools({
+    channel: avatarProxy,
+    memory,
+    getConfig: () => config,
+    actor: () => actorRef,
+    now: opts.now,
+  })
+
+  const setAgent = (agent: AgentRunner) => {
+    if (!agent.available) return
+    const compose = createComposer({
+      agent,
+      buildInjection: (event) =>
+        buildPrompt({
+          text: event.text,
+          surface: event.type === 'dm.received' ? 'dm' : event.type.startsWith('group.') ? 'group' : 'comment',
+          contactUid: event.actorId,
+          groupId: event.groupId,
+          isOwnerContact: event.actorRelation === 'owner',
+        }),
+      channel: avatarProxy,
+      tools,
+      framesDir: join(opts.dshHome, 'plugins-data', 'dsh-aurabot-douyin', 'frames'),
+      now: opts.now,
+      onNote: (n) =>
+        logAudit(db, {
+          stage: 'reply',
+          eventId: n.eventId,
+          decision: 'note',
+          reason: `${n.stage}:${n.reason}`,
+          at: opts.now?.() ?? Date.now(),
+        }),
+    })
+    pipeline.setCompose(async (event, cfg) => {
+      Object.assign(actorRef, actorOf(event))
+      return compose(event, cfg)
+    })
+  }
 
   const useChannels = (next: { owner?: DouyinChannel; avatar?: DouyinChannel }) => {
     if (next.owner) {
@@ -254,6 +347,8 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
       avatar: avatarRef,
       ctx: { ownerUid: config.accounts.owner.uid, avatarUid: config.accounts.avatar.uid },
       watchWorks: () => (config.features.creatorWatch.enabled ? config.works.filter((w) => w.watch !== false).map((w) => w.id) : []),
+      cursors,
+      onGroupMembers: groupMembers,
       now: opts.now,
     })
   }
@@ -263,6 +358,7 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
     db,
     pipeline,
     useChannels,
+    setAgent,
     setBoot: (b: BootstrapResult) => {
       runtimeBoot = b
       capabilitiesRef = b.capabilities
@@ -341,9 +437,11 @@ export function apply(ctx: PluginCtx): (() => void) | undefined {
       for (const b of boot.blockers) ctx.logger?.warn?.(`[dsh-aurabot-douyin] 通道阻塞：${b}`)
     }
     if (boot.agent.available) {
-      ctx.logger?.info?.('[dsh-aurabot-douyin] Agent Loop 已接入 DSH')
+      // 真正接进编排：不接这一步，任务只会停在 awaiting_agent
+      runtime.setAgent(boot.agent)
+      ctx.logger?.info?.('[dsh-aurabot-douyin] Agent Loop 已接入编排')
     } else {
-      ctx.logger?.warn?.(`[dsh-aurabot-douyin] Agent 不可用：${boot.agent.reason ?? 'unknown'}`)
+      ctx.logger?.warn?.(`[dsh-aurabot-douyin] Agent 不可用：${boot.agent.reason ?? 'unknown'}（任务将停在 awaiting_agent）`)
     }
 
     const anyReal = boot.owner.kind === 'real' || boot.avatar.kind === 'real'

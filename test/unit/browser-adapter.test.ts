@@ -103,7 +103,15 @@ test('发送评论：聚焦→输入→提交→回读，确认才算 confirmed'
 })
 
 test('回读不到自己的话 → uncertain，绝不自动重发', async () => {
-  const { page } = fakePage({ responses: [{ ok: true, hit: true }, { ok: true, tag: 'DIV' }, { ok: true, verified: false }] })
+  const { page } = fakePage({
+    responses: [
+      { ok: true, hit: true }, // verifyTarget
+      { ok: true }, // openConversation 点击
+      { conversationId: 'conv1' }, // 切换后回读确认
+      { ok: true, tag: 'DIV' }, // focus
+      { ok: true, verified: false }, // submit 回读失败
+    ],
+  })
   const ch = createBrowserChannel({ role: 'avatar', page, api: noApi })
   const receipt = await ch.send({ target: { kind: 'dm', conversationId: 'conv1' }, content: '在吗' }, 'op-2')
   assert.equal(receipt.status, 'uncertain')
@@ -111,7 +119,14 @@ test('回读不到自己的话 → uncertain，绝不自动重发', async () => 
 })
 
 test('找不到输入框 → failed，带明确错误码', async () => {
-  const { page } = fakePage({ responses: [{ ok: true, hit: true }, { ok: false, reason: 'input_not_found' }] })
+  const { page } = fakePage({
+    responses: [
+      { ok: true, hit: true },
+      { ok: true },
+      { conversationId: 'conv1' },
+      { ok: false, reason: 'input_not_found' },
+    ],
+  })
   const ch = createBrowserChannel({ role: 'avatar', page, api: noApi })
   const receipt = await ch.send({ target: { kind: 'dm', conversationId: 'conv1' }, content: 'x' }, 'op-3')
   assert.equal(receipt.status, 'failed')

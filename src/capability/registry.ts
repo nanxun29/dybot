@@ -20,7 +20,9 @@ export interface CapabilityInput {
   owner?: ChannelProbe
   avatar?: ChannelProbe
   ffmpeg: { available: boolean; path?: string }
-  dsh: { agent: boolean; multimodal: boolean; note?: string }
+  dsh: { agent: boolean; multimodal: boolean; note?: string; toolsPassed?: boolean }
+  /** 控制台是否配了管理员令牌（没配就是裸奔，必须显式说） */
+  adminProtected?: boolean
 }
 
 function channelCap(probe: ChannelProbe, label: string): CapabilityEntry {
@@ -77,6 +79,14 @@ export function computeCapabilities(input: CapabilityInput): CapabilityEntry[] {
       source: 'src/media/content.ts',
     },
     {
+      id: 'agent.tools',
+      support: input.dsh.toolsPassed ? '已实现' : '尚未验证',
+      reason: input.dsh.toolsPassed
+        ? '工具定义已随回合交给宿主（读评论/楼中楼/作品/看视频/查记忆）'
+        : '工具已定义并随回合下发，但尚未观察到宿主回传工具调用',
+      source: 'src/agent/tools.ts',
+    },
+    {
       id: 'agent.loop',
       support: input.dsh.agent ? '已实现' : '不可用',
       reason: input.dsh.agent ? 'DSH Agent 服务可用' : (input.dsh.note ?? '未注入 DSH agents 服务'),
@@ -92,7 +102,20 @@ export function computeCapabilities(input: CapabilityInput): CapabilityEntry[] {
       reason: config.features.creatorWatch.enabled ? '已开启：增量轮询 + 通知优先；真实作品未验证' : '已关闭（功能保留，未启用）',
       source: 'src/runtime/watchers.ts',
     },
-    { id: 'web.console', support: '已实现', reason: '单文件控制台 + 管理 API', source: 'src/web/panel.ts' },
+    {
+      id: 'web.console',
+      support: '已实现',
+      reason: input.adminProtected
+        ? '单文件控制台 + 20 个管理接口（已启用令牌鉴权）'
+        : '单文件控制台 + 20 个管理接口 · **未设 DYBO_ADMIN_TOKEN，接口无鉴权**',
+      source: 'src/web/panel.ts',
+    },
+    {
+      id: 'watcher.poll',
+      support: '已实现',
+      reason: '五个感知器均实现 poll（会话/消息/通知/评论），游标持久化，重启不重放',
+      source: 'src/runtime/watchers.ts',
+    },
     { id: 'deploy.linux', support: '尚未验证', reason: 'Dockerfile/compose 已就绪，未在目标 Linux 构建运行', source: 'deploy/' },
   ]
 }

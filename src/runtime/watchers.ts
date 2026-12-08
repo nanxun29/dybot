@@ -2,6 +2,7 @@ import type { AccountRole, ChannelEvent, EventType } from '../types.ts'
 import type { DouyinChannel } from '../channel/contract.ts'
 import type { Pipeline } from './pipeline.ts'
 import { classifyMention, mentionTypeOf } from './mention.ts'
+import type { CursorStore } from '../store/repos.ts'
 
 /**
  * 五个逻辑感知器（decisions D2/补充）：不是五个进程，只是五个映射器。
@@ -71,11 +72,58 @@ function baseEvent(type: EventType, receivedBy: AccountRole, at: number): Channe
 export class OwnerNotificationWatcher extends Watcher {
   readonly id = 'OwnerNotificationWatcher'
   readonly account: AccountRole = 'owner'
+  private readonly seen = new Set<string>()
+
+  /**
+   * 主人视角的通知：被 @、评论被回复。
+   * 明确边界：这里只能拿到「主人账号自己收到的」通知，**不是全站提及**。
+   */
+  async poll(): Promise<RawObservation[]> {
+    const rows = await this.channel.listNotifications({ limit: 20 })
+    const out: RawObservation[] = []
+    for (const n of rows) {
+      const key = `${n.kind}:${n.workId ?? '-'}:${n.commentId ?? '-'}:${n.actorId ?? '-'}`
+      if (this.seen.has(key)) continue
+      this.seen.add(key)
+      if (n.kind === 'mention') {
+        out.push({
+          type: 'owner.mention',
+          at: n.at,
+          actorId: n.actorId,
+          actorName: n.actorName,
+          workId: n.workId,
+          workAuthorId: this.ctx.ownerUid,
+          commentId: n.commentId,
+          text: n.text,
+          confidence: n.hasLocator ? 'high' : 'low',
+          locator: n.hasLocator ? 'notify-ids' : 'notify-only',
+          source: 'notify',
+        })
+      } else if (n.kind === 'comment_reply') {
+        out.push({
+          type: 'owner.comment.replied',
+          at: n.at,
+          actorId: n.actorId,
+          actorName: n.actorName,
+          workId: n.workId,
+          workAuthorId: this.ctx.ownerUid,
+          commentId: n.commentId,
+          parentCommentId: n.parentCommentId,
+          confidence: n.hasLocator ? 'high' : 'low',
+          locator: n.hasLocator ? 'notify-ids' : 'notify-only',
+          source: 'notify',
+        })
+      }
+    }
+    return out
+  }
 
   map(raw: RawObservation, now: number): ChannelEvent | null {
     const at = raw.at ?? now
     const type = raw.type
-    if (type === 'owner.mention' || type === 'owner.comment.replied' || type === 'comment.created') {
+    // 注意：不要在这里接 comment.created——那是 OwnerCreatorWatcher 的活，
+    // 否则作品增量评论会被当成「通知」且 locator 记错。
+    if (type === 'owner.mention' || type === 'owner.comment.replied') {
       const e = baseEvent(type, 'owner', at)
       return {
         ...e,
@@ -104,10 +152,12 @@ export class OwnerCreatorWatcher extends Watcher {
   private readonly seen = new Set<string>()
 
   private readonly watchWorks: () => string[]
+  private readonly cursors?: CursorStore
 
-  constructor(channel: DouyinChannel, ctx: WatcherContext, watchWorks: () => string[]) {
+  constructor(channel: DouyinChannel, ctx: WatcherContext, watchWorks: () => string[], cursors?: CursorStore) {
     super(channel, ctx)
     this.watchWorks = watchWorks
+    this.cursors = cursors
   }
 
   map(raw: RawObservation, now: number): ChannelEvent | null {
@@ -135,6 +185,11 @@ export class OwnerCreatorWatcher extends Watcher {
     const out: RawObservation[] = []
     for (const workId of this.watchWorks()) {
       const page = await this.channel.listComments({ workId, limit: 50 })
+      // 游标只为「重启后不重放」服务；seen 负责本次进程内的去重
+      const key = `creator:${workId}`
+      const cursor = this.cursors?.get(key)
+      if (cursor && page.items.every((c) => c.commentId <= cursor)) continue
+      const maxId = page.items.reduce((m, c) => (c.commentId > m ? c.commentId : m), cursor ?? '')
       for (const c of page.items) {
         const key = `${workId}:${c.commentId}`
         if (this.seen.has(key)) continue
@@ -154,6 +209,7 @@ export class OwnerCreatorWatcher extends Watcher {
           source: 'poll',
         })
       }
+      if (maxId && maxId !== cursor) this.cursors?.set(key, maxId)
     }
     return out
   }
@@ -167,6 +223,34 @@ export class OwnerCreatorWatcher extends Watcher {
 export class AvatarNotificationWatcher extends Watcher {
   readonly id = 'AvatarNotificationWatcher'
   readonly account: AccountRole = 'avatar'
+  private readonly seen = new Set<string>()
+
+  /** 真轮询：读自己的通知面板；没有 commentId 的通知仍然产出，但置信度是 low */
+  async poll(): Promise<RawObservation[]> {
+    const rows = await this.channel.listNotifications({ limit: 20 })
+    const out: RawObservation[] = []
+    for (const n of rows) {
+      const key = `${n.kind}:${n.workId ?? '-'}:${n.commentId ?? '-'}:${n.actorId ?? '-'}`
+      if (this.seen.has(key)) continue
+      this.seen.add(key)
+      if (n.kind !== 'mention' && n.kind !== 'comment_reply') continue
+      out.push({
+        type: n.kind === 'mention' ? 'avatar.mention' : 'comment.replied',
+        at: n.at,
+        actorId: n.actorId,
+        actorName: n.actorName,
+        workId: n.workId,
+        commentId: n.commentId,
+        parentCommentId: n.parentCommentId,
+        text: n.text,
+        // 通知里有没有可定位 ID，决定上层敢不敢公开回复
+        confidence: n.hasLocator ? 'high' : 'low',
+        locator: n.hasLocator ? 'notify-ids' : 'notify-only',
+        source: 'notify',
+      })
+    }
+    return out
+  }
 
   map(raw: RawObservation, now: number): ChannelEvent | null {
     const at = raw.at ?? now
@@ -194,6 +278,50 @@ export class AvatarNotificationWatcher extends Watcher {
 export class AvatarDMWatcher extends Watcher {
   readonly id = 'AvatarDMWatcher'
   readonly account: AccountRole = 'avatar'
+  private readonly cursors?: CursorStore
+
+  constructor(channel: DouyinChannel, ctx: WatcherContext, cursors?: CursorStore) {
+    super(channel, ctx)
+    this.cursors = cursors
+  }
+
+  /**
+   * 真轮询：遍历会话 → 读消息 → 只产出「比游标新」且不是自己发的。
+   * 游标存 `dm:<conversationId>`，重启后从上次位置继续（补偿查询靠它，不靠重放）。
+   */
+  async poll(): Promise<RawObservation[]> {
+    const out: RawObservation[] = []
+    const convs = await this.channel.listConversations({ limit: 30 })
+    for (const conv of convs) {
+      if (conv.isGroup) continue // 群归 AvatarGroupWatcher
+      const key = `dm:${conv.conversationId}`
+      const cursor = this.cursors?.get(key)
+      const msgs = await this.channel.readMessages({ conversationId: conv.conversationId, limit: 20 })
+      let newest = cursor
+      for (const m of msgs) {
+        const seq = m.seq ?? `${m.at ?? 0}`
+        if (cursor && seq <= cursor) continue
+        if (!newest || seq > newest) newest = seq
+        if (m.senderId && m.senderId === this.ctx.avatarUid) continue // 自己发的不触发
+        if (!m.text.trim() && !m.mediaKind) continue
+        out.push({
+          type: 'dm.received',
+          at: m.at,
+          actorId: m.senderId,
+          actorName: m.senderName,
+          conversationId: conv.conversationId,
+          seq,
+          text: m.text,
+          mentionedUserIds: m.mentionedUserIds,
+          confidence: 'high',
+          locator: m.seq ? 'seq' : 'conversation',
+          source: 'poll',
+        })
+      }
+      if (newest && newest !== cursor) this.cursors?.set(key, newest)
+    }
+    return out
+  }
 
   map(raw: RawObservation, now: number): ChannelEvent | null {
     if (raw.type !== 'dm.received') return null
@@ -218,6 +346,55 @@ export class AvatarDMWatcher extends Watcher {
 export class AvatarGroupWatcher extends Watcher {
   readonly id = 'AvatarGroupWatcher'
   readonly account: AccountRole = 'avatar'
+  private readonly cursors?: CursorStore
+  private readonly onMembers?: (groupId: string, members: Array<{ uid: string; name?: string }>) => void
+
+  constructor(
+    channel: DouyinChannel,
+    ctx: WatcherContext,
+    cursors?: CursorStore,
+    onMembers?: (groupId: string, members: Array<{ uid: string; name?: string }>) => void,
+  ) {
+    super(channel, ctx)
+    this.cursors = cursors
+    this.onMembers = onMembers
+  }
+
+  /** 真轮询：群会话单独走一条游标，与私信互不影响 */
+  async poll(): Promise<RawObservation[]> {
+    const out: RawObservation[] = []
+    const convs = (await this.channel.listConversations({ limit: 30 })).filter((c) => c.isGroup)
+    for (const conv of convs) {
+      const key = `group:${conv.conversationId}`
+      const cursor = this.cursors?.get(key)
+      const msgs = await this.channel.readMessages({ conversationId: conv.conversationId, limit: 20 })
+      let newest = cursor
+      for (const m of msgs) {
+        const seq = m.seq ?? `${m.at ?? 0}`
+        if (cursor && seq <= cursor) continue
+        if (!newest || seq > newest) newest = seq
+        if (m.senderId && m.senderId === this.ctx.avatarUid) continue
+        if (!m.text.trim() && !m.mediaKind) continue
+        const mentioned = classifyMention(m.mentionedUserIds, this.ctx.avatarUid)
+        out.push({
+          type: mentioned ? 'group.mention' : 'group.received',
+          at: m.at,
+          actorId: m.senderId,
+          actorName: m.senderName,
+          groupId: conv.conversationId,
+          seq,
+          text: m.text,
+          mentionedUserIds: m.mentionedUserIds,
+          confidence: 'high',
+          locator: mentioned ? 'mention' : 'group',
+          source: 'poll',
+        })
+        if (m.senderId && this.onMembers) this.onMembers(conv.conversationId, [{ uid: m.senderId, name: m.senderName }])
+      }
+      if (newest && newest !== cursor) this.cursors?.set(key, newest)
+    }
+    return out
+  }
 
   map(raw: RawObservation, now: number): ChannelEvent | null {
     if (raw.type !== 'group.received' && raw.type !== 'group.mention') return null
@@ -245,6 +422,10 @@ export interface BusOptions {
   avatar: DouyinChannel
   ctx: WatcherContext
   watchWorks?: () => string[]
+  /** 游标持久化（缺省则不持久，仍能跑但不跨重启） */
+  cursors?: CursorStore
+  /** 群成员发现回调（写 group_members） */
+  onGroupMembers?: (groupId: string, members: Array<{ uid: string; name?: string }>) => void
   now?: () => number
   pollIntervalMs?: number
 }
@@ -261,10 +442,10 @@ export class WatcherBus {
     this.now = opts.now ?? (() => Date.now())
     this.watchers = [
       new OwnerNotificationWatcher(opts.owner, opts.ctx),
-      new OwnerCreatorWatcher(opts.owner, opts.ctx, opts.watchWorks ?? (() => [])),
+      new OwnerCreatorWatcher(opts.owner, opts.ctx, opts.watchWorks ?? (() => []), opts.cursors),
       new AvatarNotificationWatcher(opts.avatar, opts.ctx),
-      new AvatarDMWatcher(opts.avatar, opts.ctx),
-      new AvatarGroupWatcher(opts.avatar, opts.ctx),
+      new AvatarDMWatcher(opts.avatar, opts.ctx, opts.cursors),
+      new AvatarGroupWatcher(opts.avatar, opts.ctx, opts.cursors, opts.onGroupMembers),
     ]
   }
 

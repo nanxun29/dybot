@@ -215,6 +215,27 @@ node --experimental-strip-types probes/ws-coverage.ts --endpoint http://127.0.0.
 | Docker 用探针当启动命令 | 新增 `deploy/Dockerfile.app`（装 DSH + 跑 `dsh --profile web --patch`），compose 接上 | `deploy/` |
 | 无 CI | 新增 GitHub Actions：tsc + 测试 | `.github/workflows/ci.yml` |
 
+## 本轮：把「没接」的全部接上（代码已接线，真机仍未验）
+
+上一轮我把四件事列成"下一步"，属于没做完。这轮已接线：
+
+| 项 | 处理 | 位置 | 测试 |
+|---|---|---|---|
+| `compose` 没接 Agent | `createComposer` 把「事件+线程+画面」交给 DSH Agent，返回正文或明确 reason；`pipeline.setCompose()` 后任务真正走 Agent | `src/agent/composer.ts`、`src/index.ts` | 「setAgent 之后任务真的走 Agent 并发出去」 |
+| Agent 工具没注册 | 5 个工具（读评论/楼中楼/作品/看视频/查记忆）随回合下发；工具按 actor 判权限 | `src/agent/tools.ts` | 「评论场景查不到私信记忆」「视觉关闭时拒绝看视频」 |
+| Watcher 轮询空转 | 五个感知器全部实现 `poll()`（会话→消息→通知→评论），游标持久化到 `cursors` 表 | `src/runtime/watchers.ts`、`src/store/repos.ts` | 4 条轮询测试（不重复、跳过自己、群 @ 升级、无定位 ID 降级） |
+| 通道缺会话/通知读接口 | 契约新增 `listConversations / readMessages / listNotifications / openConversation`，浏览器与 Mock 都实现 | `src/channel/{contract,browser-adapter,mock-adapter}.ts` | 发送前必须先切会话并回读核对 |
+| 控制台只有 6 页签 | 扩到 11 页签（+草稿审核/联系人/群聊/作品监控/视频库/系统），全部走真实 API | `src/web/panel.ts` | 「11 个页签齐全，不引外部 CDN」 |
+| 管理接口无鉴权 | `DYBO_ADMIN_TOKEN` 配置后所有 `/api` 强制 `x-dybo-token`；未配置时能力清单显式标注"无鉴权" | `src/web/routes.ts`、`src/capability/registry.ts` | 「配置令牌后无令牌 401，带令牌通过」 |
+| 急停没接口 | `POST /emergency-stop` 改配置并立即作用于在途任务 | 同上 | 「急停改完立刻影响闸门」 |
+| 私信/群发送可能发错窗口 | 发送前 `verifyTarget` + `openConversation`（切换后回读 `conversationId` 核对） | `src/channel/browser-adapter.ts` | 「目标会话找不到 → 拒发」 |
+| 选择器把 `:has-text()` 拼进 CSS | 剔除非法伪类（会让 `querySelector` 抛异常，导致登录态永远判"未登录"）；文本兜底改脚本内匹配 | `src/channel/dom/selectors.ts` | 选择器自检 |
+
+### 仍然只能靠真机的（没有变）
+
+抖音真实页面结构、Owner 通知字段、群 `conversationId` 稳定性、真实 ffmpeg、DSH 宿主工具回传、Linux 容器。
+这些不是"没写"，是"没有环境跑"——工具都在：`probe:shape`、`probe:coverage`、`probe:api`。
+
 ## 状态汇总（截至本次记录）
 
 | 能力 | 状态 |

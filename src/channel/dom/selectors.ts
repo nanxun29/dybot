@@ -11,9 +11,9 @@
  */
 export const SELECTORS = {
   loginMarkers: [
-    'button:has-text("登录")',
     '[data-e2e="login-button"]',
     '.login-button',
+    '[data-e2e="login-guide"]',
   ],
   captcha: [
     '#captcha_container',
@@ -44,7 +44,7 @@ export const SELECTORS = {
   ],
   commentSubmit: [
     '[data-e2e="comment-publish"]',
-    'button:has-text("发送")',
+    '[class*="comment"] button[class*="submit"]',
   ],
   // dsh-douyin/bridge/cdp-bridge.js 用 querySelectorAll('video,audio') 探测播放器
   videoTag: ['video', 'video source', 'audio'],
@@ -70,17 +70,48 @@ export const SELECTORS = {
   ],
   chatSend: [
     '[data-e2e="chat-send"]',
-    'button:has-text("发送")',
+    '[class*="chat"] button[class*="send"]',
   ],
   notifyRow: [
+    '[data-e2e="notice-item"]',
     '[data-e2e*="notice"] li',
     '[class*="notice"] [class*="item"]',
   ],
+  // 会话内消息气泡（data-e2e 来自 dsh-douyin 的聊天页写法；无则退化到 class）
+  chatMessage: [
+    '[data-e2e="chat-message"]',
+    '[class*="message-item"]',
+    '[class*="msg-item"]',
+  ],
+  chatTitle: [
+    '[data-e2e="chat-title"]',
+    '[class*="chat-title"]',
+    '[class*="conversation-title"]',
+  ],
+  /** 群成员标识（群聊页右侧成员列表/头像） */
+  groupMember: [
+    '[data-e2e="group-member"]',
+    '[class*="member-item"]',
+  ],
 } as const
 
-/** 合成一个可用的选择器字符串（逗号 = 或关系，命中第一个即可） */
+const NON_CSS = /:has-text\(|:contains\(/
+
+/**
+ * 合成一个可用的选择器字符串（逗号 = 或关系，命中第一个即可）。
+ * **非标准伪类必须剔除**——`:has-text()` 会让 querySelector 直接抛 SyntaxError，
+ * 一个坏候选能拖死整个选择器组（之前登录态检测就是这么一直失败的）。
+ */
 export function selectorFor(key: keyof typeof SELECTORS): string {
-  return SELECTORS[key].join(', ')
+  const cssOnly = (SELECTORS[key] as readonly string[]).filter((s) => !NON_CSS.test(s))
+  return cssOnly.length ? cssOnly.join(', ') : '*'
+}
+
+/** 需要按文本兜底的关键词（脚本里遍历元素 innerText 匹配，不塞进 CSS） */
+export const TEXT_MATCH: Partial<Record<keyof typeof SELECTORS, string[]>> = {
+  commentSubmit: ['发送', '发布'],
+  chatSend: ['发送'],
+  loginMarkers: ['登录', '扫码登录'],
 }
 
 /** 选择器健康度：某个关键选择器是否为空（启动自检用，不做真实点击） */

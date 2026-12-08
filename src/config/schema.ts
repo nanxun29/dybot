@@ -200,6 +200,10 @@ export interface MediaConfig {
   audioTranscription: boolean
   ocr: boolean
   framesPerBatch: number
+  /** 单次回合最多给模型看的帧数（上限，防止 token 爆炸） */
+  maxFrames: number
+  /** 按视频时长自适应采样间隔 */
+  adaptiveFrameSampling: boolean
   defaultFps: number
   maxFrameEdge: number
   maxFrameBytes: number
@@ -414,6 +418,8 @@ export const DEFAULT_CONFIG: DouyinConfig = {
     audioTranscription: true,
     ocr: true,
     framesPerBatch: 4,
+    maxFrames: 6,
+    adaptiveFrameSampling: true,
     defaultFps: 1,
     maxFrameEdge: 1024,
     maxFrameBytes: 1_500_000,

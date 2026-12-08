@@ -45,6 +45,40 @@ export interface Frame {
   bytes: number
 }
 
+/** 会话行（私信与群共用；isGroup 决定归属哪个 watcher） */
+export interface ConversationRow {
+  conversationId: string
+  name?: string
+  isGroup: boolean
+  unread?: number
+}
+
+export interface ChatMessage {
+  seq?: string
+  at?: number
+  senderId?: string
+  senderName?: string
+  text: string
+  mentionedUserIds?: string[]
+  /** 引用/回复的消息 seq */
+  quoteSeq?: string
+  mediaKind?: 'image' | 'video-card' | 'voice' | 'emoji'
+}
+
+/** 互动通知（来自「通知」面板，只有本账号视角能看到的事件） */
+export interface NotificationRow {
+  kind: 'mention' | 'comment_reply' | 'like' | 'follow'
+  at?: number
+  actorId?: string
+  actorName?: string
+  workId?: string
+  commentId?: string
+  parentCommentId?: string
+  text?: string
+  /** 通知里是否真的带了可定位的 ID（决定 confidence） */
+  hasLocator: boolean
+}
+
 /**
  * 通道契约：上层只依赖这里。
  * 推送 / DOM / 轮询三种来源对上层透明（决策 D1）。
@@ -61,6 +95,13 @@ export interface DouyinChannel {
   getWork(input: { workId: string }): Promise<WorkMeta>
   fetchMedia(input: { workId: string }): Promise<MediaRef[]>
   extractFrames(input: { workId: string; seconds?: number[]; fps?: number }): Promise<Frame[]>
+
+  /** 会话与通知（Watcher 轮询的数据源：没有这些，轮询就是空转） */
+  listConversations(input?: { limit?: number }): Promise<ConversationRow[]>
+  readMessages(input: { conversationId: string; limit?: number }): Promise<ChatMessage[]>
+  listNotifications(input?: { limit?: number }): Promise<NotificationRow[]>
+  /** 切到指定会话（发私信/群消息前必须切） */
+  openConversation(conversationId: string): Promise<void>
 
   /** 写能力：Owner 通道必须抛 E_OWNER_READONLY */
   send(out: Outbound, operationId: string): Promise<SendReceipt>

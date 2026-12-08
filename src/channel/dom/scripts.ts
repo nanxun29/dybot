@@ -1,4 +1,4 @@
-import { selectorFor } from './selectors.ts'
+import { selectorFor, TEXT_MATCH } from './selectors.ts'
 
 /**
  * 在页面里执行的脚本（字符串）。
@@ -125,6 +125,97 @@ export function submitAndVerifyScript(kind: 'comment' | 'chat', text: string): s
   `)
 }
 
+/** 按文本兜底点按钮（CSS 命中不了时才用，不算"已确认"） */
+function clickByTextScript(kind: 'comment' | 'chat'): string {
+  const words = TEXT_MATCH[kind === 'comment' ? 'commentSubmit' : 'chatSend'] ?? ['发送']
+  return guard(`
+    const words = ${JSON.stringify(words)};
+    const btns = [...document.querySelectorAll('button, [role="button"], [class*="send"]')];
+    const hit = btns.find((b) => words.some((w) => (b.innerText || '').includes(w)));
+    if (!hit) return JSON.stringify({ ok: false, reason: 'submit_not_found' });
+    hit.click();
+    return JSON.stringify({ ok: true, verified: false, via: 'text-match' });
+  `)
+}
+
+/** 当前打开的会话标题与 ID：发消息前用它二次确认"我到底在跟谁说话" */
+export function readCurrentChatScript(): string {
+  return guard(`
+    const title = document.querySelector('${selectorFor('chatTitle').replace(/'/g, "\'")}');
+    const idNode = document.querySelector('[data-conversation-id]') || document.querySelector('[data-e2e="chat-header"]');
+    return JSON.stringify({
+      ok: true,
+      conversationId: (idNode && (idNode.getAttribute('data-conversation-id') || idNode.getAttribute('data-id'))) || '',
+      title: (title ? title.innerText : '').replace(/\\s+/g, ' ').trim().slice(0, 60)
+    });
+  `)
+}
+
+/** 点开指定会话（不发消息，只切窗口） */
+export function openConversationScript(conversationId: string): string {
+  return guard(`
+    const want = ${JSON.stringify(conversationId)};
+    const rows = [...document.querySelectorAll('${selectorFor('chatListRow').replace(/'/g, "\'")}')];
+    const hit = rows.find((n) => (n.getAttribute('data-conversation-id') || n.getAttribute('data-id')) === want);
+    if (!hit) return JSON.stringify({ ok: false, reason: 'conversation_not_found', rows: rows.length });
+    hit.click();
+    return JSON.stringify({ ok: true });
+  `)
+}
+
+/** 读会话内消息（含发送者、时间、@ 列表、引用） */
+export function readMessagesScript(limit = 30): string {
+  return guard(`
+    const nodes = [...document.querySelectorAll('${selectorFor('chatMessage').replace(/'/g, "\'")}')].slice(-${limit});
+    const items = nodes.map((n) => {
+      const attrs = {};
+      for (const a of n.attributes) attrs[a.name] = String(a.value).slice(0, 80);
+      const t = n.querySelector('time, [datetime]');
+      const raw = n.innerHTML || '';
+      return {
+        seq: n.getAttribute('data-seq') || n.getAttribute('data-message-id') || attrs['data-id'] || '',
+        at: (t && (t.getAttribute('datetime') || t.innerText)) || n.getAttribute('data-time') || null,
+        senderId: n.getAttribute('data-user-id') || n.getAttribute('data-uid') || '',
+        senderName: n.getAttribute('data-nickname') || '',
+        text: ((n.innerText || '')).replace(/\\s+/g, ' ').trim().slice(0, 500),
+        mentionedUserIds: [...n.querySelectorAll('[data-mention-uid]')].map((m) => m.getAttribute('data-mention-uid')),
+        quoteSeq: (n.querySelector('[data-quote-seq]') || {}).getAttribute
+          ? n.querySelector('[data-quote-seq]').getAttribute('data-quote-seq') : '',
+        mediaKind: /video|视频/.test(raw) ? 'video-card' : /<img/i.test(raw) ? 'image' : ''
+      };
+    });
+    return JSON.stringify({ ok: true, count: items.length, items });
+  `)
+}
+
+/** 读互动通知（只有本账号视角能看到：被 @、评论被回复、点赞、关注） */
+export function readNotificationsScript(limit = 20): string {
+  return guard(`
+    const rows = [...document.querySelectorAll('${selectorFor('notifyRow').replace(/'/g, "\'")}')].slice(0, ${limit});
+    const items = rows.map((n) => {
+      const txt = (n.innerText || '').replace(/\\s+/g, ' ');
+      const links = [...n.querySelectorAll('a[href]')].map((a) => a.getAttribute('href') || '');
+      const join = links.join(' ');
+      const workId = (join.match(/(?:video|note)\/(\d+)/) || [])[1] || '';
+      const commentId = n.getAttribute('data-comment-id') || (join.match(/comment[_-]?id=(\d+)/) || [])[1] || '';
+      const kind = /回复/.test(txt) ? 'comment_reply'
+        : /@|提到/.test(txt) ? 'mention'
+        : /赞/.test(txt) ? 'like'
+        : /关注/.test(txt) ? 'follow' : 'mention';
+      return {
+        kind,
+        workId,
+        commentId,
+        text: txt.slice(0, 200),
+        actorId: n.getAttribute('data-user-id') || '',
+        actorName: n.getAttribute('data-nickname') || '',
+        hasLocator: Boolean(workId && commentId)
+      };
+    });
+    return JSON.stringify({ ok: true, count: items.length, items });
+  `)
+}
+
 export const SCRIPTS = {
   readLoginStateScript,
   readCommentsScript,
@@ -134,4 +225,9 @@ export const SCRIPTS = {
   readChatRowsScript,
   focusInputScript,
   submitAndVerifyScript,
+  clickByTextScript,
+  readCurrentChatScript,
+  openConversationScript,
+  readMessagesScript,
+  readNotificationsScript,
 }

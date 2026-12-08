@@ -1,6 +1,16 @@
 import { randomUUID } from 'node:crypto'
 import type { AccountRole, ChannelEvent, MediaRef, Outbound, SendReceipt, SendTarget } from '../types.ts'
-import type { ChannelStatus, CommentNode, CommentPage, DouyinChannel, Frame, WorkMeta } from './contract.ts'
+import type {
+  ChannelStatus,
+  ChatMessage,
+  CommentNode,
+  CommentPage,
+  ConversationRow,
+  DouyinChannel,
+  Frame,
+  NotificationRow,
+  WorkMeta,
+} from './contract.ts'
 import { NotSupportedError, OwnerReadOnlyError } from './contract.ts'
 
 export interface MockOptions {
@@ -13,6 +23,10 @@ export interface MockOptions {
   comments?: Record<string, CommentNode[]>
   /** 抽帧失败（模拟 ffmpeg 不可用） */
   framesUnavailable?: boolean
+  /** 会话与消息（Watcher 轮询测试用） */
+  conversations?: ConversationRow[]
+  messages?: Record<string, ChatMessage[]>
+  notifications?: NotificationRow[]
 }
 
 export interface MockChannel extends DouyinChannel {
@@ -20,6 +34,10 @@ export interface MockChannel extends DouyinChannel {
   emit(e: ChannelEvent): void
   /** 测试用：取发送记录 */
   sent(): Array<{ operationId: string; target: SendTarget; content: string; at: number }>
+  /** 测试用：往某个会话塞一条新消息（模拟别人发来） */
+  addMessage(conversationId: string, msg: ChatMessage): void
+  /** 测试用：往通知面板塞一条 */
+  addNotification(n: NotificationRow): void
 }
 
 export function createMockChannel(opts: MockOptions): MockChannel {
@@ -28,6 +46,8 @@ export function createMockChannel(opts: MockOptions): MockChannel {
   const readOnly = opts.role === 'owner'
 
   const role = opts.role
+  const messages: Record<string, ChatMessage[]> = { ...(opts.messages ?? {}) }
+  const notifications: NotificationRow[] = [...(opts.notifications ?? [])]
 
   const channel: MockChannel = {
     role,
@@ -73,6 +93,23 @@ export function createMockChannel(opts: MockOptions): MockChannel {
       return list.map((s) => ({ seconds: s, localPath: `mock://frame/${workId}-${s}.jpg`, bytes: 120_000 }))
     },
 
+    async listConversations({ limit = 20 } = {}): Promise<ConversationRow[]> {
+      return (opts.conversations ?? []).slice(0, limit)
+    },
+
+    async openConversation(conversationId: string): Promise<void> {
+      const exists = (opts.conversations ?? []).some((c) => c.conversationId === conversationId)
+      if (!exists) throw new NotSupportedError(`会话不存在：${conversationId}`)
+    },
+
+    async readMessages({ conversationId, limit = 30 }): Promise<ChatMessage[]> {
+      return (messages[conversationId] ?? []).slice(-limit)
+    },
+
+    async listNotifications({ limit = 20 } = {}): Promise<NotificationRow[]> {
+      return notifications.slice(0, limit)
+    },
+
     async send(out: Outbound, operationId: string): Promise<SendReceipt> {
       if (readOnly) throw new OwnerReadOnlyError()
       outbox.push({ operationId, target: out.target, content: out.content, at: Date.now() })
@@ -98,6 +135,14 @@ export function createMockChannel(opts: MockOptions): MockChannel {
 
     sent() {
       return [...outbox]
+    },
+
+    addMessage(conversationId, msg) {
+      ;(messages[conversationId] ??= []).push(msg)
+    },
+
+    addNotification(n) {
+      notifications.unshift(n)
     },
   }
 

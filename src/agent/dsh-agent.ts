@@ -11,6 +11,13 @@ export interface AgentTurnInput {
   userText: string
   /** 图片块（Base64）走原生多模态，不塞进文本 */
   images?: Array<{ mediaType: string; data: string }>
+  /** 交给宿主 Agent Loop 的工具（不由我们实现循环） */
+  tools?: Array<{
+    name: string
+    description: string
+    inputSchema: Record<string, unknown>
+    handler: (input: Record<string, unknown>) => Promise<unknown>
+  }>
   signal?: AbortSignal
 }
 
@@ -18,11 +25,15 @@ export interface AgentTurnResult {
   text: string
   sessionId?: string
   steps?: number
+  /** 宿主是否真的收到了工具定义（宿主忽略时这里为 false，能力清单据此降级） */
+  toolsPassed?: boolean
 }
 
 export interface AgentRunner {
   readonly available: boolean
   readonly reason?: string
+  /** 最近一次调用是否成功把工具交给宿主（用于能力判定，不用于业务） */
+  readonly lastToolsPassed?: boolean
   run(input: AgentTurnInput): Promise<AgentTurnResult>
 }
 
@@ -64,8 +75,13 @@ export function createDshAgentRunner(ctx: AgentHostCtx | undefined): AgentRunner
     }
   }
 
+  let lastToolsPassed = false
+
   return {
     available: true,
+    get lastToolsPassed() {
+      return lastToolsPassed
+    },
     async run(input) {
       const content = input.images?.length
         ? [
@@ -77,24 +93,40 @@ export function createDshAgentRunner(ctx: AgentHostCtx | undefined): AgentRunner
           ]
         : input.userText
 
+      // 工具交给宿主：我们**不实现**工具循环，避免变成第二个 Agent 框架
+      const tools = input.tools?.map((t) => ({
+        name: t.name,
+        description: t.description,
+        inputSchema: t.inputSchema,
+        execute: t.handler,
+      }))
+
+      lastToolsPassed = Boolean(tools?.length)
+
       if (hasFn(agents.prompt) && hasFn(agents.create)) {
         const created = await agents.create!({
           preset: 'douyin-social',
           sessionKey: input.sessionKey,
           systemPrompt: input.systemPrompt,
+          tools,
           signal: input.signal,
         })
         const out = await agents.prompt!(String(created?.id ?? input.sessionKey), content)
-        return { text: String(out?.text ?? ''), sessionId: created?.id }
+        return { text: String(out?.text ?? ''), sessionId: created?.id, toolsPassed: Boolean(tools?.length) }
       }
 
       const out = await agents.run!({
         sessionKey: input.sessionKey,
         systemPrompt: input.systemPrompt,
         content,
+        tools,
         signal: input.signal,
       })
-      return { text: String(out?.text ?? out?.output ?? ''), steps: out?.steps }
+      return {
+        text: String(out?.text ?? out?.output ?? ''),
+        steps: out?.steps,
+        toolsPassed: Boolean(tools?.length),
+      }
     },
   }
 }

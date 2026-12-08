@@ -47,6 +47,13 @@ export interface PipelineResult {
   receipt?: SendReceipt
 }
 
+/** compose 的结构化返回：既能给正文，也能明确说明为什么没给 */
+export interface ComposeOutcome {
+  text?: string
+  reason?: string
+  usedFrames?: number
+}
+
 export interface PipelineDeps {
   db: Db
   getConfig: () => DouyinConfig
@@ -54,8 +61,11 @@ export interface PipelineDeps {
   owner?: DouyinChannel
   scheduler?: Scheduler
   now?: () => number
-  /** 生成回复正文；P1 未接 Agent 时返回 undefined → 任务停在 awaiting_agent */
-  compose?: (event: ChannelEvent, cfg: DouyinConfig) => Promise<string | undefined> | string | undefined
+  /**
+   * 生成回复正文。返回 undefined / 空串 → 任务停在 awaiting_agent。
+   * 返回 `{reason}` 表示明确没生成（未接 Agent、Agent 跳过），会写进审计。
+   */
+  compose?: (event: ChannelEvent, cfg: DouyinConfig) => Promise<string | ComposeOutcome | undefined> | string | ComposeOutcome | undefined
   /** 内容是否敏感（隐私/商务/争议），默认不敏感 */
   isSensitive?: (event: ChannelEvent) => boolean
   /** 一轮处理结束后的钩子：记忆提取、档案/关系/情绪更新都挂这里 */
@@ -79,6 +89,11 @@ export class Pipeline {
     this.db = deps.db
     this.scheduler = deps.scheduler ?? new Scheduler({ maxConcurrent: deps.getConfig().runtime.limits.maxConcurrentSessions })
     this.now = deps.now ?? (() => Date.now())
+  }
+
+  /** 装配真实 Agent 后替换 composer（bootstrap 成功后调用） */
+  setCompose(fn: PipelineDeps['compose']): void {
+    this.deps.compose = fn
   }
 
   /** 进程启动时调用：把中断的任务重新排队 */
@@ -208,11 +223,28 @@ export class Pipeline {
     const cfg = this.deps.getConfig()
     const stored = this.requireEvent(eventId)
 
-    const text = await this.deps.compose?.(stored, cfg)
+    const composed = await this.deps.compose?.(stored, cfg)
+    const text = typeof composed === 'string' ? composed : composed?.text
     if (!text) {
-      setTaskStatus(this.db, taskId, 'awaiting_agent', 'no_composer', this.now())
-      this.audit({ stage: 'reply', eventId, taskId, decision: 'awaiting_agent', reason: 'composer_not_ready', at: this.now() })
-      return { status: 'awaiting_agent', reason: 'composer_not_ready', eventId, taskId }
+      const reason =
+        typeof composed === 'object' && composed?.reason
+          ? composed.reason
+          : this.deps.compose
+            ? 'empty_completion'
+            : 'composer_not_ready'
+      setTaskStatus(this.db, taskId, 'awaiting_agent', reason, this.now())
+      this.audit({ stage: 'reply', eventId, taskId, decision: 'awaiting_agent', reason, at: this.now() })
+      return { status: 'awaiting_agent', reason, eventId, taskId }
+    }
+    if (typeof composed === 'object' && composed?.usedFrames !== undefined) {
+      this.audit({
+        stage: 'reply',
+        eventId,
+        taskId,
+        decision: 'composed',
+        reason: `frames=${composed.usedFrames}`,
+        at: this.now(),
+      })
     }
 
     const mode = featureModeOf(cfg, stored, condition)

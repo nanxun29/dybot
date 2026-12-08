@@ -1,5 +1,15 @@
 import type { AccountRole, ChannelEvent, MediaRef, Outbound, SendReceipt } from '../types.ts'
-import type { ChannelStatus, CommentNode, CommentPage, DouyinChannel, Frame, WorkMeta } from './contract.ts'
+import type {
+  ChannelStatus,
+  ChatMessage,
+  CommentNode,
+  CommentPage,
+  ConversationRow,
+  DouyinChannel,
+  Frame,
+  NotificationRow,
+  WorkMeta,
+} from './contract.ts'
 import { NotSupportedError, OwnerReadOnlyError } from './contract.ts'
 import type { CdpClient } from './cdp/client.ts'
 import { SCRIPTS } from './dom/scripts.ts'
@@ -193,6 +203,65 @@ export function createBrowserChannel(opts: BrowserChannelOptions): BrowserChanne
       }
     },
 
+    async listConversations({ limit = 20 } = {}): Promise<ConversationRow[]> {
+      await page.navigate('https://www.douyin.com/chat')
+      const res = await call(SCRIPTS.readChatRowsScript(limit))
+      if (res.ok !== true) {
+        throw new NotSupportedError(`读取会话列表失败：${String(res.reason ?? 'unknown')}`)
+      }
+      return ((res.items as Array<Record<string, unknown>> | undefined) ?? [])
+        .map((it) => ({
+          conversationId: String(it.conversationId ?? ''),
+          name: it.name ? String(it.name) : undefined,
+          isGroup: it.isGroup === true,
+        }))
+        // 页面没给出稳定 ID 的会话直接丢弃：用昵称当 ID 会造成"给错人发消息"
+        .filter((c) => c.conversationId.length > 0)
+    },
+
+    async openConversation(conversationId: string): Promise<void> {
+      await page.navigate('https://www.douyin.com/chat')
+      const res = await call(SCRIPTS.openConversationScript(conversationId))
+      if (res.ok !== true) throw new NotSupportedError(`切换会话失败：${String(res.reason ?? 'unknown')}`)
+      // 切完再核一次，防止点错行
+      const cur = await call(SCRIPTS.readCurrentChatScript())
+      if (cur.conversationId && cur.conversationId !== conversationId) {
+        throw new NotSupportedError(`切换后会话不一致：want=${conversationId} got=${String(cur.conversationId)}`)
+      }
+    },
+
+    async readMessages({ conversationId, limit = 30 }): Promise<ChatMessage[]> {
+      await this.openConversation(conversationId)
+      const res = await call(SCRIPTS.readMessagesScript(limit))
+      if (res.ok !== true) throw new NotSupportedError(`读取消息失败：${String(res.reason ?? 'unknown')}`)
+      return ((res.items as Array<Record<string, unknown>> | undefined) ?? []).map((it) => ({
+        seq: it.seq ? String(it.seq) : undefined,
+        at: it.at ? Date.parse(String(it.at)) || undefined : undefined,
+        senderId: it.senderId ? String(it.senderId) : undefined,
+        senderName: it.senderName ? String(it.senderName) : undefined,
+        text: String(it.text ?? ''),
+        mentionedUserIds: Array.isArray(it.mentionedUserIds) ? (it.mentionedUserIds as string[]) : undefined,
+        quoteSeq: it.quoteSeq ? String(it.quoteSeq) : undefined,
+        mediaKind: (it.mediaKind as ChatMessage['mediaKind']) || undefined,
+      }))
+    },
+
+    async listNotifications({ limit = 20 } = {}): Promise<NotificationRow[]> {
+      // 通知面板是「本账号视角」：Owner 与 Avatar 各自读自己的，不能互串
+      await page.navigate('https://www.douyin.com/user/self?showTab=notice')
+      const res = await call(SCRIPTS.readNotificationsScript(limit))
+      if (res.ok !== true) throw new NotSupportedError(`读取通知失败：${String(res.reason ?? 'unknown')}`)
+      return ((res.items as Array<Record<string, unknown>> | undefined) ?? []).map((it) => ({
+        kind: (it.kind as NotificationRow['kind']) ?? 'mention',
+        actorId: it.actorId ? String(it.actorId) : undefined,
+        actorName: it.actorName ? String(it.actorName) : undefined,
+        workId: it.workId ? String(it.workId) : undefined,
+        commentId: it.commentId ? String(it.commentId) : undefined,
+        text: it.text ? String(it.text) : undefined,
+        hasLocator: it.hasLocator === true,
+      }))
+    },
+
     async listComments({ workId, limit = 20 }): Promise<CommentPage> {
       try {
         if (!apiAllowed) throw new Error('unofficial_api_disabled')
@@ -325,7 +394,7 @@ export function createBrowserChannel(opts: BrowserChannelOptions): BrowserChanne
 
       const kind = out.target.kind === 'comment' ? 'comment' : 'chat'
       if (out.target.kind === 'comment') await ensureWorkOpen(out.target.workId)
-      else await page.navigate('https://www.douyin.com/chat')
+      else await this.openConversation(out.target.kind === 'dm' ? out.target.conversationId : out.target.groupId)
 
       const focus = await call(SCRIPTS.focusInputScript(kind))
       if (focus.ok !== true) {
@@ -333,7 +402,11 @@ export function createBrowserChannel(opts: BrowserChannelOptions): BrowserChanne
       }
 
       await page.type(out.content)
-      const submit = await call(SCRIPTS.submitAndVerifyScript(kind, out.content))
+      let submit = await call(SCRIPTS.submitAndVerifyScript(kind, out.content))
+      if (submit.ok !== true && submit.reason === 'submit_not_found') {
+        // CSS 命中不了才按文本兜底；vía=text-match 一律不算 confirmed（下面 verified=false → uncertain）
+        submit = await call(SCRIPTS.clickByTextScript(kind))
+      }
       if (submit.ok !== true) {
         return { status: 'failed', code: `E_${String(submit.reason ?? 'SUBMIT_NOT_FOUND').toUpperCase()}`, at: now() }
       }

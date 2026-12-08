@@ -31,8 +31,8 @@ function withRuntime(fn: (r: ReturnType<typeof createRuntime>, dir: string) => v
   }
 }
 
-test('运行时：12 个管理接口（含控制台与草稿）+ 5 个感知器，且不泄漏真实发送', withRuntime(async (r) => {
-  assert.equal(r.routes.length, 12)
+test('运行时：20 个管理接口（控制台/草稿/联系人/群/作品/视频/系统/急停）+ 5 个感知器，且不泄漏真实发送', withRuntime(async (r) => {
+  assert.equal(r.routes.length, 20)
   assert.deepEqual(r.bus.ids, [
     'OwnerNotificationWatcher',
     'OwnerCreatorWatcher',

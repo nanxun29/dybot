@@ -401,3 +401,30 @@ export function settlePendingSends(db: Db, now = Date.now()): number {
   const res = db.prepare("UPDATE sends SET status = 'uncertain', code = 'E_CRASHED_BEFORE_RECEIPT', at = ? WHERE status = 'pending'").run(now)
   return Number(res.changes ?? 0)
 }
+
+
+export interface CursorStore {
+  get(key: string): string | undefined
+  set(key: string, value: string): void
+}
+
+export function createCursorStore(db: Db, now: () => number = () => Date.now()): CursorStore {
+  return {
+    get(key) {
+      const row = db.prepare('SELECT value FROM cursors WHERE key = ?').get(key) as { value: string } | undefined
+      return row?.value
+    },
+    set(key, value) {
+      db.prepare(
+        `INSERT INTO cursors (key, value, updated_at) VALUES (?,?,?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      ).run(key, value, now())
+    },
+  }
+}
+
+export function listGroupMembers(db: Db, groupId: string): Array<{ uid: string; name?: string; role?: string }> {
+  return db
+    .prepare('SELECT uid, name, role FROM group_members WHERE group_id = ? ORDER BY uid')
+    .all(groupId) as unknown as Array<{ uid: string; name?: string; role?: string }>
+}

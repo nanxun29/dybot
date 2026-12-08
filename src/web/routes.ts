@@ -14,6 +14,7 @@ import { renderConsole } from './panel.ts'
 export interface WebRequest {
   query?: Record<string, string | undefined>
   body?: unknown
+  headers?: Record<string, string | undefined>
 }
 
 export interface WebResponse {
@@ -36,6 +37,13 @@ export interface WebDeps {
   capabilities?: Array<{ id: string; support: string; reason?: string }>
   /** 动态能力清单（优先于静态数组） */
   capabilitiesProvider?: () => Array<{ id: string; support: string; reason?: string }>
+  /**
+   * 管理员令牌。配置后所有 /api 请求必须带 `x-dybo-token` 或 `?token=`。
+   * 未配置时控制台是**裸奔**的——能力清单会显式标出来，不假装安全。
+   */
+  adminToken?: () => string | undefined
+  /** 急停开关（真实生效：改配置里的 emergencyStop） */
+  setEmergencyStop?: (on: boolean) => { ok: boolean; errors: Array<{ path: string; message: string }> }
   now?: () => number
 }
 
@@ -47,7 +55,15 @@ export function createRoutes(deps: WebDeps): Route[] {
   const memory = createMemoryStore(deps.db)
   const persona = createPersonaStore(deps.db)
 
-  return [
+  const guard = (req: WebRequest): WebResponse | undefined => {
+    const token = deps.adminToken?.()
+    if (!token) return undefined // 未配置：允许（能力清单会标注未受保护）
+    const got = req.headers?.['x-dybo-token'] ?? req.query?.token
+    if (got === token) return undefined
+    return { status: 401, body: { error: '需要管理员令牌（x-dybo-token）' } }
+  }
+
+  const raw: Route[] = [
     {
       method: 'GET',
       path: '/api/douyin/dashboard',
@@ -207,7 +223,170 @@ export function createRoutes(deps: WebDeps): Route[] {
       path: '/console',
       handler: () => ({ status: 200, body: renderConsole(), contentType: 'text/html; charset=utf-8' }),
     },
+
+    {
+      method: 'GET',
+      path: '/api/douyin/contacts',
+      handler: () => {
+        const rows = deps.db
+          .prepare(
+            `SELECT c.uid, c.relation, c.note, c.first_seen, c.last_seen,
+                    p.summary, p.facts_json,
+                    (SELECT COUNT(*) FROM events e WHERE e.actor_id = c.uid) AS events,
+                    (SELECT COUNT(*) FROM memory_items m WHERE m.contact_uid = c.uid) AS memories
+             FROM contacts c LEFT JOIN contact_profile p ON p.uid = c.uid
+             ORDER BY c.last_seen DESC LIMIT 200`,
+          )
+          .all() as Array<Record<string, unknown>>
+        return ok({
+          items: rows.map((r) => ({
+            ...r,
+            facts: r.facts_json ? (JSON.parse(String(r.facts_json)) as string[]) : [],
+            facts_json: undefined,
+          })),
+        })
+      },
+    },
+    {
+      method: 'GET',
+      path: '/api/douyin/groups',
+      handler: () => {
+        const rows = deps.db
+          .prepare('SELECT group_id, COUNT(*) AS members, MAX(updated_at) AS updated_at FROM group_members GROUP BY group_id')
+          .all() as Array<Record<string, unknown>>
+        return ok({
+          items: rows.map((g) => ({
+            groupId: g.group_id,
+            members: Number(g.members),
+            updatedAt: g.updated_at,
+            configured: (deps.getConfig().features.group.perGroup ?? {})[String(g.group_id)] ?? null,
+          })),
+        })
+      },
+    },
+    {
+      method: 'GET',
+      path: '/api/douyin/groups/members',
+      handler: (req) => {
+        const gid = req.query?.groupId
+        if (!gid) return bad('需要 groupId')
+        const rows = deps.db
+          .prepare('SELECT uid, name, role, updated_at FROM group_members WHERE group_id = ? ORDER BY uid')
+          .all(gid) as Array<Record<string, unknown>>
+        return ok({ groupId: gid, items: rows })
+      },
+    },
+    {
+      method: 'GET',
+      path: '/api/douyin/works',
+      handler: () => {
+        const cfg = deps.getConfig()
+        const cached = deps.db
+          .prepare('SELECT work_id, MAX(created_at) AS at, COUNT(*) AS versions FROM video_cache GROUP BY work_id')
+          .all() as Array<Record<string, unknown>>
+        const cacheMap = new Map(cached.map((c) => [String(c.work_id), c]))
+        const items = cfg.works.map((w) => ({
+          workId: w.id,
+          note: w.note,
+          watch: w.watch !== false,
+          monitorEnabled: cfg.features.creatorWatch.enabled,
+          cachedAt: cacheMap.get(w.id)?.at ?? null,
+          cacheVersions: Number(cacheMap.get(w.id)?.versions ?? 0),
+          comments: Number(
+            (
+              deps.db.prepare("SELECT COUNT(*) AS c FROM events WHERE work_id = ? AND type LIKE 'comment%'").get(w.id) as {
+                c: number
+              }
+            ).c,
+          ),
+          status: cfg.features.creatorWatch.enabled && w.watch !== false ? '监控中' : '已暂停',
+        }))
+        return ok({ items, trigger: cfg.features.creatorWatch.trigger, scope: cfg.features.creatorWatch.scope })
+      },
+    },
+    {
+      method: 'GET',
+      path: '/api/douyin/videos',
+      handler: () => {
+        const rows = deps.db
+          .prepare(
+            `SELECT work_id, media_version, model_version, summary, timeline_json, frames_json, created_at
+             FROM video_cache ORDER BY created_at DESC LIMIT 100`,
+          )
+          .all() as Array<Record<string, unknown>>
+        return ok({
+          items: rows.map((r) => ({
+            workId: r.work_id,
+            mediaVersion: r.media_version,
+            modelVersion: r.model_version,
+            summary: r.summary,
+            frames: r.frames_json ? (JSON.parse(String(r.frames_json)) as unknown) : [],
+            timeline: r.timeline_json ? (JSON.parse(String(r.timeline_json)) as unknown) : [],
+            createdAt: r.created_at,
+          })),
+        })
+      },
+    },
+    {
+      method: 'DELETE',
+      path: '/api/douyin/videos',
+      handler: (req) => {
+        const workId = req.query?.workId
+        if (!workId) return bad('需要 workId')
+        const res = deps.db.prepare('DELETE FROM video_cache WHERE work_id = ?').run(workId)
+        return ok({ deleted: Number(res.changes ?? 0) })
+      },
+    },
+    {
+      method: 'GET',
+      path: '/api/douyin/system',
+      handler: () => {
+        const cfg = deps.getConfig()
+        return ok({
+          accounts: {
+            owner: { uid: cfg.accounts.owner.uid, profile: cfg.accounts.owner.profile, readOnly: true },
+            avatar: { uid: cfg.accounts.avatar.uid, profile: cfg.accounts.avatar.profile },
+          },
+          channel: {
+            deployMode: cfg.channel.browser.deployMode,
+            cdpEndpoint: cfg.channel.browser.cdpEndpoint,
+            passiveListen: cfg.channel.browser.passiveListen,
+            unofficialApi: cfg.channel.unofficialApi,
+          },
+          media: {
+            ffmpegPath: cfg.media.ffmpegPath || '(PATH)',
+            visionModel: cfg.media.visionModel,
+            maxFrames: cfg.media.maxFrames,
+            maxVideoDurationSeconds: cfg.media.maxVideoDurationSeconds,
+          },
+          limits: cfg.runtime.limits,
+          adminProtected: Boolean(deps.adminToken?.()),
+          schemaVersion: cfg.schemaVersion,
+        })
+      },
+    },
+    {
+      method: 'POST',
+      path: '/api/douyin/emergency-stop',
+      handler: (req) => {
+        if (!deps.setEmergencyStop) return { status: 501, body: { error: '急停未接线' } }
+        const on = (req.body as { on?: boolean } | undefined)?.on
+        if (typeof on !== 'boolean') return bad('需要 { on: boolean }')
+        const res = deps.setEmergencyStop(on)
+        return res.ok ? ok({ emergencyStop: on }) : { status: 400, body: { errors: res.errors } }
+      },
+    },
   ]
+
+  // 统一鉴权：/console 与静态资源不拦（控制台自己会要求填 token），API 全拦
+  return raw.map((r) => ({
+    ...r,
+    handler: (req: WebRequest) => {
+      if (!r.path.startsWith('/api/')) return r.handler(req)
+      const denied = guard(req)
+      return denied ?? r.handler(req)
+    },
+  }))
 }
 
 /** 把路由适配成 ctx.webServer.register 需要的形状 */

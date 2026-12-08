@@ -58,6 +58,11 @@ export function migrateConfig(raw: Record<string, unknown>): Record<string, unkn
     if (cfg.relationship === undefined) cfg.relationship = { enabled: Boolean(memory.enabled), halfLifeDays: 30 }
     if (cfg.mood === undefined) cfg.mood = { enabled: Boolean(memory.enabled), halfLifeHours: 6 }
 
+    // v1 没有帧数上限与自适应采样，补默认值
+    const media = (cfg.media ??= {})
+    if (media.maxFrames === undefined) media.maxFrames = 6
+    if (media.adaptiveFrameSampling === undefined) media.adaptiveFrameSampling = true
+
     const channel = (cfg.channel ??= {})
     if (channel.unofficialApi === undefined) channel.unofficialApi = { enabled: false, reads: false, writes: false }
 

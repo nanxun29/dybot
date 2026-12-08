@@ -207,6 +207,26 @@ const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_drafts_status ON drafts(status, created_at);
     `,
   },
+  {
+    version: 5,
+    sql: `
+      -- 增量游标：重启后从上次位置继续，不重放全部历史
+      CREATE TABLE IF NOT EXISTS cursors (
+        key        TEXT PRIMARY KEY,
+        value      TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      -- 群成员档案（群聊身份识别 + 跨会话联系人关联）
+      CREATE TABLE IF NOT EXISTS group_members (
+        group_id   TEXT NOT NULL,
+        uid        TEXT NOT NULL,
+        name       TEXT,
+        role       TEXT,
+        updated_at INTEGER,
+        PRIMARY KEY (group_id, uid)
+      );
+    `,
+  },
 ]
 
 export function openDb(path = ':memory:'): Db {
