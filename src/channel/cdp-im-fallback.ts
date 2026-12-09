@@ -358,7 +358,29 @@ export function createCdpImFallbackSender(opts: CdpImFallbackOptions): FallbackS
         .replace('://127.0.0.1:', `://${ipHost}:`)
       cdp = await RawCdpSession.open(wsUrl, 6_000)
 
-      // 1. 确保当前页面打开并渲染了目标会话
+      // 1. 先清理残留的文件发送确认弹窗（避免遮罩挡住输入框点击）
+      const dismissStaleModal = async () => {
+        const cancelPt = await cdp!.evalJson<{ x: number; y: number } | null>(`(() => {
+          const box = document.querySelector('.MsgInputSendFileModalbox, .semi-modal-content');
+          if (!box) return null;
+          const r = box.getBoundingClientRect();
+          if (r.width < 20 || r.height < 20) return null;
+          const btns = [...box.querySelectorAll('button, [role="button"], span, div')];
+          const cancel = btns.find(el => el.children.length === 0 && /^取消$/.test((el.innerText || '').trim()));
+          const target = cancel || box.querySelector('.semi-modal-close');
+          if (!target) return null;
+          const br = target.getBoundingClientRect();
+          return br.width > 0 && br.height > 0 ? { x: br.left + br.width / 2, y: br.top + br.height / 2 } : null;
+        })()`).catch(() => null)
+        if (cancelPt) {
+          await cdp!.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: cancelPt.x, y: cancelPt.y, button: 'left', clickCount: 1 })
+          await cdp!.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: cancelPt.x, y: cancelPt.y, button: 'left', clickCount: 1 })
+          await sleep(250)
+        }
+      }
+      await dismissStaleModal()
+
+      // 2. 确保当前页面打开并渲染了目标会话
       const readState = async () =>
         cdp!.evalJson<{
           url: string
@@ -477,7 +499,7 @@ export function createCdpImFallbackSender(opts: CdpImFallbackOptions): FallbackS
             unsub()
             resolve(res)
           }
-          const t = setTimeout(() => finish({ timedOut: true }), Math.min(timeoutMs, 14_000))
+          const t = setTimeout(() => finish({ timedOut: true }), Math.min(timeoutMs, 18_000))
           const unsub = cdp!.onEvent(async (method, params) => {
             if (method === 'Network.requestWillBeSent') {
               const req = params.request as { method?: string; url?: string } | undefined
@@ -518,7 +540,7 @@ export function createCdpImFallbackSender(opts: CdpImFallbackOptions): FallbackS
 
       let lastMessageId: string | undefined
 
-      // 3. 若带图片/表情包媒体，优先通过页面文件上传组件发送（纯内存 DataTransfer，不依赖跨容器共享盘）
+      // 3. 若带图片/表情包媒体，通过页面文件上传组件发送，并自动点击「发送（1）」确认弹窗
       if (out.media && (out.media.kind === 'image' || out.media.kind === 'sticker') && out.media.base64) {
         const mime = out.media.mime || (out.media.gif ? 'image/gif' : 'image/png')
         const ext = mime === 'image/gif' ? 'gif' : mime === 'image/webp' ? 'webp' : mime === 'image/jpeg' ? 'jpg' : 'png'
@@ -538,19 +560,46 @@ export function createCdpImFallbackSender(opts: CdpImFallbackOptions): FallbackS
             return { ok: true };
           })()`)
           if (!uploaded?.ok) throw new Error(uploaded?.reason || 'file_input_not_found')
+
+          // 抖音 Web 上传图片/文件后会弹出 .MsgInputSendFileModalbox 确认框，需点击「发送（1）」才会真正发出
+          for (let attempt = 0; attempt < 20; attempt++) {
+            await sleep(200)
+            const confirmPt = await cdp!.evalJson<{ x: number; y: number } | null>(`(() => {
+              const box = document.querySelector('.MsgInputSendFileModalbox, .semi-modal-content');
+              if (!box) return null;
+              const btns = [...box.querySelectorAll('button, [role="button"], div, span')];
+              const hit = btns.find(el => {
+                const t = (el.innerText || '').trim();
+                if (!/^发送(?:[（(]\d+[）)])?$/.test(t)) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 20 && r.height > 15;
+              });
+              if (!hit) return null;
+              const r = hit.getBoundingClientRect();
+              return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+            })()`).catch(() => null)
+            if (confirmPt) {
+              await cdp!.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: confirmPt.x, y: confirmPt.y, button: 'left', clickCount: 1 })
+              await cdp!.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: confirmPt.x, y: confirmPt.y, button: 'left', clickCount: 1 })
+              break
+            }
+          }
         })
         if (mediaWait.verdict?.ok) {
           lastMessageId = mediaWait.verdict.serverMessageId || `cdp-media-${now()}`
           log(`[cdp-im-fallback] media confirmed conv=${targetConvId} msgId=${lastMessageId}`)
-        } else if (!out.content?.trim()) {
-          if (mediaWait.verdict) {
-            const code =
-              mediaWait.verdict.sendStatus === 3 && (mediaWait.verdict.checkCode === 2 || mediaWait.verdict.checkMessage.includes('8610'))
-                ? 'E_IM_RISK_8610'
-                : 'E_BROWSER_MEDIA_SEND_FAILED'
-            return { status: 'failed', code, at: now() }
+        } else {
+          await dismissStaleModal()
+          if (!out.content?.trim()) {
+            if (mediaWait.verdict) {
+              const code =
+                mediaWait.verdict.sendStatus === 3 && (mediaWait.verdict.checkCode === 2 || mediaWait.verdict.checkMessage.includes('8610'))
+                  ? 'E_IM_RISK_8610'
+                  : 'E_BROWSER_MEDIA_SEND_FAILED'
+              return { status: 'failed', code, at: now() }
+            }
+            return { status: 'failed', code: 'E_BROWSER_MEDIA_SEND_FAILED', at: now() }
           }
-          return { status: 'failed', code: 'E_BROWSER_MEDIA_SEND_FAILED', at: now() }
         }
       }
 
