@@ -1880,7 +1880,7 @@ def _fetch_comments_page(
     insert_ids: Optional[str] = None,
 ) -> Dict[str, Any]:
     """调用 /aweme/v1/web/comment/list/，支持自定义 count(最多20) 与 insert_ids 置顶定位父评论楼。"""
-    import requests as _req  # type: ignore
+    from utils import http_client as _req  # type: ignore
     from builder.header import HeaderBuilder, HeaderType  # type: ignore
     from builder.params import Params  # type: ignore
     from dy_apis.douyin_api import check_risk_response  # type: ignore
