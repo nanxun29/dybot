@@ -264,7 +264,7 @@ export function createComposer(deps: ComposerDeps) {
     }
 
     if (wantVideo && event.workId) {
-      const workMeta = await fetchWorkMetaSafe(deps, event.workId)
+      const workMeta = await fetchWorkMetaSafe(deps, event.workId, event, cfg)
       if (workMeta.note) userText += workMeta.note
       const mediaVersion = workMeta.mediaVersion
       const cached =
@@ -345,18 +345,46 @@ function extractWorkIdFromText(text?: string): string | undefined {
   return m?.[1]
 }
 
+function describeWorkOwnership(
+  authorId: string | undefined,
+  event: ChannelEvent,
+  cfg: DouyinConfig,
+  shared: boolean,
+): string | undefined {
+  const aid = (authorId || '').trim()
+  if (!aid) return undefined
+  if (event.actorId && aid === event.actorId) return '对方本人作品'
+  if (cfg.accounts.owner.uid && aid === cfg.accounts.owner.uid) return '主人的作品'
+  if (cfg.accounts.avatar.uid && aid === cfg.accounts.avatar.uid) return '机器人自己的作品'
+  return shared ? '他人作品（转发分享）' : '他人作品'
+}
+
 async function fetchWorkMetaSafe(
   deps: ComposerDeps,
   workId: string,
+  event: ChannelEvent,
+  cfg: DouyinConfig,
 ): Promise<{ mediaVersion: string; title?: string; note: string }> {
   try {
     const meta = await deps.channel.getWork({ workId })
     const title = (meta.title || meta.desc || '').trim() || undefined
-    const parts = [title, meta.authorName ? `作者：${meta.authorName}` : ''].filter(Boolean).join(' · ')
+    const authorLabel = meta.authorName
+      ? `${meta.authorName}${meta.authorId ? `(${meta.authorId})` : ''}`
+      : meta.authorId || ''
+    const ownership = describeWorkOwnership(meta.authorId, event, cfg, false)
+    const header = [
+      `ID=${workId}`,
+      meta.isImageAlbum || meta.isImages ? '类型=图文' : '类型=视频',
+      authorLabel ? `原作者=${authorLabel}` : '',
+      ownership ? `归属=${ownership}` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ')
+    const body = title ? `\n${wrapUntrusted('work:meta', title)}` : ''
     return {
       mediaVersion: `dur:${meta.durationSeconds ?? 'u'}`,
       title,
-      note: parts ? `\n\n## 当前作品信息\n${wrapUntrusted('work:meta', parts)}` : '',
+      note: `\n\n## 当前作品信息（${header}）${body}`,
     }
   } catch {
     return { mediaVersion: 'dur:u', note: '' }
@@ -483,10 +511,19 @@ async function observeInboundAttachments(
         const meta = await deps.channel.getWork({ workId: att.workId })
         metaTitle = meta.title || meta.desc || att.label || ''
         mediaVersion = `dur:${meta.durationSeconds ?? 'u'}`
-        const summary = [metaTitle, meta.authorName ? `作者：${meta.authorName}` : '']
+        const authorLabel = meta.authorName
+          ? `${meta.authorName}${meta.authorId ? `(${meta.authorId})` : ''}`
+          : meta.authorId || ''
+        const ownership = describeWorkOwnership(meta.authorId, event, cfg, true)
+        const header = [
+          `ID=${att.workId}`,
+          meta.isImageAlbum || meta.isImages ? '类型=图文' : '类型=视频',
+          authorLabel ? `原作者=${authorLabel}` : '',
+          ownership ? `归属=${ownership}` : '',
+        ]
           .filter(Boolean)
           .join(' · ')
-        notes.push(`- 对方分享了一个抖音作品（ID=${att.workId}）：${wrapUntrusted('work:meta', summary || '无简介')}`)
+        notes.push(`- 对方分享了一个抖音作品（${header}）：${wrapUntrusted('work:meta', metaTitle || '无简介')}`)
       } catch {
         notes.push(`- 对方分享了一个抖音作品（ID=${att.workId}${att.label ? `，标题：${att.label}` : ''}），拉取作品详情失败。`)
       }

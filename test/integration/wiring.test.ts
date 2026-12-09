@@ -219,6 +219,71 @@ test('composer：关闭 allowSilentSkip 时提示词禁止沉默并注入机器�
   assert.match(captured[0]!, /对方（主人）明确 @ 了你/)
 })
 
+test('composer：私聊分享作品按 authorId 精确标注归属（本人作品 / 主人的作品 / 他人作品）', async () => {
+  const cfg = cfgOf()
+  cfg.accounts.owner.uid = '1001'
+  cfg.accounts.owner.nickname = '南浔'
+  cfg.accounts.avatar.uid = '2002'
+  cfg.accounts.avatar.nickname = '西街长安'
+  cfg.media.visualUnderstanding = false
+
+  const ch = createMockChannel({
+    role: 'avatar',
+    works: {
+      w_other: { workId: 'w_other', title: '睡前随拍', authorId: '9999', authorName: '天下谁人配白衣' },
+      w_stranger: { workId: 'w_stranger', title: '陌生人自拍图文', authorId: '3003', authorName: '路人甲', isImageAlbum: true },
+      w_owner: { workId: 'w_owner', title: '主人的作品', authorId: '1001', authorName: '南浔' },
+    },
+  })
+
+  const captured: string[] = []
+  const compose = createComposer({
+    agent: fakeAgent('看到了', captured),
+    buildInjection: () => '',
+    channel: ch,
+  })
+
+  // 1) 主人转发他人作品 → 原作者 + 他人作品（转发分享）
+  await compose(
+    dmEvent({
+      actorId: '1001',
+      actorName: '南浔',
+      text: '[视频分享] 睡前随拍',
+      attachments: [{ kind: 'video-card', workId: 'w_other', label: '睡前随拍' }],
+    }),
+    cfg,
+  )
+  assert.match(captured[0]!, /原作者=天下谁人配白衣\(9999\)/)
+  assert.match(captured[0]!, /归属=他人作品（转发分享）/)
+
+  // 2) 陌生人分享自己发的图文作品 → 类型=图文 + 对方本人作品
+  await compose(
+    dmEvent({
+      actorId: '3003',
+      actorName: '路人甲',
+      text: '[图文分享] 陌生人自拍图文',
+      attachments: [{ kind: 'video-card', workId: 'w_stranger', label: '陌生人自拍图文' }],
+    }),
+    cfg,
+  )
+  assert.match(captured[1]!, /类型=图文/)
+  assert.match(captured[1]!, /原作者=路人甲\(3003\)/)
+  assert.match(captured[1]!, /归属=对方本人作品/)
+
+  // 3) 陌生人转发主人的作品 → 归属=主人的作品
+  await compose(
+    dmEvent({
+      actorId: '3003',
+      actorName: '路人甲',
+      text: '[视频分享] 主人的作品',
+      attachments: [{ kind: 'video-card', workId: 'w_owner', label: '主人的作品' }],
+    }),
+    cfg,
+  )
+  assert.match(captured[2]!, /原作者=南浔\(1001\)/)
+  assert.match(captured[2]!, /归属=主人的作品/)
+})
+
 test('composer：取帧失败时明确写入"禁止描述画面"', async () => {
   const captured: string[] = []
   const cfg = cfgOf()

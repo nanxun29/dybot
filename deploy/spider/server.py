@@ -450,11 +450,17 @@ def _extract_im_payload(
             mentions.append(s)
 
     work_id: Optional[str] = None
-    for key in ("itemId", "aweme_id", "awemeId"):
+    for key in ("itemId", "item_id", "aweme_id", "awemeId", "origin_item_id"):
         val = content.get(key)
         if val:
             work_id = str(val).strip()
             break
+    if not work_id and isinstance(content.get("aweme"), dict):
+        aw = content["aweme"]
+        for key in ("aweme_id", "itemId", "item_id"):
+            if aw.get(key):
+                work_id = str(aw[key]).strip()
+                break
 
     attachments: List[Dict[str, Any]] = []
     if msg_type == 7:
@@ -513,9 +519,16 @@ def _extract_im_payload(
             }
         )
         return "[视频]", "video-card", work_id, mentions, attachments
-    if msg_type in (8, 110):
-        title = str(content.get("title") or content.get("content_name") or content.get("desc") or "").strip()
-        cover = _pick_first_url(content.get("cover_url") or content.get("cover"))
+    if msg_type in (8, 77, 110, 168) or work_id:
+        is_photos = msg_type == 77 or content.get("awemeType") == 68 or content.get("aweme_type") == 68
+        title = str(
+            content.get("content_title")
+            or content.get("title")
+            or content.get("desc")
+            or content.get("content_name")
+            or ""
+        ).strip()
+        cover = _pick_first_url(content.get("content_thumb") or content.get("cover_url") or content.get("cover"))
         attachments.append(
             {
                 "kind": "video-card",
@@ -524,7 +537,18 @@ def _extract_im_payload(
                 "label": title or None,
             }
         )
-        return (f"[视频分享] {title}".strip() if title else "[视频分享]"), "video-card", work_id, mentions, attachments
+        prefix = "[图文分享]" if is_photos else "[视频分享]"
+        return (f"{prefix} {title}".strip() if title else prefix), "video-card", work_id, mentions, attachments
+    if msg_type == 26:
+        title = str(content.get("title") or content.get("desc") or "").strip()
+        link = str(content.get("link_url") or content.get("url") or "").strip()
+        label = " ".join(x for x in (title, link) if x).strip()
+        return (f"[链接分享] {label}".strip() if label else "[链接分享]"), None, work_id, mentions, attachments
+    if msg_type == 25:
+        name = str(content.get("name") or content.get("nickname") or "").strip()
+        uid = str(content.get("uid") or "").strip()
+        label = f"{name}({uid})" if name and uid else (name or uid)
+        return (f"[名片分享] {label}".strip() if label else "[名片分享]"), None, work_id, mentions, attachments
     if msg_type == 6:
         name = str(content.get("file_name") or content.get("name") or "").strip()
         attachments.append({"kind": "file", "label": name or None})
@@ -617,6 +641,13 @@ def _start_ws_receiver(auth: Any) -> None:
                 except Exception:
                     pass
                 if not text and not attachments:
+                    if msg_type not in (0, 1, 50001):
+                        _log.info(
+                            "[ws] ignored msg_type=%s conv=%s keys=%s",
+                            msg_type,
+                            conv_id,
+                            list(content_obj.keys())[:12],
+                        )
                     return
 
                 conv_type = int(msg.conversation_type or notify.conversation_type or 1)

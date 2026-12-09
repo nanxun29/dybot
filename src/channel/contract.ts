@@ -19,6 +19,7 @@ export interface WorkMeta {
   durationSeconds?: number
   desc?: string
   isImages?: boolean
+  isImageAlbum?: boolean
 }
 
 export interface CommentNode {
