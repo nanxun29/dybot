@@ -20,6 +20,7 @@ export interface AttachOptions {
   directory?: string
   ownerName?: string
   avatarUid?: string
+  avatarNickname?: string
   /** 是否启用 Web 只读被动 Hook（内存 Store 实时监听 + CDP Network 响应旁路）；默认开启，DYBO_PASSIVE_HOOK=0 可一键降级 */
   passiveHook?: boolean
   upstreamConfig?: Record<string, unknown>
@@ -48,6 +49,10 @@ export async function attachBrowser(opts: AttachOptions): Promise<Attached> {
       role: opts.role,
       endpoint: opts.endpoint,
       avatarUid: opts.avatarUid,
+      avatarNickname: opts.avatarNickname,
+      framesDir: opts.framesDir,
+      maxVideoDurationSeconds: opts.maxVideoDurationSeconds,
+      frameRunner: opts.frameRunner,
     })
     return {
       role: opts.role,

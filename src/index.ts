@@ -220,7 +220,11 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
     pipeline,
     owner,
     avatar,
-    ctx: { ownerUid: config.accounts.owner.uid, avatarUid: config.accounts.avatar.uid },
+    ctx: {
+      ownerUid: config.accounts.owner.uid,
+      avatarUid: config.accounts.avatar.uid,
+      avatarNickname: config.accounts.avatar.nickname,
+    },
     watchWorks: () =>
       config.features.creatorWatch.enabled
         ? config.works.filter((w) => w.watch !== false).map((w) => w.id)
@@ -530,7 +534,11 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
       pipeline,
       owner: ownerRef,
       avatar: avatarRef,
-      ctx: { ownerUid: config.accounts.owner.uid, avatarUid: config.accounts.avatar.uid },
+      ctx: {
+      ownerUid: config.accounts.owner.uid,
+      avatarUid: config.accounts.avatar.uid,
+      avatarNickname: config.accounts.avatar.nickname,
+    },
       watchWorks: () => (config.features.creatorWatch.enabled ? config.works.filter((w) => w.watch !== false).map((w) => w.id) : []),
       creatorConfig: () => config.features.creatorWatch,
       cursors,

@@ -35,6 +35,14 @@ export interface RawObservation {
 export interface WatcherContext {
   ownerUid: string
   avatarUid: string
+  avatarNickname?: string
+}
+
+function mentionsAvatarByText(text: string | undefined, nickname: string | undefined): boolean {
+  const nick = (nickname ?? '').trim()
+  if (!nick || !text) return false
+  const escaped = nick.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return new RegExp(`@${escaped}(?:\\s|$|[，。！？、：:,.!?\\n])`).test(text)
 }
 
 export abstract class Watcher {
@@ -491,7 +499,9 @@ export class AvatarGroupWatcher extends Watcher {
         if (!newest || seq > newest) newest = seq
         if (m.senderId && m.senderId === this.ctx.avatarUid) continue
         if (!m.text.trim() && !m.mediaKind && !m.attachments?.length) continue
-        const mentioned = classifyMention(m.mentionedUserIds, this.ctx.avatarUid)
+        const mentioned =
+          classifyMention(m.mentionedUserIds, this.ctx.avatarUid) ||
+          mentionsAvatarByText(m.text, this.ctx.avatarNickname)
         out.push({
           type: mentioned ? 'group.mention' : 'group.received',
           at: m.at,
@@ -516,7 +526,9 @@ export class AvatarGroupWatcher extends Watcher {
   map(raw: RawObservation, now: number): ChannelEvent | null {
     if (raw.type !== 'group.received' && raw.type !== 'group.mention') return null
     const at = raw.at ?? now
-    const mentioned = classifyMention(raw.mentionedUserIds, this.ctx.avatarUid)
+    const mentioned =
+      classifyMention(raw.mentionedUserIds, this.ctx.avatarUid) ||
+      mentionsAvatarByText(raw.text, this.ctx.avatarNickname)
     const type: EventType = mentioned || raw.type === 'group.mention' ? 'group.mention' : 'group.received'
     const e = baseEvent(type, 'avatar', at)
     return {

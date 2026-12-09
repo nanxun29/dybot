@@ -685,3 +685,199 @@ test('Persona 默认人格自动种入：仅在为空时种入，不覆盖用户
     db.close()
   }
 })
+
+test('群聊 @ 昵称兜底：即使上游未给 mentionedUserIds，@西街长安 也自动升级为 group.mention', () => {
+  const evt = mapSpiderSseEvent(
+    {
+      type: 'group',
+      isGroup: true,
+      groupId: '7717004447167070757',
+      senderId: '82166024912',
+      seq: '9001',
+      text: '@西街长安 你好',
+    },
+    'avatar',
+    '7497125513350530106',
+    () => 1234,
+    '西街长安',
+  )
+  assert.equal(evt?.type, 'group.mention')
+  assert.deepEqual(evt?.mentionedUserIds, ['7497125513350530106'])
+
+  const other = mapSpiderSseEvent(
+    {
+      type: 'group',
+      isGroup: true,
+      groupId: '7717004447167070757',
+      senderId: '82166024912',
+      seq: '9002',
+      text: '@别人 你好',
+    },
+    'avatar',
+    '7497125513350530106',
+    () => 1234,
+    '西街长安',
+  )
+  assert.equal(other?.type, 'group.received')
+})
+
+test('SpiderChannel.extractFrames：图集直接拉原图，视频经 /media/stream + ffmpeg 抽帧并遵守时长上限', withTempDir(async (dir) => {
+  const fakeFetch = (async (url: string | URL) => {
+    const u = String(url)
+    if (u.includes('/work?') && u.includes('workId=album-1')) {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          work: { workId: 'album-1', title: '三张图集', isImageAlbum: true, imageCount: 2 },
+          media: [
+            { kind: 'image', url: 'https://p3.douyinpic.com/1.png' },
+            { kind: 'image', url: 'https://p3.douyinpic.com/2.png' },
+            { kind: 'audio', url: 'https://sf11-cdn-tos.douyinstatic.com/obj/ies-music/bgm.mp3' },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    if (u.includes('/work?') && u.includes('workId=vid-1')) {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          work: { workId: 'vid-1', title: '短视频', durationSeconds: 18 },
+          media: [{ kind: 'video', url: 'https://v26-web.douyinvod.com/test.mp4' }],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    if (u.includes('/work?') && u.includes('workId=vid-long')) {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          work: { workId: 'vid-long', durationSeconds: 999 },
+          media: [{ kind: 'video', url: 'https://v26-web.douyinvod.com/long.mp4' }],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    if (u.includes('/media/fetch')) {
+      return new Response(JSON.stringify({ ok: true, mediaType: 'image/png', data: TINY_PNG.toString('base64') }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    if (u.includes('/media/stream')) {
+      return new Response(Buffer.from('fake-mp4-bytes'), { status: 200, headers: { 'content-type': 'video/mp4' } })
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }) as typeof fetch
+
+  const avatar = createSpiderChannel({
+    role: 'avatar',
+    endpoint: 'http://spider:9300',
+    fetchImpl: fakeFetch,
+    enableEvents: false,
+    framesDir: dir,
+    maxVideoDurationSeconds: 600,
+    frameRunner: async (args) => {
+      const pattern = args[args.length - 1]
+      for (let i = 1; i <= 3; i += 1) {
+        writeFileSync(pattern.replace('%04d', String(i).padStart(4, '0')), TINY_PNG)
+      }
+      return { code: 0, stderr: '' }
+    },
+  })
+  try {
+    const albumFrames = await avatar.channel.extractFrames({ workId: 'album-1' })
+    assert.equal(albumFrames.length, 2)
+
+    const vidFrames = await avatar.channel.extractFrames({ workId: 'vid-1' })
+    assert.equal(vidFrames.length, 3)
+
+    await assert.rejects(() => avatar.channel.extractFrames({ workId: 'vid-long' }), /超过上限/)
+  } finally {
+    await avatar.close()
+  }
+}))
+
+test('分享作品自动抽帧 + 跨场景缓存复用：私聊推荐作品抽帧一次后，评论同作品直接命中缓存不再重复抽帧', withTempDir(async (dir) => {
+  const framePath = join(dir, 'f1.jpg')
+  writeFileSync(framePath, Buffer.from([0xff, 0xd8, 0xff, 0xd9]))
+  let extractCalls = 0
+  const mock = createMockChannel({
+    role: 'avatar',
+    loggedIn: true,
+    works: { w888: { workId: 'w888', title: '夕阳海边', authorName: '摄影师', durationSeconds: 20 } },
+  })
+  mock.extractFrames = async () => {
+    extractCalls += 1
+    return [{ seconds: 2, localPath: framePath, bytes: 4 }]
+  }
+
+  const cacheMap = new Map<string, { summary: string; frames: string[] }>()
+  const cache = {
+    get: (w: string, mv: string, m: string) => cacheMap.get(`${w}|${mv}|${m}`),
+    put: (e: { workId: string; mediaVersion: string; modelVersion: string; summary: string; frames: string[] }) => {
+      cacheMap.set(`${e.workId}|${e.mediaVersion}|${e.modelVersion}`, { summary: e.summary, frames: e.frames })
+    },
+  }
+  const seenImages: number[] = []
+  const composer = createComposer({
+    agent: {
+      available: true,
+      async run(input) {
+        seenImages.push(input.images?.length ?? 0)
+        return { text: '晚霞颜色真好看' }
+      },
+    },
+    buildInjection: () => '',
+    channel: mock,
+    cache,
+  })
+
+  const cfg = defaultConfig()
+  cfg.media.enabled = true
+  cfg.media.visualUnderstanding = true
+  cfg.media.cacheEnabled = true
+  cfg.features.triggers.requireVideoUnderstanding = true
+
+  // 第一次：私聊转发作品卡片 → 触发抽帧 + 写入缓存
+  const r1 = await composer(
+    {
+      id: 'dm-share-1',
+      type: 'dm.received',
+      at: Date.now(),
+      receivedBy: 'avatar',
+      sendAs: 'avatar',
+      actorId: 'u1',
+      conversationId: 'c1',
+      text: '[视频分享] 夕阳海边',
+      attachments: [{ kind: 'video-card', workId: 'w888', label: '夕阳海边' }],
+      source: 'ws',
+      confidence: 'high',
+    },
+    cfg,
+  )
+  assert.equal(extractCalls, 1)
+  assert.equal(seenImages[0], 1)
+  assert.equal(r1.cacheHit, false)
+
+  // 第二次：同一个作品被评论触发 → 命中同一张 video_cache，不再重复抽帧
+  const r2 = await composer(
+    {
+      id: 'cmt-same-1',
+      type: 'comment.created',
+      at: Date.now(),
+      receivedBy: 'owner',
+      sendAs: 'avatar',
+      actorId: 'u2',
+      workId: 'w888',
+      workAuthorId: 'u1',
+      commentId: 'c1',
+      text: '评价一下',
+      source: 'poll',
+      confidence: 'high',
+    },
+    cfg,
+  )
+  assert.equal(extractCalls, 1)
+  assert.equal(r2.cacheHit, true)
+}))

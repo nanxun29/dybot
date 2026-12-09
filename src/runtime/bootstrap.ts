@@ -71,6 +71,7 @@ export async function bootstrapChannels(input: BootstrapInput): Promise<Bootstra
         endpoint: effectiveEndpoint,
         ownerName: config.accounts.owner.nickname,
         avatarUid: config.accounts.avatar.uid,
+        avatarNickname: config.accounts.avatar.nickname,
         directory: input.framesDir ? join(dirname(input.framesDir), 'upstream', role) : undefined,
         framesDir: input.framesDir,
         maxVideoDurationSeconds: config.media.maxVideoDurationSeconds,

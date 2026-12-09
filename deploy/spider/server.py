@@ -306,8 +306,13 @@ def _broadcast_event(role: str, payload: Dict[str, Any]) -> None:
 def _pick_first_url(obj: Any) -> str:
     if isinstance(obj, str) and obj.startswith(("http://", "https://")):
         return obj
+    if isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, str) and item.startswith(("http://", "https://")):
+                return item
+        return ""
     if isinstance(obj, dict):
-        for key in ("origin_url_list", "large_url_list", "url_list", "medium_url_list", "thumb_url_list", "urls"):
+        for key in ("download_url_list", "origin_url_list", "large_url_list", "url_list", "medium_url_list", "thumb_url_list", "urls"):
             arr = obj.get(key)
             if isinstance(arr, list):
                 for item in arr:
@@ -317,6 +322,111 @@ def _pick_first_url(obj: Any) -> str:
         if isinstance(uri, str) and uri.startswith(("http://", "https://")):
             return uri
     return ""
+
+
+def _read_pb_varint(buf: bytes, pos: int) -> Tuple[int, int]:
+    result = 0
+    shift = 0
+    while pos < len(buf):
+        b = buf[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return result, pos
+        shift += 7
+        if shift > 64:
+            break
+    raise ValueError("truncated varint")
+
+
+def _parse_pb_fields(buf: bytes) -> List[Tuple[int, int, Any]]:
+    """轻量级 Protobuf 线格式解码器：用于读取上游 Response_pb2.MessageBody 未定义的未知字段（如 ext map）。"""
+    out: List[Tuple[int, int, Any]] = []
+    pos = 0
+    n = len(buf)
+    while pos < n:
+        try:
+            tag, pos = _read_pb_varint(buf, pos)
+        except Exception:
+            break
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if wire_type == 0:
+            try:
+                val, pos = _read_pb_varint(buf, pos)
+                out.append((field_num, wire_type, val))
+            except Exception:
+                break
+        elif wire_type == 1:
+            if pos + 8 > n:
+                break
+            out.append((field_num, wire_type, buf[pos : pos + 8]))
+            pos += 8
+        elif wire_type == 2:
+            try:
+                length, pos = _read_pb_varint(buf, pos)
+            except Exception:
+                break
+            if pos + length > n:
+                break
+            out.append((field_num, wire_type, buf[pos : pos + length]))
+            pos += length
+        elif wire_type == 5:
+            if pos + 4 > n:
+                break
+            out.append((field_num, wire_type, buf[pos : pos + 4]))
+            pos += 4
+        else:
+            break
+    return out
+
+
+def _extract_pb_ext_mentions(raw_msg_bytes: bytes) -> List[str]:
+    """
+    抖音 IM 群聊 @ 的真实 UID 列表存放在 MessageBody.ext（Protobuf map<string,string>）的
+    `s:mentioned_users` / `a:s_mentioned_users` 键里。上游手写 MessageBody 未声明 ext 字段，
+    这里直接从未知字段里无损提取，确保群聊 @ 精确命中 UID。
+    """
+    if not raw_msg_bytes:
+        return []
+    mentions: List[str] = []
+    for _fnum, wtype, val in _parse_pb_fields(raw_msg_bytes):
+        if wtype != 2 or not isinstance(val, (bytes, bytearray)) or len(val) < 4:
+            continue
+        sub = _parse_pb_fields(bytes(val))
+        k_str: Optional[str] = None
+        v_str: Optional[str] = None
+        for sf, sw, sv in sub:
+            if sw == 2 and isinstance(sv, (bytes, bytearray)):
+                try:
+                    decoded = bytes(sv).decode("utf-8")
+                except Exception:
+                    continue
+                if sf == 1 and k_str is None:
+                    k_str = decoded
+                elif sf == 2 and v_str is None:
+                    v_str = decoded
+        if not k_str or not v_str:
+            continue
+        kl = k_str.lower()
+        if "mention" in kl:
+            # 可能是逗号分隔 "7497125513350530106,12345" 或 JSON 数组
+            raw_v = v_str.strip()
+            candidates: List[str] = []
+            if raw_v.startswith("["):
+                try:
+                    arr = json.loads(raw_v)
+                    if isinstance(arr, list):
+                        candidates = [str(x).strip() for x in arr]
+                except Exception:
+                    candidates = raw_v.strip("[]").split(",")
+            else:
+                candidates = raw_v.replace(";", ",").split(",")
+            for c in candidates:
+                uid = c.strip().strip('"').strip("'")
+                if uid and uid.isdigit() and uid not in mentions:
+                    mentions.append(uid)
+    return mentions
 
 
 def _extract_im_payload(
@@ -494,6 +604,13 @@ def _start_ws_receiver(auth: Any) -> None:
                     content_obj = {"text": str(content_obj)}
 
                 text, media_kind, work_id, mentions, attachments = _extract_im_payload(msg_type, content_obj)
+                # 从 Protobuf MessageBody 未知字段（ext map）补充提取真实 @ UID（如 s:mentioned_users）
+                try:
+                    for pb_uid in _extract_pb_ext_mentions(msg.SerializeToString()):
+                        if pb_uid not in mentions:
+                            mentions.append(pb_uid)
+                except Exception:
+                    pass
                 if not text and not attachments:
                     return
 
@@ -1214,7 +1331,41 @@ async def get_work(role: str = Query("owner"), workId: str = Query(...)):
         detail = (res or {}).get("aweme_detail") or {}
         author = detail.get("author") or {}
         video = detail.get("video") or {}
+        raw_images = detail.get("images") or []
+        is_image_album = bool(raw_images) or detail.get("aweme_type") == 68
+
+        media: List[Dict[str, Any]] = []
+        if is_image_album and isinstance(raw_images, list):
+            for img in raw_images[:9]:
+                if not isinstance(img, dict):
+                    continue
+                img_url = _pick_first_url(img.get("download_url_list") or img.get("url_list"))
+                if img_url:
+                    media.append({"kind": "image", "url": img_url})
+
         play_urls = ((video.get("play_addr") or {}).get("url_list")) or []
+        if not play_urls and isinstance(video.get("bit_rate"), list):
+            for br in video["bit_rate"]:
+                if isinstance(br, dict):
+                    urls = ((br.get("play_addr") or {}).get("url_list")) or []
+                    if urls:
+                        play_urls = urls
+                        break
+        first_play = next((u for u in play_urls if isinstance(u, str) and u.startswith(("http://", "https://"))), "")
+        dur_ms = int(video.get("duration") or 0)
+        is_audio_only = bool(first_play) and (
+            is_image_album
+            or dur_ms <= 0
+            or first_play.lower().split("?")[0].endswith((".mp3", ".m4a", ".aac", ".wav"))
+            or "/ies-music/" in first_play
+        )
+        if first_play:
+            media.append({"kind": "audio" if is_audio_only else "video", "url": first_play})
+        if not is_image_album:
+            cover_url = _pick_first_url((video.get("origin_cover") or {}).get("url_list") or (video.get("cover") or {}).get("url_list"))
+            if cover_url:
+                media.append({"kind": "image", "url": cover_url})
+
         return {
             "ok": True,
             "work": {
@@ -1223,9 +1374,11 @@ async def get_work(role: str = Query("owner"), workId: str = Query(...)):
                 "desc": detail.get("desc"),
                 "authorId": str(author.get("uid") or ""),
                 "authorName": author.get("nickname"),
-                "durationSeconds": round(video.get("duration", 0) / 1000) if video.get("duration") else None,
+                "durationSeconds": round(dur_ms / 1000) if dur_ms > 0 else None,
+                "isImageAlbum": is_image_album,
+                "imageCount": len(raw_images) if isinstance(raw_images, list) else 0,
             },
-            "media": ([{"kind": "video", "url": play_urls[0]}] if play_urls else []),
+            "media": media,
         }
     except Exception as exc:
         return JSONResponse(status_code=502, content={"code": "E_SPIDER_RISK", "error": str(exc)})
@@ -1324,13 +1477,71 @@ _TRUSTED_MEDIA_SUFFIXES = (
     ".douyinpic.com",
     ".douyincdn.com",
     ".douyinvod.com",
+    ".douyinstatic.com",
+    ".douyin.com",
     ".byteimg.com",
     ".ibytedtos.com",
     ".pstatp.com",
     ".bytecdn.cn",
+    ".zjcdn.com",
     ".snssdk.com",
     ".amemv.com",
 )
+
+
+def _is_trusted_media_url(url: str) -> Tuple[bool, str]:
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url.strip())
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https") or not host:
+        return False, host
+    ok = any(host == s.lstrip(".") or host.endswith(s) for s in _TRUSTED_MEDIA_SUFFIXES)
+    return ok, host
+
+
+def _download_trusted_media(url: str, auth: Any, max_bytes: int, timeout: int = 25) -> Tuple[bytes, str]:
+    import requests as _req  # type: ignore
+    from urllib.parse import urljoin
+
+    current = url.strip()
+    cookies = getattr(auth, "cookie", None) or {}
+    for _ in range(4):
+        trusted, host = _is_trusted_media_url(current)
+        if not trusted:
+            raise ValueError(f"非抖音官方媒体域名: {host}")
+        resp = _req.get(
+            current,
+            headers={"Referer": "https://www.douyin.com/", "User-Agent": "Mozilla/5.0"},
+            cookies=cookies,
+            timeout=timeout,
+            allow_redirects=False,
+            stream=True,
+        )
+        if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+            nxt = urljoin(current, resp.headers["location"])
+            resp.close()
+            current = nxt
+            continue
+        if resp.status_code != 200:
+            code = resp.status_code
+            resp.close()
+            raise RuntimeError(f"HTTP {code}")
+        chunks: List[bytes] = []
+        total = 0
+        try:
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    raise RuntimeError(f"媒体超过 {max_bytes // (1024 * 1024)}MB 上限")
+                chunks.append(chunk)
+            ct = resp.headers.get("content-type", "")
+        finally:
+            resp.close()
+        return b"".join(chunks), ct
+    raise RuntimeError("重定向次数过多")
 
 
 def _sniff_media_mime(data: bytes) -> str:
@@ -1355,35 +1566,17 @@ def _sniff_media_mime(data: bytes) -> str:
 
 @app.get("/media/fetch")
 async def fetch_media_bytes(role: str = Query("avatar"), url: str = Query(...), skey: Optional[str] = Query(None)):
-    """安全拉取抖音官方 CDN 媒体字节（防 SSRF 白名单域名 + 魔数检测）。"""
-    from urllib.parse import urlparse
-
+    """安全拉取抖音官方 CDN 媒体字节（防 SSRF 白名单域名 + 魔数检测 + 白名单重定向）。"""
     role = _validate_role(role)
     auth = _load_or_build_auth(role)
-    parsed = urlparse(url.strip())
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme not in ("http", "https") or not host or not any(host.endswith(s) for s in _TRUSTED_MEDIA_SUFFIXES):
+    trusted, host = _is_trusted_media_url(url)
+    if not trusted:
         return JSONResponse(status_code=400, content={"ok": False, "code": "E_UNTRUSTED_MEDIA_HOST", "error": f"非抖音官方媒体域名: {host}"})
 
-    def _download() -> Tuple[bytes, str]:
-        import requests as _req  # type: ignore
-
-        resp = _req.get(
-            url.strip(),
-            headers={"Referer": "https://www.douyin.com/", "User-Agent": "Mozilla/5.0"},
-            cookies=getattr(auth, "cookie", None) or {},
-            timeout=20,
-            allow_redirects=False,
-        )
-        if resp.status_code != 200:
-            raise RuntimeError(f"HTTP {resp.status_code}")
-        raw = resp.content
-        if len(raw) > 15 * 1024 * 1024:
-            raise RuntimeError("媒体超过 15MB 上限")
-        return raw, resp.headers.get("content-type", "")
-
     try:
-        raw, content_type = await asyncio.to_thread(_download)
+        raw, content_type = await asyncio.to_thread(_download_trusted_media, url, auth, 15 * 1024 * 1024, 20)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "code": "E_UNTRUSTED_MEDIA_HOST", "error": str(exc)})
     except Exception as exc:
         return JSONResponse(status_code=502, content={"ok": False, "code": "E_MEDIA_FETCH_FAILED", "error": str(exc)})
 
@@ -1403,6 +1596,28 @@ async def fetch_media_bytes(role: str = Query("avatar"), url: str = Query(...), 
         "bytes": len(raw),
         "data": base64.b64encode(raw).decode("ascii"),
     }
+
+
+@app.get("/media/stream")
+async def stream_media_bytes(role: str = Query("avatar"), url: str = Query(...)):
+    """安全拉取较大视频文件（上限 120MB）供 app 容器内 ffmpeg 抽帧使用，原样返回二进制流。"""
+    from fastapi.responses import Response
+
+    role = _validate_role(role)
+    auth = _load_or_build_auth(role)
+    trusted, host = _is_trusted_media_url(url)
+    if not trusted:
+        return JSONResponse(status_code=400, content={"ok": False, "code": "E_UNTRUSTED_MEDIA_HOST", "error": f"非抖音官方媒体域名: {host}"})
+
+    try:
+        raw, content_type = await asyncio.to_thread(_download_trusted_media, url, auth, 120 * 1024 * 1024, 45)
+    except ValueError as exc:
+        return JSONResponse(status_code=400, content={"ok": False, "code": "E_UNTRUSTED_MEDIA_HOST", "error": str(exc)})
+    except Exception as exc:
+        return JSONResponse(status_code=502, content={"ok": False, "code": "E_MEDIA_FETCH_FAILED", "error": str(exc)})
+
+    mime = _sniff_media_mime(raw)
+    return Response(content=raw, media_type=mime if mime != "application/octet-stream" else (content_type or "application/octet-stream"))
 
 
 @app.post("/send")

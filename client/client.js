@@ -704,7 +704,12 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
             h(Row, { title: '媒体与视觉理解' },
               h('label', { className: 'dy-flex' }, h(Switch, { on: Boolean(getPath(draftCfg, 'media.enabled')), onChange: (v) => set('media.enabled', v) }), '启用媒体'),
               h('label', { className: 'dy-flex' }, h(Switch, { on: Boolean(getPath(draftCfg, 'media.visualUnderstanding')), onChange: (v) => set('media.visualUnderstanding', v) }), '视觉看图'),
+              h('label', { className: 'dy-flex' }, h(Switch, { on: Boolean(getPath(draftCfg, 'media.cacheEnabled')), onChange: (v) => set('media.cacheEnabled', v) }), '同作品缓存复用'),
             ),
+            h(Row, { title: '回复评论前自动看作品画面', desc: '开启后评视频自动抽帧、评图文自动看图集（同作品自动缓存不重复抽帧）' },
+              h(Switch, { on: Boolean(getPath(draftCfg, 'features.triggers.requireVideoUnderstanding')), onChange: (v) => set('features.triggers.requireVideoUnderstanding', v) })),
+            h(Row, { title: '私聊/群聊分享作品自动看画面', desc: '对方转发作品卡片或链接时自动抽帧/看图集，同样复用作品缓存' },
+              h(Switch, { on: Boolean(getPath(draftCfg, 'features.group.understandSharedVideo')), onChange: (v) => set('features.group.understandSharedVideo', v) })),
           ),
         ),
         h(

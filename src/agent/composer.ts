@@ -213,23 +213,27 @@ export function createComposer(deps: ComposerDeps) {
 
     let images: Array<{ mediaType: string; data: string }> = []
     let usedFrames = 0
-    let signature: string | undefined
-    let times: number[] = []
-    let paths: string[] = []
+    let cacheTarget:
+      | { workId: string; signature: string; times: number[]; paths: string[]; title?: string }
+      | undefined
     let cacheHit = false
 
-    // 私信 / 群聊入站附件观察（图片、表情包、语音、分享作品卡）
-    if ((surface === 'dm' || surface === 'group') && event.attachments?.length) {
-      const obs = await observeInboundAttachments(deps, event)
+    // 私信 / 群聊入站附件观察（图片、表情包、语音、分享作品卡 + 自动抽帧/图集识别并复用 video_cache）
+    if ((surface === 'dm' || surface === 'group') && (event.attachments?.length || extractWorkIdFromText(event.text))) {
+      const obs = await observeInboundAttachments(deps, event, cfg, surface)
       if (obs.note) userText += obs.note
       if (obs.images.length) {
-        images = obs.images
-        usedFrames = obs.images.length
+        images = obs.images.slice(0, 4)
+        usedFrames = images.length
       }
+      if (obs.cacheHit) cacheHit = true
+      if (obs.cacheTarget) cacheTarget = obs.cacheTarget
     }
 
     if (wantVideo && event.workId) {
-      const mediaVersion = await mediaVersionOf(deps, event.workId)
+      const workMeta = await fetchWorkMetaSafe(deps, event.workId)
+      if (workMeta.note) userText += workMeta.note
+      const mediaVersion = workMeta.mediaVersion
       const cached =
         cfg.media.cacheEnabled && deps.cache
           ? deps.cache.get(event.workId, mediaVersion, cfg.media.visionModel || 'unknown')
@@ -237,16 +241,20 @@ export function createComposer(deps: ComposerDeps) {
 
       if (cached?.summary) {
         cacheHit = true
-        userText += `\n\n## 此前对该作品的分析（同一时长 + 同一模型）\n${cached.summary}\n（需要别的视角可调用 douyin_watch_work 重新取帧。）`
+        userText += `\n\n## 此前对该作品的分析（同一时长 + 同一模型，已命中缓存免重复抽帧）\n${cached.summary}\n（需要别的视角可调用 douyin_watch_work 重新取帧。）`
       } else {
-        const shot = await shoot(deps, event, cfg)
+        const shot = await shootWork(deps, event.workId, event.id, cfg)
         userText += shot.note
         images = [...images, ...shot.images].slice(0, 4)
         usedFrames = images.length
         if (shot.images.length) {
-          signature = mediaVersion
-          times = shot.times
-          paths = shot.paths
+          cacheTarget = {
+            workId: event.workId,
+            signature: mediaVersion,
+            times: shot.times,
+            paths: shot.paths,
+            title: workMeta.title,
+          }
         }
 
         if (cfg.media.audioTranscription) {
@@ -276,15 +284,16 @@ export function createComposer(deps: ComposerDeps) {
       return { reason: 'agent_skipped', usedFrames, sessionId: result.sessionId, cacheHit }
     }
 
-    if (usedFrames > 0 && surface === 'comment' && event.workId && deps.cache && cfg.media.cacheEnabled && signature) {
+    if (usedFrames > 0 && cacheTarget && deps.cache && cfg.media.cacheEnabled) {
       try {
+        const summary = cacheTarget.title ? `作品标题：${cacheTarget.title}\n分身观察与回应：${text}` : text
         deps.cache.put({
-          workId: event.workId,
-          mediaVersion: signature,
+          workId: cacheTarget.workId,
+          mediaVersion: cacheTarget.signature,
           modelVersion: cfg.media.visionModel || 'unknown',
-          summary: text,
-          timeline: times.map((t, i) => ({ seconds: t, text: '已采样', frameIndex: i })),
-          frames: paths,
+          summary,
+          timeline: cacheTarget.times.map((t, i) => ({ seconds: t, text: '已采样', frameIndex: i })),
+          frames: cacheTarget.paths,
           createdAt: deps.now?.() ?? Date.now(),
         })
       } catch (e) {
@@ -296,13 +305,54 @@ export function createComposer(deps: ComposerDeps) {
   }
 }
 
+function extractWorkIdFromText(text?: string): string | undefined {
+  if (!text) return undefined
+  const m = text.match(/douyin\.com\/(?:video|note)\/(\d{10,})/i)
+  return m?.[1]
+}
+
+async function fetchWorkMetaSafe(
+  deps: ComposerDeps,
+  workId: string,
+): Promise<{ mediaVersion: string; title?: string; note: string }> {
+  try {
+    const meta = await deps.channel.getWork({ workId })
+    const title = (meta.title || meta.desc || '').trim() || undefined
+    const parts = [title, meta.authorName ? `作者：${meta.authorName}` : ''].filter(Boolean).join(' · ')
+    return {
+      mediaVersion: `dur:${meta.durationSeconds ?? 'u'}`,
+      title,
+      note: parts ? `\n\n## 当前作品信息\n${wrapUntrusted('work:meta', parts)}` : '',
+    }
+  } catch {
+    return { mediaVersion: 'dur:u', note: '' }
+  }
+}
+
 async function observeInboundAttachments(
   deps: ComposerDeps,
   event: ChannelEvent,
-): Promise<{ note: string; images: Array<{ mediaType: string; data: string }> }> {
+  cfg: DouyinConfig,
+  surface: 'dm' | 'group',
+): Promise<{
+  note: string
+  images: Array<{ mediaType: string; data: string }>
+  cacheHit: boolean
+  cacheTarget?: { workId: string; signature: string; times: number[]; paths: string[]; title?: string }
+}> {
   const notes: string[] = []
   const images: Array<{ mediaType: string; data: string }> = []
-  const attachments = event.attachments ?? []
+  let cacheHit = false
+  let cacheTarget: { workId: string; signature: string; times: number[]; paths: string[]; title?: string } | undefined
+  const attachments = [...(event.attachments ?? [])]
+  const textWorkId = extractWorkIdFromText(event.text)
+  if (textWorkId && !attachments.some((a) => a.kind === 'video-card' && a.workId === textWorkId)) {
+    attachments.push({ kind: 'video-card', workId: textWorkId })
+  }
+  const allowSharedVisual =
+    cfg.media.enabled &&
+    cfg.media.visualUnderstanding &&
+    (surface === 'dm' || cfg.features.group.understandSharedVideo !== false)
 
   for (const att of attachments.slice(0, 4)) {
     if (att.kind === 'image' || att.kind === 'emoji') {
@@ -389,14 +439,46 @@ async function observeInboundAttachments(
       }
       notes.push('- 对方发来一条语音消息，当前无法识别语音内容，请勿假装听懂。')
     } else if (att.kind === 'video-card' && att.workId) {
+      let metaTitle = att.label || ''
+      let mediaVersion = 'dur:u'
       try {
         const meta = await deps.channel.getWork({ workId: att.workId })
-        const summary = [meta.title || meta.desc || att.label, meta.authorName ? `作者：${meta.authorName}` : '']
+        metaTitle = meta.title || meta.desc || att.label || ''
+        mediaVersion = `dur:${meta.durationSeconds ?? 'u'}`
+        const summary = [metaTitle, meta.authorName ? `作者：${meta.authorName}` : '']
           .filter(Boolean)
           .join(' · ')
-        notes.push(`- 对方分享了一个抖音作品（ID=${att.workId}）：${wrapUntrusted('work:meta', summary || '无简介')}（未抽取视频画面，不要编造画面细节）。`)
+        notes.push(`- 对方分享了一个抖音作品（ID=${att.workId}）：${wrapUntrusted('work:meta', summary || '无简介')}`)
       } catch {
         notes.push(`- 对方分享了一个抖音作品（ID=${att.workId}${att.label ? `，标题：${att.label}` : ''}），拉取作品详情失败。`)
+      }
+      if (allowSharedVisual && images.length < 4) {
+        const cached =
+          cfg.media.cacheEnabled && deps.cache
+            ? deps.cache.get(att.workId, mediaVersion, cfg.media.visionModel || 'unknown')
+            : undefined
+        if (cached?.summary) {
+          cacheHit = true
+          notes.push(`  · 此前对该作品的分析（已命中缓存免重复抽帧）：${cached.summary}`)
+        } else {
+          const shot = await shootWork(deps, att.workId, event.id, cfg)
+          if (shot.images.length) {
+            const room = Math.max(0, 4 - images.length)
+            images.push(...shot.images.slice(0, room))
+            notes.push(`  · 已附上该分享作品的 ${Math.min(room, shot.images.length)} 张真实画面（视频关键帧或图集原图），请结合画面自然回应。`)
+            if (!cacheTarget) {
+              cacheTarget = {
+                workId: att.workId,
+                signature: mediaVersion,
+                times: shot.times,
+                paths: shot.paths,
+                title: metaTitle || undefined,
+              }
+            }
+          } else {
+            notes.push('  · 本次未获取到该作品画面，请仅依据标题/简介回应，不要编造画面细节。')
+          }
+        }
       }
     } else if (att.kind === 'video') {
       notes.push('- 对方发来一段视频附件，当前仅收到视频提示未看具体画面，请勿编造画面内容。')
@@ -408,6 +490,8 @@ async function observeInboundAttachments(
   return {
     note: notes.length ? `\n\n## 附带媒体说明\n${notes.join('\n')}` : '',
     images,
+    cacheHit,
+    cacheTarget,
   }
 }
 
@@ -469,23 +553,15 @@ async function audioPart(deps: ComposerDeps, event: ChannelEvent, cfg: DouyinCon
   }
 }
 
-async function mediaVersionOf(deps: ComposerDeps, workId: string): Promise<string> {
-  try {
-    const meta = await deps.channel.getWork({ workId })
-    return `dur:${meta.durationSeconds ?? 'u'}`
-  } catch {
-    return 'dur:u'
-  }
-}
-
-async function shoot(
+async function shootWork(
   deps: ComposerDeps,
-  event: ChannelEvent,
+  workId: string,
+  eventId: string,
   cfg: DouyinConfig,
 ): Promise<{ note: string; images: Array<{ mediaType: string; data: string }>; times: number[]; paths: string[] }> {
   try {
     const frames = await deps.channel.extractFrames({
-      workId: event.workId!,
+      workId,
       fps: cfg.media.defaultFps,
       maxEdge: cfg.media.maxFrameEdge,
     })
@@ -515,7 +591,7 @@ async function shoot(
       }
     }
     return {
-      note: `\n\n## 画面说明\n已附上 ${images.length} 张视频关键帧（按时间顺序：${frames
+      note: `\n\n## 画面说明\n已附上 ${images.length} 张作品真实画面（按顺序：${frames
         .slice(0, images.length)
         .map((f) => `${f.seconds}s`)
         .join(', ')}）。仅根据这些画面回答，不要编造未出现的细节。`,
@@ -524,7 +600,7 @@ async function shoot(
       paths: mm.used,
     }
   } catch (e) {
-    deps.onNote?.({ stage: 'compose', eventId: event.id, reason: `frames_failed:${(e as Error).message}` })
+    deps.onNote?.({ stage: 'compose', eventId, reason: `frames_failed:${(e as Error).message}` })
     return {
       note: `\n\n## 画面说明\n抽帧失败（${(e as Error).message}）。禁止描述视频内容。`,
       images: [],

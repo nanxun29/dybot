@@ -1,3 +1,7 @@
+import { existsSync, mkdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { randomUUID } from 'node:crypto'
 import type { AccountRole, ChannelEvent, InboundAttachment, MediaRef, Outbound, SendReceipt } from '../types.ts'
 import {
   NotSupportedError,
@@ -13,11 +17,16 @@ import {
   type WorkMeta,
 } from './contract.ts'
 import { classifyMention } from '../runtime/mention.ts'
+import { extractFrames as runExtractFrames, extractFramesAt, planExtraction, type Runner } from '../media/frames.ts'
 
 export interface SpiderChannelOptions {
   role: AccountRole
   endpoint: string
   avatarUid?: string
+  avatarNickname?: string
+  framesDir?: string
+  maxVideoDurationSeconds?: number
+  frameRunner?: Runner
   timeoutMs?: number
   /** 测试可注入假 fetch，生产默认使用全局 fetch */
   fetchImpl?: typeof fetch
@@ -47,8 +56,25 @@ interface SpiderEventPayload {
   at?: number
 }
 
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function textMentionsNickname(text: string, nickname?: string): boolean {
+  const nick = (nickname ?? '').trim()
+  if (!nick || !text) return false
+  const re = new RegExp(`@${escapeRegExp(nick)}(?:\\s|$|[，。！？、：:,.!?\\n])`)
+  return re.test(text)
+}
+
 /** 将 DouYin_Spider sidecar SSE 推送的原始消息转换为标准 ChannelEvent。 */
-export function mapSpiderSseEvent(raw: SpiderEventPayload, role: AccountRole, avatarUid: string, now = Date.now): ChannelEvent | null {
+export function mapSpiderSseEvent(
+  raw: SpiderEventPayload,
+  role: AccountRole,
+  avatarUid: string,
+  now = Date.now,
+  avatarNickname?: string,
+): ChannelEvent | null {
   const seq = String(raw.seq ?? '').trim()
   const senderId = String(raw.senderId ?? '').trim()
   const isGroup = raw.isGroup === true || Boolean(raw.groupId && !raw.conversationId)
@@ -62,7 +88,11 @@ export function mapSpiderSseEvent(raw: SpiderEventPayload, role: AccountRole, av
   const at = typeof raw.at === 'number' && Number.isFinite(raw.at) ? raw.at : now()
 
   if (isGroup) {
-    const mentioned = classifyMention(mentions, avatarUid)
+    let mentioned = classifyMention(mentions, avatarUid)
+    if (!mentioned && textMentionsNickname(text, avatarNickname)) {
+      mentioned = true
+      if (avatarUid && !mentions.includes(avatarUid)) mentions.push(avatarUid)
+    }
     return {
       id: `group:${convId}:seq:${seq}`,
       type: mentioned ? 'group.mention' : 'group.received',
@@ -188,7 +218,7 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
             if (!dataLines.length) continue
             try {
               const payload = JSON.parse(dataLines.join('\n')) as SpiderEventPayload
-              const evt = mapSpiderSseEvent(payload, opts.role, opts.avatarUid ?? '', now)
+              const evt = mapSpiderSseEvent(payload, opts.role, opts.avatarUid ?? '', now, opts.avatarNickname)
               if (evt) push(evt)
             } catch {
               // 忽略单条损坏帧或心跳
@@ -297,8 +327,131 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
       }
     },
 
-    async extractFrames(): Promise<Frame[]> {
-      throw new NotSupportedError('spider 后端暂不直接抽帧，请结合视频下载 URL 与 ffmpeg 使用')
+    async extractFrames({ workId, seconds, fps, maxEdge }): Promise<Frame[]> {
+      const qs = new URLSearchParams({ role: opts.role, workId })
+      const detail = await requestJson<{
+        work?: WorkMeta & { isImageAlbum?: boolean; imageCount?: number }
+        media?: MediaRef[]
+      }>(`/work?${qs}`)
+      const work = detail.work ?? { workId }
+      const media = detail.media ?? []
+      const dir = opts.framesDir ?? join(tmpdir(), 'dybot-spider-frames')
+      mkdirSync(dir, { recursive: true })
+      const safeWork = workId.replace(/[^a-zA-Z0-9_-]/g, '') || 'work'
+      const prefix = `${safeWork}_${randomUUID().slice(0, 8)}`
+
+      const videoRef = media.find((m) => m.kind === 'video' && m.url)
+      const imageRefs = media.filter((m) => m.kind === 'image' && m.url)
+
+      // 情况 A：图文 / 图集作品（无视频流，直接拉取图集原图并必要时转 JPEG）
+      if (!videoRef && imageRefs.length) {
+        const limit = Math.min(seconds?.length || 4, 6)
+        const out: Frame[] = []
+        for (let i = 0; i < Math.min(imageRefs.length, limit); i += 1) {
+          const url = imageRefs[i].url!
+          const fetched = await channel.fetchAttachmentBytes!({ url })
+          if (!fetched.ok) continue
+          const mime = fetched.mediaType || 'image/jpeg'
+          if ((mime === 'image/webp' || mime === 'image/gif') && opts.frameRunner) {
+            const rawPath = join(dir, `${prefix}_raw_${i}.${mime === 'image/gif' ? 'gif' : 'webp'}`)
+            const jpgPath = join(dir, `${prefix}_img_${i + 1}.jpg`)
+            try {
+              writeFileSync(rawPath, fetched.data)
+              const conv = await opts.frameRunner([
+                '-hide_banner',
+                '-loglevel',
+                'error',
+                '-i',
+                rawPath,
+                '-frames:v',
+                '1',
+                '-vf',
+                `scale='min(${maxEdge ?? 1024},iw)':-2`,
+                '-q:v',
+                '3',
+                '-y',
+                jpgPath,
+              ])
+              if (conv.code === 0 && existsSync(jpgPath)) {
+                out.push({ seconds: i, localPath: jpgPath, bytes: statSync(jpgPath).size })
+                continue
+              }
+            } finally {
+              try {
+                unlinkSync(rawPath)
+              } catch {
+                /* ignore */
+              }
+            }
+          }
+          const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg'
+          const localPath = join(dir, `${prefix}_img_${i + 1}.${ext}`)
+          writeFileSync(localPath, fetched.data)
+          out.push({ seconds: i, localPath, bytes: fetched.data.length })
+        }
+        if (!out.length) throw new Error('图集作品图片下载失败')
+        return out
+      }
+
+      // 情况 B：视频作品（经 Spider /media/stream 安全拉取视频流 + ffmpeg 抽帧）
+      if (!videoRef?.url) throw new Error('未获取到该作品的视频流或图集地址')
+      const maxDur = opts.maxVideoDurationSeconds ?? 600
+      if (work.durationSeconds && work.durationSeconds > maxDur) {
+        throw new Error(`视频时长 ${work.durationSeconds}s 超过上限 ${maxDur}s，拒绝抽帧`)
+      }
+      if (!opts.frameRunner) throw new Error('未配置 ffmpeg 执行器，无法抽帧')
+
+      const streamQs = new URLSearchParams({ role: opts.role, url: videoRef.url })
+      const controller = new AbortController()
+      const dlTimer = setTimeout(() => controller.abort(), Math.max(timeoutMs, 45_000))
+      let videoBytes: Buffer
+      try {
+        const res = await fetchFn(`${baseUrl}/media/stream?${streamQs}`, { signal: controller.signal })
+        if (!res.ok) throw new Error(`视频流下载失败（HTTP ${res.status}）`)
+        videoBytes = Buffer.from(await res.arrayBuffer())
+      } finally {
+        clearTimeout(dlTimer)
+      }
+      if (!videoBytes.length) throw new Error('视频流为空')
+
+      const tmpVideo = join(dir, `${prefix}_src.mp4`)
+      try {
+        writeFileSync(tmpVideo, videoBytes)
+        if (seconds?.length) {
+          const res = await extractFramesAt(opts.frameRunner, {
+            source: tmpVideo,
+            times: seconds,
+            dir,
+            maxEdge: maxEdge ?? 1024,
+            namePrefix: prefix,
+          })
+          return res.frames
+            .filter((f) => existsSync(f.path))
+            .map((f) => ({ seconds: f.seconds, localPath: f.path, bytes: statSync(f.path).size }))
+        }
+        const duration = work.durationSeconds && work.durationSeconds > 0 ? work.durationSeconds : 15
+        const targetCount = Math.min(6, Math.max(3, Math.round(duration / 6)))
+        const pattern = join(dir, `${prefix}_%04d.jpg`)
+        const plan = planExtraction({
+          input: tmpVideo,
+          outputPattern: pattern,
+          durationSeconds: duration,
+          fps: fps ?? 1,
+          count: targetCount,
+          maxEdge: maxEdge ?? 1024,
+        })
+        const res = await runExtractFrames(opts.frameRunner, plan, pattern)
+        if (res.code !== 0) throw new Error(`ffmpeg 抽帧失败（code=${res.code}）${res.stderr ? `: ${res.stderr.slice(0, 160)}` : ''}`)
+        return res.frames
+          .filter((f) => existsSync(f.path))
+          .map((f) => ({ seconds: f.seconds, localPath: f.path, bytes: statSync(f.path).size }))
+      } finally {
+        try {
+          unlinkSync(tmpVideo)
+        } catch {
+          /* ignore */
+        }
+      }
     },
 
     async listConversations({ limit = 30 } = {}): Promise<ConversationRow[]> {
