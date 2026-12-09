@@ -794,6 +794,8 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
               h(Switch, { on: Boolean(getPath(draftCfg, 'memory.automaticExtraction')), onChange: (v) => set('memory.automaticExtraction', v) })),
             h(Row, { title: '允许主人在聊天中生成/修改人格', desc: '仅限主账号私信生效，绝不对陌生人/群聊/评论开放，可随时回滚' },
               h(Switch, { on: Boolean(getPath(draftCfg, 'policy.allowOwnerChatPersona')), onChange: (v) => set('policy.allowOwnerChatPersona', v) })),
+            h(Row, { title: '允许 AI 自主输出 [沉默] 放弃回复', desc: '关闭后只要命中触发规则就一定会自然接话，不再由 AI 自行决定沉默不回' },
+              h(Switch, { on: getPath(draftCfg, 'policy.allowSilentSkip') !== false, onChange: (v) => set('policy.allowSilentSkip', v) })),
             h(Row, { title: '关系与情绪模块' },
               h('label', { className: 'dy-flex' }, h(Switch, { on: Boolean(getPath(draftCfg, 'relationship.enabled')), onChange: (v) => set('relationship.enabled', v) }), '关系'),
               h('label', { className: 'dy-flex' }, h(Switch, { on: Boolean(getPath(draftCfg, 'mood.enabled')), onChange: (v) => set('mood.enabled', v) }), '情绪'),

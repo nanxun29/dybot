@@ -257,6 +257,8 @@ export interface PolicyConfig {
   untrustedContentPolicy: 'wrap' | 'strip'
   /** 允许主人在私信聊天中直接生成/修改分身人格（绝不对陌生人/群聊/评论开放） */
   allowOwnerChatPersona?: boolean
+  /** 允许 AI 自主输出 [沉默]/SKIP 放弃回复（关闭后命中触发规则的事件将强制自然回复） */
+  allowSilentSkip?: boolean
 }
 
 export interface DouyinConfig {
@@ -469,6 +471,7 @@ export const DEFAULT_CONFIG: DouyinConfig = {
     protectPrivateMemory: true,
     rateLimitEnabled: true,
     untrustedContentPolicy: 'wrap',
+    allowSilentSkip: true,
   },
   relationship: { enabled: false, halfLifeDays: 30 },
   mood: { enabled: false, halfLifeHours: 6 },

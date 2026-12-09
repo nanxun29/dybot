@@ -188,6 +188,37 @@ test('composer：SKIP 视为不回复', async () => {
   assert.equal(r.reason, 'agent_skipped')
 })
 
+test('composer：关闭 allowSilentSkip 时提示词禁止沉默并注入机器人与主人身份对照', async () => {
+  const captured: string[] = []
+  const system: string[] = []
+  const cfg = cfgOf()
+  cfg.accounts.avatar.nickname = '西街长安'
+  cfg.accounts.owner.nickname = '南浔'
+  cfg.policy.allowSilentSkip = false
+  const compose = createComposer({
+    agent: fakeAgent('叫我来围观是吧[笑哭]', captured, system),
+    buildInjection: () => '## 人格\n你是南浔的助手',
+    channel: createMockChannel({ role: 'avatar' }),
+  })
+  const r = await compose(
+    dmEvent({
+      type: 'avatar.mention',
+      actorId: '1001',
+      actorName: '南浔',
+      actorRelation: 'owner',
+      workId: '7713520971374956274',
+      commentId: '7717266731551949587',
+      text: '@西街长安 [憨笑]',
+    }),
+    cfg,
+  )
+  assert.equal(r.text, '叫我来围观是吧[笑哭]')
+  assert.match(system[0]!, /禁止输出 `\[沉默\]` 或 `SKIP` 放弃回复/)
+  assert.match(captured[0]!, /你的抖音账号：西街长安\(2002\)/)
+  assert.match(captured[0]!, /【你的主人】/)
+  assert.match(captured[0]!, /对方（主人）明确 @ 了你/)
+})
+
 test('composer：取帧失败时明确写入"禁止描述画面"', async () => {
   const captured: string[] = []
   const cfg = cfgOf()
