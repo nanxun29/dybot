@@ -33,6 +33,7 @@ export interface CommentNode {
   /** 已知回复过该评论楼的作者 UID 列表（用于 skipOwnerReplied / skipAvatarReplied） */
   repliedAuthorIds?: string[]
   mentionIds?: string[]
+  attachments?: InboundAttachment[]
 }
 
 export interface CommentPage {
@@ -85,6 +86,7 @@ export interface NotificationRow {
   parentCommentId?: string
   text?: string
   mentionIds?: string[]
+  attachments?: InboundAttachment[]
   /** 通知里是否真的带了可定位的 ID（决定 confidence） */
   hasLocator: boolean
 }

@@ -318,8 +318,11 @@ export function createComposer(deps: ComposerDeps) {
       | undefined
     let cacheHit = false
 
-    // 私信 / 群聊入站附件观察（图片、表情包、语音、分享作品卡 + 自动抽帧/图集识别并复用 video_cache）
-    if ((surface === 'dm' || surface === 'group') && (event.attachments?.length || extractWorkIdFromText(event.text))) {
+    // 入站附件观察（私信/群聊：图片、表情包、语音、分享作品卡；评论：图片与表情包，自动识图并收藏表情包）
+    const shouldObserveAttachments =
+      ((surface === 'dm' || surface === 'group') && Boolean(event.attachments?.length || extractWorkIdFromText(event.text))) ||
+      (surface === 'comment' && Boolean(event.attachments?.length))
+    if (shouldObserveAttachments) {
       const obs = await observeInboundAttachments(deps, event, cfg, surface)
       if (obs.note) userText += obs.note
       if (obs.images.length) {
@@ -345,7 +348,7 @@ export function createComposer(deps: ComposerDeps) {
       } else {
         const shot = await shootWork(deps, event.workId, event.id, cfg)
         userText += shot.note
-        images = [...images, ...shot.images].slice(0, 4)
+        images = [...images, ...shot.images].slice(0, 6)
         usedFrames = images.length
         if (shot.images.length) {
           cacheTarget = {
@@ -361,7 +364,7 @@ export function createComposer(deps: ComposerDeps) {
           userText += await audioPart(deps, event, cfg)
         }
       }
-    } else if (surface === 'comment') {
+    } else if (surface === 'comment' && !images.length) {
       userText += '\n\n## 画面说明\n本次未获取画面（策略未要求或未开启视觉理解），不得声称看过视频，也不要向对方提及"未抽取画面"。'
     }
 
@@ -471,7 +474,7 @@ async function observeInboundAttachments(
   deps: ComposerDeps,
   event: ChannelEvent,
   cfg: DouyinConfig,
-  surface: 'dm' | 'group',
+  surface: 'dm' | 'group' | 'comment',
 ): Promise<{
   note: string
   images: Array<{ mediaType: string; data: string }>
@@ -483,11 +486,14 @@ async function observeInboundAttachments(
   let cacheHit = false
   let cacheTarget: { workId: string; signature: string; times: number[]; paths: string[]; title?: string } | undefined
   const attachments = [...(event.attachments ?? [])]
-  const textWorkId = extractWorkIdFromText(event.text)
-  if (textWorkId && !attachments.some((a) => a.kind === 'video-card' && a.workId === textWorkId)) {
-    attachments.push({ kind: 'video-card', workId: textWorkId })
+  if (surface !== 'comment') {
+    const textWorkId = extractWorkIdFromText(event.text)
+    if (textWorkId && !attachments.some((a) => a.kind === 'video-card' && a.workId === textWorkId)) {
+      attachments.push({ kind: 'video-card', workId: textWorkId })
+    }
   }
   const allowSharedVisual =
+    surface !== 'comment' &&
     cfg.media.enabled &&
     cfg.media.visualUnderstanding &&
     (surface === 'dm' || cfg.features.group.understandSharedVideo !== false)

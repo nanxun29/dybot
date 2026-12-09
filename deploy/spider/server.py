@@ -1554,6 +1554,52 @@ async def internal_push(body: Dict[str, Any]):
 # 评论 / 作品 / 通知 / 会话（全部对齐 cv-cat/DouYin_Spider 真实方法签名）
 # ---------------------------------------------------------------------------
 
+def _extract_comment_attachments(c: Any) -> List[Dict[str, Any]]:
+    """提取抖音评论对象中的表情包（sticker）与配图（image_list）。"""
+    if not isinstance(c, dict):
+        return []
+    attachments: List[Dict[str, Any]] = []
+    sticker = c.get("sticker")
+    if isinstance(sticker, dict):
+        # 优先取动图地址保留动态表情包，其次静图/缩略图
+        url = _pick_first_url(
+            (sticker.get("animate_url") or {}).get("url_list")
+            or (sticker.get("static_url") or {}).get("url_list")
+            or (sticker.get("thumbnail_url") or {}).get("url_list")
+        )
+        label = str(sticker.get("display_name") or sticker.get("name") or "").strip() or None
+        if url:
+            # 评论表情包不带 IM stickerMeta，入库后走文件上传方式即可跨场景发送
+            attachments.append({"kind": "emoji", "url": url, "label": label})
+    image_list = c.get("image_list")
+    if isinstance(image_list, list):
+        for img in image_list[:4]:
+            if not isinstance(img, dict):
+                continue
+            url = _pick_first_url(
+                (img.get("origin_url") or {}).get("url_list")
+                or (img.get("medium_url") or {}).get("url_list")
+                or (img.get("crop_url") or {}).get("url_list")
+                or (img.get("download_url") or {}).get("url_list")
+                or (img.get("thumb_url") or {}).get("url_list")
+            )
+            if url:
+                attachments.append({"kind": "image", "url": url})
+    return attachments
+
+
+def _fallback_attachment_text(attachments: List[Dict[str, Any]]) -> Optional[str]:
+    if not attachments:
+        return None
+    first = attachments[0]
+    if first.get("kind") == "emoji":
+        label = str(first.get("label") or "").strip()
+        return f"[表情:{label}]" if label else "[表情]"
+    if first.get("kind") == "image":
+        return "[图片]"
+    return None
+
+
 def _map_comment_item(c: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     cid = str(c.get("cid") or "").strip()
     if not cid:
@@ -1576,15 +1622,19 @@ def _map_comment_item(c: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                     replies.append(mapped)
                     if mapped["authorId"] and mapped["authorId"] not in replied_authors:
                         replied_authors.append(mapped["authorId"])
+    attachments = _extract_comment_attachments(c)
+    text = str(c.get("text") or "").strip() or (_fallback_attachment_text(attachments) or "")
     node: Dict[str, Any] = {
         "commentId": cid,
         "authorId": str(user.get("uid") or "").strip(),
         "authorName": user.get("nickname"),
-        "text": str(c.get("text") or ""),
+        "text": text,
         "at": int(c["create_time"]) * 1000 if isinstance(c.get("create_time"), (int, float)) else None,
         "replyCount": c.get("reply_comment_total"),
         "mentionIds": mentions or None,
     }
+    if attachments:
+        node["attachments"] = attachments
     if replies:
         node["replies"] = replies
     if replied_authors:
@@ -1681,6 +1731,8 @@ def _map_notices(res: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
                 for te in (cmt.get("text_extra") or reply_cmt.get("text_extra") or [])
                 if isinstance(te, dict) and te.get("user_id")
             ]
+            attachments = _extract_comment_attachments(cmt) or _extract_comment_attachments(at_obj)
+            text = str(at_obj.get("content") or cmt.get("text") or "").strip() or _fallback_attachment_text(attachments)
             out.append(
                 {
                     "kind": "mention",
@@ -1691,8 +1743,9 @@ def _map_notices(res: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
                     "workAuthorId": work_author_id,
                     "commentId": comment_id,
                     "parentCommentId": parent_id if parent_id and parent_id != "0" else None,
-                    "text": str(at_obj.get("content") or cmt.get("text") or "").strip() or None,
+                    "text": text,
                     "mentionIds": mention_ids or None,
+                    "attachments": attachments or None,
                     "hasLocator": bool(work_id and comment_id),
                 }
             )
@@ -1715,6 +1768,8 @@ def _map_notices(res: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
                 for te in ((cmt or {}).get("text_extra") or [])
                 if isinstance(te, dict) and te.get("user_id")
             ]
+            attachments = _extract_comment_attachments(cmt) or _extract_comment_attachments(comment_obj)
+            text = str((cmt or {}).get("text") or "").strip() or _fallback_attachment_text(attachments)
             out.append(
                 {
                     "kind": "comment_reply" if is_reply_to_comment else "work_comment",
@@ -1725,8 +1780,9 @@ def _map_notices(res: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
                     "workAuthorId": work_author_id,
                     "commentId": comment_id,
                     "parentCommentId": parent_id if has_parent else None,
-                    "text": str((cmt or {}).get("text") or "").strip() or None,
+                    "text": text,
                     "mentionIds": mention_ids or None,
+                    "attachments": attachments or None,
                     "hasLocator": bool(work_id and comment_id),
                 }
             )

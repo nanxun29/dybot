@@ -1206,3 +1206,71 @@ test('表情 AI 识图语义标注 + 动态目录注入 + DSH 原生联网搜索
   })
   assert.deepEqual(restrictedCalls[0], { allow: ['web_search', 'web_fetch'] })
 }))
+
+test('评论附件透传与表情包自动收藏：评论表情包自动入库并识图，普通评论配图仅识图不入库', withTempDir(async (dir) => {
+  const stickers = createStickerStore({ dir: join(dir, 'stickers') })
+  const avatar = createMockChannel({
+    role: 'avatar',
+    loggedIn: true,
+    notifications: [
+      {
+        kind: 'comment_reply',
+        actorId: 'u-fan',
+        actorName: '热心网友',
+        workId: 'w-99',
+        workAuthorId: '999',
+        commentId: 'c-sticker',
+        parentCommentId: 'c-bot',
+        text: '哈哈哈哈',
+        attachments: [
+          { kind: 'emoji', url: 'https://example.com/comment-sticker.png', label: '狗头' },
+          { kind: 'image', url: 'https://example.com/comment-photo.png' },
+        ],
+        hasLocator: true,
+      },
+    ],
+  })
+  const tinyPng2 = Buffer.concat([TINY_PNG, Buffer.from([0x01])])
+  avatar.fetchAttachmentBytes = async ({ url }) => ({
+    ok: true,
+    data: url.includes('sticker') ? TINY_PNG : tinyPng2,
+    mediaType: 'image/png',
+  })
+
+  const watcher = new AvatarNotificationWatcher(avatar, { ownerUid: '100', avatarUid: '200' })
+  const raws = await watcher.poll()
+  assert.equal(raws.length, 1)
+  assert.equal(raws[0]!.attachments?.length, 2)
+  const ev = watcher.map(raws[0]!, Date.now())!
+  assert.equal(ev.attachments?.length, 2)
+
+  let seenImagesCount = 0
+  let seenUserText = ''
+  const fakeAgent = {
+    available: true,
+    persistentSessions: false,
+    async run(input: { userText: string; images?: Array<{ mediaType: string; data: string }> }) {
+      seenImagesCount = input.images?.length ?? 0
+      seenUserText = input.userText
+      return { text: '这图太好笑了', usedTools: [] }
+    },
+  }
+  const cfg = defaultConfig()
+  cfg.media.enabled = true
+  cfg.media.visualUnderstanding = false // 即使作品本身未抽帧，评论附件图片/表情包仍应可识图
+  const compose = createComposer({
+    agent: fakeAgent,
+    channel: avatar,
+    stickers,
+    buildInjection: () => ({ systemPrompt: 'sys', recalledCount: 0 }),
+  })
+  const res = await compose(ev, cfg)
+  assert.equal(res.text, '这图太好笑了')
+  assert.equal(seenImagesCount, 2)
+  assert.match(seenUserText, /附带媒体说明/)
+  assert.match(seenUserText, /狗头/)
+  // 只有 emoji 收藏进了表情包库，普通 image 不入库
+  const list = stickers.list()
+  assert.equal(list.length, 1)
+  assert.equal(list[0]!.name, '狗头')
+}))
