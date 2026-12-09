@@ -14,3 +14,6 @@ data/
 
 # 部署密钥（含真实 API key，勿提交）
 deploy/.env
+
+__pycache__/
+*.pyc

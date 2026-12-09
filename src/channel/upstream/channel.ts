@@ -9,18 +9,23 @@ import type { JsonObject, PageRole } from './bridge-runtime.ts'
 import { readConversationSnapshot } from '../cdp/chat-store-observer.ts'
 import type { NetworkResponseTap } from '../cdp/network-tap.ts'
 
-export function playwrightPageOps(page: Page): PageOps {
+export function playwrightPageOps(pageOrGetter: Page | (() => Promise<Page>)): PageOps {
+  const resolvePage = async (): Promise<Page> =>
+    typeof pageOrGetter === 'function' ? await pageOrGetter() : pageOrGetter
   return {
     async eval(expression) {
+      const page = await resolvePage()
       const result = await page.evaluate(expression)
       if (typeof result === 'string') { try { return JSON.parse(result) } catch { return result } }
       return result
     },
     async navigate(url) {
+      const page = await resolvePage()
       if (page.url() !== url) await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 20_000 })
     },
-    currentUrl: async () => page.url(),
+    currentUrl: async () => (await resolvePage()).url(),
     async type(text) {
+      const page = await resolvePage()
       const chars = Array.from(text)
       if (chars.length <= 80) {
         for (const ch of chars) {
@@ -33,11 +38,12 @@ export function playwrightPageOps(page: Page): PageOps {
       await new Promise(resolve => setTimeout(resolve, 120))
     },
     async click(x, y) {
+      const page = await resolvePage()
       if (typeof page.mouse.move === 'function') await page.mouse.move(x, y, { steps: 6 })
       await page.mouse.click(x, y)
       await new Promise(resolve => setTimeout(resolve, 120))
     },
-    async pressEnter() { await page.keyboard.press('Enter') },
+    async pressEnter() { await (await resolvePage()).keyboard.press('Enter') },
   }
 }
 
@@ -147,7 +153,11 @@ export async function createUpstreamChannel(options: Omit<BrowserChannelOptions,
   const upstream = options.upstream ?? await createFullUpstreamRuntime({ ...options, config: options.upstreamConfig })
   try {
     const pages = new Map<PageRole, PageOps>()
-    for (const role of ['main', 'notify', 'dm'] as PageRole[]) pages.set(role, playwrightPageOps(await upstream.page(role)))
+    for (const role of ['main', 'notify', 'dm'] as PageRole[]) {
+      // 首次预热确认角色页存在，后续每次操作动态重取存活页（防 /note/ 重定向关旧页导致 Target closed）
+      await upstream.page(role)
+      pages.set(role, playwrightPageOps(() => upstream.page(role)))
+    }
     const main = createBrowserChannel({ ...options, page: pages.get('main')! })
     const dm = createBrowserChannel({ ...options, page: pages.get('dm')! })
     const references = new Map<string, { opaqueId: string; nativeId: string; name: string; isGroup: boolean; lastMessageId?: string; lastSenderId?: string }>()
@@ -412,19 +422,55 @@ export async function createUpstreamChannel(options: Omit<BrowserChannelOptions,
               if (before.ok !== true || before.conversationId !== id || !before.uid) {
                 return { status: 'failed', code: 'E_CHAT_NOT_READY', at: now() }
               }
-              await dmPage.type(out.content)
+              // 真人聚焦：把 /chat 提到前台并用真实鼠标点击 SlateJS 输入框，避免 JS focus 丢键盘焦点
+              const rawDm = await upstream.page('dm').catch(() => undefined)
+              if (rawDm && typeof rawDm.bringToFront === 'function') await rawDm.bringToFront().catch(() => {})
+              const editorPt = await dmPage.eval(`(() => {
+                const box = document.querySelector('[data-slate-editor="true"],[contenteditable="true"]');
+                if (!box || typeof box.getBoundingClientRect !== 'function') return JSON.stringify({ ok: false });
+                const r = box.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) return JSON.stringify({ ok: false });
+                return JSON.stringify({ ok: true, x: Math.round(r.left + Math.min(40, r.width / 2)), y: Math.round(r.top + Math.min(20, r.height / 2)) });
+              })()`).catch(() => ({ ok: false })) as JsonObject
+              if (editorPt?.ok === true && typeof editorPt.x === 'number' && typeof editorPt.y === 'number') {
+                await dmPage.click?.(editorPt.x, editorPt.y)
+              }
+              // SlateJS 对多行 \n 容易插入换行而非发送，规范成单行空格避免卡草稿
+              const textToSend = out.content.replace(/\r?\n+/g, ' ').replace(/\s{2,}/g, ' ').trim()
+              await dmPage.type(textToSend)
               const still = await dmPage.eval(SCRIPTS.readCurrentChatScript()) as JsonObject
               if (still.conversationId !== id || still.renderedConversationId !== id) {
                 return { status: 'failed', code: 'E_TARGET_CHANGED', at: now() }
               }
-              const submit = await dmPage.eval(SCRIPTS.submitChatScript()) as JsonObject
-              if (submit.ok !== true) {
-                if (submit.reason !== 'submit_not_found') return { status: 'failed', code: 'E_SUBMIT_FAILED', at: now() }
-                await dmPage.pressEnter?.()
+              // 优先点击抖音真实的 .e2e-send-msg-btn 按钮，没有再按 Enter，最后检查是否残留未清草稿补点一次
+              const sendBtnPt = await dmPage.eval(`(() => {
+                const btn = document.querySelector('.e2e-send-msg-btn, [data-e2e="chat-send-btn"]');
+                if (!btn || typeof btn.getBoundingClientRect !== 'function') return JSON.stringify({ ok: false });
+                const r = btn.getBoundingClientRect();
+                if (r.width <= 0 || r.height <= 0) return JSON.stringify({ ok: false });
+                return JSON.stringify({ ok: true, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) });
+              })()`).catch(() => ({ ok: false })) as JsonObject
+              if (sendBtnPt?.ok === true && typeof sendBtnPt.x === 'number' && typeof sendBtnPt.y === 'number') {
+                await dmPage.click?.(sendBtnPt.x, sendBtnPt.y)
+              } else {
+                const submit = await dmPage.eval(SCRIPTS.submitChatScript()) as JsonObject
+                if (submit.ok !== true) {
+                  if (submit.reason !== 'submit_not_found') return { status: 'failed', code: 'E_SUBMIT_FAILED', at: now() }
+                  await dmPage.pressEnter?.()
+                }
               }
+              await new Promise(resolve => setTimeout(resolve, 250))
+              await dmPage.eval(`(() => {
+                const box = document.querySelector('[data-slate-editor="true"],[contenteditable="true"]');
+                const remain = ((box && (box.value || box.innerText)) || '').replace(/[\\u200B-\\u200D\\uFEFF]/g, '').trim();
+                if (!remain) return JSON.stringify({ cleared: true });
+                const btn = document.querySelector('.e2e-send-msg-btn');
+                if (btn && typeof btn.click === 'function') btn.click();
+                return JSON.stringify({ cleared: false, retriedBtn: Boolean(btn) });
+              })()`).catch(() => {})
               lastListCache = undefined
               for (let attempt = 0; attempt < 25; attempt++) {
-                const proof = await dmPage.eval(SCRIPTS.verifyChatSendScript(out.content, before.ids, String(before.uid), id)) as JsonObject
+                const proof = await dmPage.eval(SCRIPTS.verifyChatSendScript(textToSend, before.ids, String(before.uid), id)) as JsonObject
                 if (proof.verified === true) return { status: 'confirmed', messageId: String(proof.messageId), at: now() }
                 await new Promise(resolve => setTimeout(resolve, 200))
               }

@@ -51,6 +51,22 @@ services:
     ports:
       - "127.0.0.1:6081:6080"
 
+  # 可选轻量协议 sidecar（仅在 --profile spider 且 DYBO_BROWSER_BACKEND=spider 时启用）
+  douyin-spider:
+    build:
+      context: ./spider
+      dockerfile: Dockerfile.spider
+    image: dsh-aurabot-douyin/spider:local
+    container_name: dy-spider
+    profiles: ["spider"]
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    networks: [internal]
+    security_opt:
+      - no-new-privileges:true
+
   # 插件宿主：构建时装入 DSH，启动即真实宿主（不再用 env-probe 占位）
   app:
     build:

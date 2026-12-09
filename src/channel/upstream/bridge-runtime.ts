@@ -129,8 +129,8 @@ export async function createFullBridge(options: { endpoint: string; role: 'owner
     Buffer, URL, AbortSignal, AbortController, TextEncoder, TextDecoder, console,
     process: { pid: process.pid, platform: process.platform, env: {
       CDP_BASE: directory, CHROME_PROFILE: join(directory, 'unused-profile'),
-      START_URL: 'https://www.douyin.com/?recommend=1&from_nav=1',
-      NOTIFY_URL: 'https://www.douyin.com/?recommend=1&from_nav=1', DM_URL: 'https://www.douyin.com/chat',
+      START_URL: 'https://www.douyin.com/user/self',
+      NOTIFY_URL: 'https://www.douyin.com/user/self', DM_URL: 'https://www.douyin.com/chat',
       DOUYIN_NOTIFY_LIGHT: '0',
     }, on() {}, stderr: { write() {} }, exit() { throw Error('Upstream attempted process exit') } },
     fetch: (url: string | URL, init?: RequestInit) => {
@@ -213,6 +213,25 @@ export async function createFullBridge(options: { endpoint: string; role: 'owner
   } catch (error) { await close(); throw error }
   return {
     request, close, methods: [], commands: Object.freeze([...original.COMMANDS]),
-    async page(role) { if (closed) throw Error('Upstream bridge disposed'); return original.ensureRolePage(role) },
+    async page(role) {
+      if (closed) throw Error('Upstream bridge disposed')
+      let p = pageMap.get(role)
+      if (!p || p.isClosed()) {
+        const ctx = browser?.contexts()[0]
+        if (ctx) {
+          const used = new Set([...pageMap.values()].filter((x) => x && !x.isClosed()))
+          const unclaimed = ctx.pages().find((cand) => !cand.isClosed() && !used.has(cand) && /^https:\/\/(?:www\.)?douyin\.com\//.test(cand.url()))
+          p = unclaimed ?? await original.ensureRolePage(role)
+          if (!p || p.isClosed()) {
+            p = await ctx.newPage()
+            created.add(p)
+          }
+          pageMap.set(role, p)
+          await p.evaluate((value) => { (globalThis as unknown as { name: string }).name = value }, label(role)).catch(() => {})
+          return wrapPage(p, role)
+        }
+      }
+      return original.ensureRolePage(role)
+    },
   }
 }

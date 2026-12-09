@@ -84,6 +84,19 @@ test('ChatStoreObserver 解析器：过滤系统火花提示、解析文本 @ �
   assert.equal(vid.mediaKind, 'video-card')
   assert.equal(vid.workId, '7705836040930126457')
   assert.match(vid.text, /测试视频标题/)
+
+  // 5) 无正文图片/语音/表情自动填充占位文本，不再传空字符串
+  const img = parseChatStoreMessage({
+    conversationId: '0:1:82166024912:7497',
+    isGroup: false,
+    seq: '201',
+    senderId: '82166024912',
+    msgType: 27,
+    content: JSON.stringify({ image_url: 'https://example.com/a.jpg' }),
+  })
+  assert.ok(img)
+  assert.equal(img.mediaKind, 'image')
+  assert.equal(img.text, '[图片]')
 })
 
 test('ChatStoreObserver 页内脚本：读取 MobX 快照、初始播种不重放、observe_ 实时推送与清理', () => {

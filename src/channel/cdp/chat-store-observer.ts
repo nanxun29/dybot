@@ -115,10 +115,13 @@ export function parseChatStoreMessage(raw: RawStoreMessage, now = Date.now): Par
     }
   } else if (raw.msgType === 27 || parsed?.image_url || parsed?.resource_url || parsed?.pic_url) {
     mediaKind = 'image'
+    if (!text) text = '[图片]'
   } else if (raw.msgType === 501 || parsed?.audio_url || parsed?.voice_url) {
     mediaKind = 'voice'
+    if (!text) text = '[语音]'
   } else if (raw.msgType === 5 || parsed?.sticker_type !== undefined || parsed?.display_name) {
     mediaKind = 'emoji'
+    if (!text) text = parsed?.display_name ? `[表情:${String(parsed.display_name).slice(0, 20)}]` : '[表情]'
   }
 
   if (!text && !mediaKind) return null

@@ -1,0 +1,35 @@
+# 可选 DouYin_Spider Python Sidecar（DYBO_BROWSER_BACKEND=spider 时启用）
+# 构建参数可锁定 cv-cat/DouYin_Spider 仓库与提交：
+#   docker build -f deploy/spider/Dockerfile.spider -t dsh-aurabot-douyin/spider:local deploy/spider
+FROM registry-1.docker.io/library/python:3.11-slim
+
+ARG SPIDER_REPO="https://github.com/cv-cat/DouYin_Spider.git"
+ARG SPIDER_REF="master"
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    SPIDER_HOME=/opt/DouYin_Spider \
+    PYTHONPATH=/opt/DouYin_Spider
+
+RUN apt-get -o Acquire::Retries=3 -o Acquire::http::Pipeline-Depth=0 update \
+    && apt-get -o Acquire::Retries=3 -o Acquire::http::Pipeline-Depth=0 install -y --no-install-recommends \
+      git curl ca-certificates nodejs npm \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /srv/spider
+
+# 拉取 DouYin_Spider 上游并安装其依赖（若构建时离线可通过 volume 挂载到 /opt/DouYin_Spider）
+RUN git clone --depth 1 --branch "$SPIDER_REF" "$SPIDER_REPO" "$SPIDER_HOME" \
+    && if [ -f "$SPIDER_HOME/requirements.txt" ]; then pip install --no-cache-dir -r "$SPIDER_HOME/requirements.txt"; fi \
+    && if [ -f "$SPIDER_HOME/package.json" ]; then (cd "$SPIDER_HOME" && npm install --omit=dev --no-audit --no-fund && rm -rf /root/.npm); fi
+
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY server.py ./
+
+EXPOSE 9300
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD ["curl", "-sf", "http://127.0.0.1:9300/health?role=avatar"]
+
+CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "9300"]

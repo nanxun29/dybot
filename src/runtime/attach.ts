@@ -16,7 +16,7 @@ import type { Runner } from '../media/frames.ts'
 export interface AttachOptions {
   role: 'owner' | 'avatar'
   endpoint: string
-  backend?: 'upstream' | 'legacy'
+  backend?: 'upstream' | 'legacy' | 'spider'
   directory?: string
   ownerName?: string
   avatarUid?: string
@@ -39,7 +39,23 @@ export interface Attached {
 
 export async function attachBrowser(opts: AttachOptions): Promise<Attached> {
   const backend = opts.backend ?? process.env.DYBO_BROWSER_BACKEND ?? 'upstream'
-  if (backend !== 'upstream' && backend !== 'legacy') throw Error('DYBO_BROWSER_BACKEND must be upstream or legacy')
+  if (backend !== 'upstream' && backend !== 'legacy' && backend !== 'spider') {
+    throw Error('DYBO_BROWSER_BACKEND must be upstream, legacy, or spider')
+  }
+  if (backend === 'spider') {
+    const { createSpiderChannel } = await import('../channel/spider-adapter.ts')
+    const spider = createSpiderChannel({
+      role: opts.role,
+      endpoint: opts.endpoint,
+      avatarUid: opts.avatarUid,
+    })
+    return {
+      role: opts.role,
+      channel: spider.channel as ReturnType<typeof createBrowserChannel>,
+      observer: { stats: () => spider.stats() },
+      close: () => spider.close(),
+    }
+  }
   if (backend === 'legacy') return attachLegacyBrowser(opts)
   const { createUpstreamChannel } = await import('../channel/upstream/channel.ts')
   const upstreamConfig = opts.upstreamConfig ?? JSON.parse(process.env.DYBO_UPSTREAM_CONFIG ?? '{}')

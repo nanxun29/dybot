@@ -54,13 +54,19 @@ export async function bootstrapChannels(input: BootstrapInput): Promise<Bootstra
 
   const wantReal = config.channel.browser.enabled
 
+  const isSpiderBackend = process.env.DYBO_BROWSER_BACKEND === 'spider'
+  const spiderFallback = process.env.DOUYIN_SPIDER_ENDPOINT || 'http://douyin-spider:9300'
+
   const attach = async (role: 'owner' | 'avatar', endpoint?: string): Promise<ChannelState> => {
     if (!wantReal) return { kind: 'unavailable', reason: 'channel.browser.enabled=false' }
-    if (!endpoint) return { kind: 'unavailable', reason: `未配置 ${role} 的 CDP 端点` }
+    const effectiveEndpoint = isSpiderBackend
+      ? (role === 'owner' ? process.env.DOUYIN_OWNER_SPIDER : process.env.DOUYIN_AVATAR_SPIDER) || spiderFallback
+      : endpoint
+    if (!effectiveEndpoint) return { kind: 'unavailable', reason: `未配置 ${role} 的通道端点` }
     try {
       const a = await attachBrowser({
         role,
-        endpoint,
+        endpoint: effectiveEndpoint,
         ownerName: config.accounts.owner.nickname,
         avatarUid: config.accounts.avatar.uid,
         directory: input.framesDir ? join(dirname(input.framesDir), 'upstream', role) : undefined,

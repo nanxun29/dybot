@@ -1,4 +1,5 @@
 > **2026-12-09 修订 D8**：用户要求“抖音底层这一块尽量都搬过来，不要裁剪”。现改为完整上游快照 + 薄适配，取代“参考后独立重写底层”的取舍；见 [upstream-migration.md](./upstream-migration.md)。CDP 和双账号边界继续有效，原协议 SDK 源码完整保存但不自动启用。
+> **2026-12-09 增补 D1（渐进双后端路线 C）**：默认生产通道保持「Chrome CDP + Web 内存 Store / CDP Network 只读旁路 + 真人键鼠写操作」不变；同时允许通过显式环境变量 `DYBO_BROWSER_BACKEND=spider` 启用独立 Python Sidecar 后端（`src/channel/spider-adapter.ts` + `deploy/spider/`，基于 `cv-cat/DouYin_Spider`）作轻量对照实测。该后端默认关闭、不改变默认行为，且继续严格执行 D2（Owner 只读硬拦截）与不盲目重发风控失败的红线。
 
 # 决策记录（ADR）
 
