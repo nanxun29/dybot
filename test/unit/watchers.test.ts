@@ -228,3 +228,28 @@ test('AvatarDMWatcher：跳过未变化/自己刚发会话，且单会话超时�
   assert.equal(cursorsMap.get('dm:c-new'), '205')
   assert.equal(cursorsMap.get('dm:c-timeout'), '300')
 })
+
+test('OwnerCreatorWatcher：重启后同页混有新旧评论时逐条按游标跳过旧评论，绝不重放', async () => {
+  const cursorsMap = new Map<string, string>([['creator:w-1', '7706000000000000000']])
+  const cursors = {
+    get: (k: string) => cursorsMap.get(k),
+    set: (k: string, v: string) => { cursorsMap.set(k, v) },
+  }
+  const ch = {
+    ...createMockChannel({ role: 'owner' }),
+    async listComments() {
+      return {
+        items: [
+          { commentId: '7705839950088766266', authorId: 'u-old-1', authorName: '旧1', text: '旧评论1', at: 1000 },
+          { commentId: '7706000000000000000', authorId: 'u-old-2', authorName: '旧2', text: '边界旧评论', at: 2000 },
+          { commentId: '7707000000000000001', authorId: 'u-new-1', authorName: '新1', text: '真正的新评论', at: 3000 },
+        ],
+      }
+    },
+  }
+  const watcher = new OwnerCreatorWatcher(ch, ctxIds, () => ['w-1'], cursors)
+  const raws = await watcher.poll()
+  assert.equal(raws.length, 1)
+  assert.equal(raws[0].commentId, '7707000000000000001')
+  assert.equal(cursorsMap.get('creator:w-1'), '7707000000000000001')
+})

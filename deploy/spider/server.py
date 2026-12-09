@@ -64,6 +64,16 @@ def _load_spider_modules():
         from dy_apis.douyin_recv_msg import DouyinRecvMsg  # type: ignore
         from dy_apis.login_api import DYLoginApi  # type: ignore
         from static import Live_pb2, Response_pb2  # type: ignore
+        from builder.params import Params as _SpiderParams  # type: ignore
+
+        # 上游 DouYin_Spider 的 Params.__init__(self, params={}) 使用了可变默认 dict，
+        # 并发或连续调用时会导致 insert_ids / aweme_id 等参数跨请求串味与签名错乱。
+        # 运行期安全覆写为每次独立创建 dict（不改动 vendor/ 源码）。
+        if not getattr(_SpiderParams, "_dybot_safe_init", False):
+            def _safe_params_init(self, params=None):
+                self.params = {} if params is None else dict(params)
+            _SpiderParams.__init__ = _safe_params_init
+            _SpiderParams._dybot_safe_init = True
 
         _install_verified_im_send(douyin_api_mod, DouyinAPI)
 
@@ -1883,7 +1893,7 @@ def _fetch_comments_page(
     from utils import http_client as _req  # type: ignore
     from builder.header import HeaderBuilder, HeaderType  # type: ignore
     from builder.params import Params  # type: ignore
-    from dy_apis.douyin_api import check_risk_response  # type: ignore
+    from dy_apis.douyin_api import DouyinAPI, check_risk_response  # type: ignore
 
     wid = str(work_id or "").strip()
     m = re.search(r"(\d{8,})", wid)
@@ -1894,7 +1904,7 @@ def _fetch_comments_page(
     headers.set_referer(refer)
     headers.with_uifid(auth)
     headers.with_bd_readonly(auth)
-    params = Params()
+    params = Params({})
     params.add_param("device_platform", "webapp")
     params.add_param("aid", "6383")
     params.add_param("channel", "channel_pc_web")
@@ -1904,6 +1914,9 @@ def _fetch_comments_page(
     params.add_param("item_type", "0")
     if insert_ids:
         params.add_param("insert_ids", str(insert_ids).strip())
+    params.add_param("whale_cut_token", "")
+    params.add_param("cut_version", "1")
+    params.add_param("rcFT", "")
     params.with_platform(round_trip_time="0")
     params.with_web_id(auth, refer)
     params.with_uifid(auth)
@@ -1911,9 +1924,10 @@ def _fetch_comments_page(
     params.add_param("msToken", auth.msToken)
     params.with_a_bogus()
     resp = _req.get(
-        params.signed_url("https://www.douyin.com/aweme/v1/web/comment/list/", auth),
+        f"{DouyinAPI.douyin_url}/aweme/v1/web/comment/list/",
         headers=headers.get(),
         cookies=auth.cookie,
+        params=params.get(),
         verify=False,
         timeout=15,
     )
@@ -1973,14 +1987,24 @@ async def get_comment_context(
         raw_list = (res or {}).get("comments") or []
         if not raw_list or not isinstance(raw_list[0], dict):
             return {"ok": True, "parentComment": None, "targetComment": None, "replies": []}
-        top = _map_comment_item(raw_list[0])
+        raw_top = raw_list[0]
+        wid = str(workId or "").strip()
+        m_wid = re.search(r"(\d{8,})", wid)
+        if m_wid:
+            wid = m_wid.group(1)
+        raw_aweme_id = str(raw_top.get("aweme_id") or "").strip()
+        if raw_aweme_id and wid and raw_aweme_id != wid:
+            return {"ok": True, "parentComment": None, "targetComment": None, "replies": []}
+        top = _map_comment_item(raw_top)
         if not top:
             return {"ok": True, "parentComment": None, "targetComment": None, "replies": []}
         replies = top.get("replies") or []
         if top["commentId"] == cid:
             return {"ok": True, "parentComment": None, "targetComment": top, "replies": replies}
         target_hit = next((r for r in replies if r.get("commentId") == cid), None)
-        # 只有置顶楼确实包含该子评论，或抖音按 insert_ids 明确返回了该楼时，才把 top 记为父评论
+        # 仅当置顶楼的回复列表确实命中 cid 时，才将 top 认定为父评论，避免误把无关热评当父楼
+        if target_hit is None:
+            return {"ok": True, "parentComment": None, "targetComment": None, "replies": []}
         return {
             "ok": True,
             "parentComment": top,

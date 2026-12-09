@@ -285,6 +285,7 @@ export class OwnerCreatorWatcher extends Watcher {
       const maxId = page.items.reduce((m, c) => (c.commentId > m ? c.commentId : m), cursor ?? '')
       const cw = this.creatorConfig?.()
       for (const c of page.items) {
+        if (cursor && c.commentId <= cursor) continue
         const seenKey = `${workId}:${c.commentId}`
         if (this.seen.has(seenKey)) continue
         this.seen.add(seenKey)
