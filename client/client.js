@@ -1117,6 +1117,7 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
       const [upstream, setUpstream] = useState([])
       const [videos, setVideos] = useState([])
       const [spider, setSpider] = useState(null)
+      const [syncingRole, setSyncingRole] = useState('')
       const [qrState, setQrState] = useState(null) // { role, sessionId, status, qrImageDataUrl, error, loading }
       const [err, setErr] = useState('')
       const qrTimerRef = useRef(null)
@@ -1214,6 +1215,27 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
         }
       }
 
+      const syncBrowserToSpider = async (role) => {
+        setSyncingRole(role)
+        try {
+          const r = await api('/spider/sync-browser', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ role }),
+          })
+          if (r && r.ok) {
+            toast('已从本地浏览器同步' + (role === 'both' ? '双号' : role === 'owner' ? '大号' : '小号') + '凭证到 Spider', 'ok')
+          } else {
+            toast('浏览器同步部分失败，请查看状态', 'err')
+          }
+          loadSpider()
+        } catch (e) {
+          toast('同步失败：' + e.message, 'err')
+        } finally {
+          setSyncingRole('')
+        }
+      }
+
       const logoutSpider = async (role) => {
         if (typeof window !== 'undefined' && !window.confirm('确认退出' + (role === 'owner' ? '大号' : '小号') + '的 DouYin_Spider 登录态并清除本地保存的凭证？')) return
         try {
@@ -1247,7 +1269,7 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
             logged
               ? h('span', { className: 'dy-pill ok' }, '已登录' + (info.uid ? ' · UID ' + info.uid : ''))
               : h('span', { className: 'dy-pill warn' }, '未登录'),
-            logged && info.source ? h('span', { className: 'dy-pill' }, info.source === 'qrcode' ? '扫码持久化' : '环境变量') : null,
+            logged && info.source ? h('span', { className: 'dy-pill' }, info.source === 'qrcode' ? '扫码持久化' : info.source === 'browser-sync' ? '浏览器同步' : '环境变量') : null,
             logged && info.hasTicket && info.hasDtrait ? h('span', { className: 'dy-pill ok' }, '含完整发评票据') : null,
             role === 'avatar' && logged
               ? h('span', { className: cx('dy-pill', info.wsConnected ? 'ok' : 'warn') }, info.wsConnected ? 'WS 实时推送在线' : 'WS 连接中')
@@ -1259,6 +1281,12 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
             h('button', {
               type: 'button',
               className: 'dy-btn sm primary',
+              disabled: !spider || !spider.reachable || Boolean(syncingRole),
+              onClick: () => syncBrowserToSpider(role),
+            }, syncingRole === role ? '同步中…' : '从浏览器同步'),
+            h('button', {
+              type: 'button',
+              className: 'dy-btn sm',
               disabled: !spider || !spider.reachable || Boolean(qrState && qrState.loading),
               onClick: () => startQrLogin(role),
             }, logged ? '重新扫码' : '扫码登录'),
@@ -1294,7 +1322,17 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
             'h3',
             null,
             '轻量协议后端（DouYin_Spider）与扫码登录',
-            h('button', { type: 'button', className: 'dy-btn sm', onClick: loadSpider }, '刷新状态'),
+            h(
+              'div',
+              { className: 'dy-flex' },
+              h('button', {
+                type: 'button',
+                className: 'dy-btn sm primary',
+                disabled: !spider || !spider.reachable || Boolean(syncingRole),
+                onClick: () => syncBrowserToSpider('both'),
+              }, syncingRole === 'both' ? '同步中…' : '一键同步双号浏览器凭证'),
+              h('button', { type: 'button', className: 'dy-btn sm', onClick: loadSpider }, '刷新状态'),
+            ),
           ),
           h(
             'div',

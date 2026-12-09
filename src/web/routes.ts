@@ -58,6 +58,8 @@ export interface WebDeps {
   activeBackend?: () => string
   /** 测试可注入假 fetch，生产默认使用全局 fetch */
   spiderFetch?: typeof fetch
+  /** 可选：从本地已登录浏览器容器提取指定角色凭证并导入 Spider */
+  syncBrowserToSpider?: (role: 'owner' | 'avatar') => Promise<{ ok: boolean; status: number; body: Record<string, unknown> }>
   now?: () => number
 }
 
@@ -586,6 +588,33 @@ export function createRoutes(deps: WebDeps): Route[] {
         const res = await proxySpider(`/auth/session?role=${encodeURIComponent(role)}`, { method: 'DELETE', timeoutMs: 8_000 })
         if (!res.ok) return { status: res.status, body: { ok: false, error: res.error } }
         return { status: res.status, body: res.body }
+      },
+    },
+    {
+      method: 'POST',
+      path: '/api/douyin/spider/sync-browser',
+      handler: async (req) => {
+        if (!deps.syncBrowserToSpider) {
+          return { status: 501, body: { ok: false, error: '当前环境未启用本地浏览器凭证同步' } }
+        }
+        const body = (req.body ?? {}) as { role?: string }
+        const rawRole = String(body.role ?? req.query?.role ?? 'both').trim().toLowerCase()
+        const roles: Array<'owner' | 'avatar'> =
+          rawRole === 'both' ? ['owner', 'avatar'] : rawRole === 'owner' || rawRole === 'avatar' ? [rawRole] : []
+        if (!roles.length) return bad('需要 role=owner、avatar 或 both')
+        const results: Record<string, unknown> = {}
+        let allOk = true
+        for (const r of roles) {
+          try {
+            const out = await deps.syncBrowserToSpider(r)
+            results[r] = out.body
+            if (!out.ok) allOk = false
+          } catch (e) {
+            allOk = false
+            results[r] = { ok: false, error: String((e as Error)?.message ?? e) }
+          }
+        }
+        return { status: allOk ? 200 : 502, body: { ok: allOk, results } }
       },
     },
   ]

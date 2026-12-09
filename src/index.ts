@@ -286,6 +286,49 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
     adminToken: () => process.env.DYBO_ADMIN_TOKEN || undefined,
     spiderEndpoint: () => process.env.DOUYIN_SPIDER_ENDPOINT || undefined,
     activeBackend: () => process.env.DYBO_BROWSER_BACKEND || 'upstream',
+    syncBrowserToSpider: async (role) => {
+      const spiderBase = (process.env.DOUYIN_SPIDER_ENDPOINT || '').trim().replace(/\/+$/, '')
+      if (!spiderBase) return { ok: false, status: 503, body: { ok: false, error: '未配置 DOUYIN_SPIDER_ENDPOINT' } }
+      const cdpRaw = (role === 'owner' ? process.env.DOUYIN_OWNER_CDP : process.env.DOUYIN_AVATAR_CDP) || ''
+      if (!cdpRaw) return { ok: false, status: 400, body: { ok: false, error: `未配置 ${role} 浏览器 CDP 地址` } }
+      const { lookup } = await import('node:dns/promises')
+      const { chromium } = await import('playwright-core')
+      const parsed = new URL(cdpRaw)
+      const { address } = await lookup(parsed.hostname)
+      const cdpIpUrl = `${parsed.protocol}//${address}:${parsed.port || '9222'}`
+      const browser = await chromium.connectOverCDP(cdpIpUrl, { timeout: 12_000 })
+      try {
+        const ctx = browser.contexts()[0]
+        if (!ctx) return { ok: false, status: 502, body: { ok: false, error: `${role} 浏览器无默认上下文` } }
+        const rawCookies = await ctx.cookies('https://www.douyin.com')
+        const cookies = rawCookies.map((c) => `${c.name}=${c.value}`).join('; ')
+        if (!cookies || !rawCookies.some((c) => c.name === 'sessionid')) {
+          return { ok: false, status: 401, body: { ok: false, error: `${role} 浏览器尚未登录抖音（缺少 sessionid）` } }
+        }
+        const page = ctx.pages().find((p) => p.url().includes('douyin.com')) || ctx.pages()[0]
+        const sdk = page
+          ? await page.evaluate(() => ({
+              webProtect: localStorage.getItem('security-sdk/s_sdk_sign_data_key/web_protect') || '',
+              cryptSdk: localStorage.getItem('security-sdk/s_sdk_crypt_sdk') || '',
+            }))
+          : { webProtect: '', cryptSdk: '' }
+        const res = await fetch(`${spiderBase}/auth/import`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            role,
+            cookies,
+            webProtect: sdk.webProtect,
+            cryptSdk: sdk.cryptSdk,
+            source: 'browser-sync',
+          }),
+        })
+        const json = (await res.json().catch(() => ({}))) as Record<string, unknown>
+        return { ok: res.ok && json.ok === true, status: res.status, body: json }
+      } finally {
+        await browser.close().catch(() => {})
+      }
+    },
     sendDraft: (id) => pipeline.sendDraft(id),
     setEmergencyStop: (on) => {
       const next: DouyinConfig = { ...config, runtime: { ...config.runtime, emergencyStop: on } }

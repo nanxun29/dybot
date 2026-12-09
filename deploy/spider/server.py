@@ -781,6 +781,75 @@ async def logout_session(role: str = Query("avatar")):
     return {"ok": True, "role": role, "loggedIn": False}
 
 
+def _parse_sdk_json_field(raw: Any) -> Dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        outer = json.loads(raw) if isinstance(raw, str) else raw
+        if isinstance(outer, dict) and "data" in outer:
+            inner = outer["data"]
+            parsed = json.loads(inner) if isinstance(inner, str) else inner
+            return parsed if isinstance(parsed, dict) else {}
+        return outer if isinstance(outer, dict) else {}
+    except Exception:
+        return {}
+
+
+@app.post("/auth/import")
+async def import_browser_session(body: Dict[str, Any]):
+    """导入同会话浏览器凭证（Cookie + security-sdk ticket/ts_sign/client_cert/private_key）并持久化。"""
+    role = _validate_role(str(body.get("role") or ""))
+    cookies = str(body.get("cookies") or "").strip()
+    if not cookies:
+        return JSONResponse(status_code=400, content={"ok": False, "code": "E_BAD_COOKIES", "error": "缺少 cookies"})
+
+    mods = _require_modules()
+    DouyinAuth = mods["DouyinAuth"]
+
+    wp = _parse_sdk_json_field(body.get("webProtect"))
+    cs = _parse_sdk_json_field(body.get("cryptSdk"))
+    ticket = str(body.get("ticket") or wp.get("ticket") or "").strip() or None
+    ts_sign = str(body.get("tsSign") or body.get("ts_sign") or wp.get("ts_sign") or "").strip() or None
+    client_cert = str(body.get("clientCert") or body.get("client_cert") or wp.get("client_cert") or "").strip() or None
+    private_key = str(body.get("privateKey") or body.get("private_key") or cs.get("ec_privateKey") or "").strip() or None
+    dtrait_blob = str(body.get("dtraitBlob") or body.get("dtrait_blob") or "").strip() or None
+    source = str(body.get("source") or "browser-sync").strip()
+
+    try:
+        auth = await asyncio.to_thread(
+            DouyinAuth.from_cookie,
+            cookies,
+            ticket=ticket,
+            ts_sign=ts_sign,
+            client_cert=client_cert,
+            private_key=private_key,
+            dtrait_blob=dtrait_blob,
+            bootstrap_creator=False,
+        )
+        uid, sec_uid = await asyncio.to_thread(_resolve_identity, mods, auth)
+    except Exception as exc:
+        return JSONResponse(status_code=502, content={"ok": False, "code": "E_IMPORT_FAILED", "error": f"导入凭证失败: {exc}"})
+
+    record = _extract_auth_record(auth, source=source, uid=uid, sec_uid=sec_uid)
+    _save_cred(role, record)
+    with _state_lock:
+        qr = _qr_sessions.get(role)
+        if qr is not None and qr.status in ("starting", "pending", "scanned", "throttled"):
+            qr.status = "cancelled"
+            qr.cancel_event.set()
+        _auth_cache[role] = auth
+        _auth_meta[role] = {
+            "uid": uid,
+            "sec_uid": sec_uid,
+            "source": source,
+            "updated_at": record["updated_at"],
+        }
+    if role == "avatar":
+        _start_ws_receiver(auth)
+    st = _role_status(role)
+    return {"ok": True, **st}
+
+
 # ---------------------------------------------------------------------------
 # SSE 实时事件流 + 内部推送
 # ---------------------------------------------------------------------------
