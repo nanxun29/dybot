@@ -297,7 +297,7 @@ export function createAgentTools(deps: ToolDeps): AgentTool[] {
       ? [
           {
             name: 'douyin_list_stickers',
-            description: '查看当前已收藏的抖音表情包标签列表，方便在回复中写入 <sticker:标签> 自主配图。',
+            description: '查看当前已收藏的抖音表情包目录（含标签与语义描述），方便在回复中写入 <sticker:标签或名称> 自主配图。',
             inputSchema: { type: 'object', properties: {} },
             async handler() {
               const items = deps.stickers!.list()
@@ -305,8 +305,40 @@ export function createAgentTools(deps: ToolDeps): AgentTool[] {
               return {
                 count: items.length,
                 tags,
-                samples: items.slice(0, 20).map((i) => ({ name: i.name, tags: i.tags, uses: i.uses })),
+                items: items.slice(0, 40).map((i) => ({
+                  md5: i.md5,
+                  name: i.name,
+                  tags: i.tags,
+                  desc: i.desc || '',
+                  uses: i.uses,
+                })),
               }
+            },
+          } satisfies AgentTool,
+          {
+            name: 'douyin_update_sticker',
+            description: '更新某张已收藏表情包的标签或语义描述（例如聊天中对方解释了某个表情包的梗含义时使用）。',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                md5: { type: 'string', description: '表情包 md5（可先通过 douyin_list_stickers 查看）' },
+                tags: { type: 'array', items: { type: 'string' }, description: '标签列表（最多 4 个短词）' },
+                desc: { type: 'string', description: '一句话语义描述：画面内容、配字、梗含义与适用语境（不超过 80 字）' },
+                name: { type: 'string', description: '可选简短名称' },
+              },
+              required: ['md5'],
+            },
+            async handler(input: Record<string, unknown>) {
+              const md5 = String(input.md5 ?? '').trim()
+              if (!md5) return { error: 'md5 必填' }
+              const tags = Array.isArray(input.tags)
+                ? input.tags.map((x) => String(x ?? '').trim()).filter(Boolean).slice(0, 4)
+                : undefined
+              const desc = typeof input.desc === 'string' ? input.desc.trim().slice(0, 80) : undefined
+              const name = typeof input.name === 'string' ? input.name.trim().slice(0, 16) : undefined
+              const updated = deps.stickers!.updateMeta(md5, { tags, desc, name })
+              if (!updated) return { error: '未找到该表情包' }
+              return { ok: true, md5: updated.md5, name: updated.name, tags: updated.tags, desc: updated.desc || '' }
             },
           } satisfies AgentTool,
         ]

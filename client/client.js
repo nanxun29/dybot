@@ -796,6 +796,8 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
               h(Switch, { on: Boolean(getPath(draftCfg, 'policy.allowOwnerChatPersona')), onChange: (v) => set('policy.allowOwnerChatPersona', v) })),
             h(Row, { title: '允许 AI 自主输出 [沉默] 放弃回复', desc: '关闭后只要命中触发规则就一定会自然接话，不再由 AI 自行决定沉默不回' },
               h(Switch, { on: getPath(draftCfg, 'policy.allowSilentSkip') !== false, onChange: (v) => set('policy.allowSilentSkip', v) })),
+            h(Row, { title: '允许 AI 联网搜索（DSH 原生）', desc: '仅放行只读 web_search / web_fetch 用于查热梗与实时信息；Shell/本地文件仍严格禁止' },
+              h(Switch, { on: getPath(draftCfg, 'policy.allowWebSearch') !== false, onChange: (v) => set('policy.allowWebSearch', v) })),
             h(Row, { title: '关系与情绪模块' },
               h('label', { className: 'dy-flex' }, h(Switch, { on: Boolean(getPath(draftCfg, 'relationship.enabled')), onChange: (v) => set('relationship.enabled', v) }), '关系'),
               h('label', { className: 'dy-flex' }, h(Switch, { on: Boolean(getPath(draftCfg, 'mood.enabled')), onChange: (v) => set('mood.enabled', v) }), '情绪'),
@@ -1481,24 +1483,49 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
         } catch (e) { toast(e.message, 'err') }
       }
 
-      const editSticker = async (st) => {
-        const nextTags = await askPrompt({
-          title: '编辑表情包标签',
-          message: '为表情「' + (st.name || '表情') + '」设置标签（逗号分隔，如：开心, 卖萌, 常用），用于分身自主配图匹配：',
-          defaultValue: (st.tags || []).join(', '),
-          placeholder: '例如：开心, 卖萌, 早晚安',
-          confirmLabel: '保存标签',
+      const [stickerEditor, setStickerEditor] = useState(null)
+      const [analyzingMd5, setAnalyzingMd5] = useState('')
+
+      const editSticker = (st) => {
+        setStickerEditor({
+          md5: st.md5,
+          name: st.name || '表情',
+          tags: (st.tags || []).join(', '),
+          desc: st.desc || '',
         })
-        if (nextTags === null) return
+      }
+
+      const saveStickerEdit = async () => {
+        if (!stickerEditor) return
         try {
           await api('/stickers', {
             method: 'PUT',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ md5: st.md5, tags: splitList(nextTags) }),
+            body: JSON.stringify({
+              md5: stickerEditor.md5,
+              name: stickerEditor.name,
+              tags: splitList(stickerEditor.tags),
+              desc: stickerEditor.desc,
+            }),
           })
-          toast('表情标签已更新', 'ok')
+          toast('表情包信息已更新', 'ok')
+          setStickerEditor(null)
           loadStickers()
         } catch (e) { toast(e.message, 'err') }
+      }
+
+      const analyzeSticker = async (st) => {
+        setAnalyzingMd5(st.md5)
+        try {
+          await api('/stickers/analyze', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ md5: st.md5 }),
+          })
+          toast('AI 识图打标已完成', 'ok')
+          loadStickers()
+        } catch (e) { toast(e.message, 'err') }
+        finally { setAnalyzingMd5('') }
       }
 
       const delSticker = async (md5) => {
@@ -1640,8 +1667,8 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
           ? h(
               'div',
               { className: 'dy-card' },
-              h('h3', null, '表情包库（自动收藏 · 支持自主发送）', h('span', { className: 'dy-sub' }, '共 ', stickers.length, ' 张')),
-              h('div', { className: 'dy-sub', style: { marginBottom: 10 } }, '收到对方发来的抖音表情包时自动收藏（8MB 以内动图/静态图），普通照片绝不会收入。'),
+              h('h3', null, '表情包库（自动收藏 · AI 识图语义标注）', h('span', { className: 'dy-sub' }, '共 ', stickers.length, ' 张')),
+              h('div', { className: 'dy-sub', style: { marginBottom: 10 } }, '收到抖音表情包时自动收藏并由 AI 异步识图生成标签与梗含义描述；普通照片绝不会收入。'),
               stickers.length
                 ? h(
                     'div',
@@ -1653,16 +1680,51 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
                         h('img', { className: 'dy-sticker-img', src: stickerImgUrl(st.md5), alt: st.name || '表情', loading: 'lazy' }),
                         h('div', { style: { fontWeight: 600, fontSize: 12.5 } }, st.name || '表情'),
                         h('div', { className: 'dy-sub', style: { fontSize: 11.5 } }, ((st.tags || []).length ? st.tags.join(' / ') : '无标签') + ' · 用过 ' + (st.uses || 0) + ' 次'),
+                        st.desc
+                          ? h('div', { className: 'dy-sub', style: { fontSize: 11.5, lineHeight: 1.4 } }, st.desc)
+                          : h('div', { className: 'dy-sub', style: { fontSize: 11, opacity: 0.7 } }, '暂无语义描述，可点「AI 识图」生成'),
                         h(
                           'div',
                           { className: 'dy-flex', style: { marginTop: 'auto' } },
-                          h('button', { type: 'button', className: 'dy-btn sm', onClick: () => editSticker(st) }, '改标签'),
+                          h('button', { type: 'button', className: 'dy-btn sm', disabled: analyzingMd5 === st.md5, onClick: () => analyzeSticker(st) }, analyzingMd5 === st.md5 ? '识图中…' : 'AI 识图'),
+                          h('button', { type: 'button', className: 'dy-btn sm', onClick: () => editSticker(st) }, '编辑'),
                           h('button', { type: 'button', className: 'dy-btn sm danger', onClick: () => delSticker(st.md5) }, '删除'),
                         ),
                       ),
                     ),
                   )
                 : h('div', { className: 'dy-sub' }, '暂无表情包'),
+              stickerEditor
+                ? h(
+                    'div',
+                    { className: 'dy-modal-mask', onClick: (e) => { if (e.target === e.currentTarget) setStickerEditor(null) } },
+                    h(
+                      'div',
+                      { className: 'dy-modal', role: 'dialog', 'aria-modal': 'true' },
+                      h('div', { className: 'dy-modal-title' }, '编辑表情包语义与标签'),
+                      h('div', { className: 'dy-grid', style: { gap: 8 } },
+                        h('label', null,
+                          h('div', { className: 'dy-sub', style: { marginBottom: 4 } }, '名称'),
+                          h('input', { className: 'dy-input', style: { width: '100%' }, value: stickerEditor.name, onChange: (e) => setStickerEditor((cur) => Object.assign({}, cur, { name: e.target.value })) }),
+                        ),
+                        h('label', null,
+                          h('div', { className: 'dy-sub', style: { marginBottom: 4 } }, '标签（逗号分隔）'),
+                          h('input', { className: 'dy-input', style: { width: '100%' }, value: stickerEditor.tags, placeholder: '例如：早晚安, 调侃, 玩梗', onChange: (e) => setStickerEditor((cur) => Object.assign({}, cur, { tags: e.target.value })) }),
+                        ),
+                        h('label', null,
+                          h('div', { className: 'dy-sub', style: { marginBottom: 4 } }, '语义描述（画面、配字、梗含义与适用语境）'),
+                          h('textarea', { className: 'dy-textarea', rows: 3, value: stickerEditor.desc, placeholder: '例如：熊猫头斜眼比赞配字"你小子真刑"，适合调侃朋友', onChange: (e) => setStickerEditor((cur) => Object.assign({}, cur, { desc: e.target.value })) }),
+                        ),
+                      ),
+                      h(
+                        'div',
+                        { className: 'dy-modal-actions' },
+                        h('button', { type: 'button', className: 'dy-btn', onClick: () => setStickerEditor(null) }, '取消'),
+                        h('button', { type: 'button', className: 'dy-btn primary', onClick: saveStickerEdit }, '保存'),
+                      ),
+                    ),
+                  )
+                : null,
             )
           : null,
         sub === 'contacts'

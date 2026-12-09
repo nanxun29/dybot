@@ -13,7 +13,13 @@ import { resolveRule } from '../policy/trigger.ts'
 import { wrapUntrusted } from './context.ts'
 import type { AgentTool } from './tools.ts'
 import { isSilence, stripMarkdown } from './reply.ts'
-import { detectImageMime, inferStickerTags, type StickerStore } from './stickers.ts'
+import {
+  buildStickerCatalogText,
+  detectImageMime,
+  inferStickerTags,
+  parseStickerVisionResult,
+  type StickerStore,
+} from './stickers.ts'
 
 /**
  * 把「一条事件」变成「一次 DSH Agent 回合」（对齐 AuraBot 体验 + 保留抖音双号红线）。
@@ -97,7 +103,7 @@ function buildHardRules(surface: 'dm' | 'group' | 'comment', hasStickers: boolea
   } else {
     lines.push('8. 像真人在抖音聊天打字一样自然简短：一句二十字左右，想连发两三条短消息可以换行或用 ||| 隔开，别写长篇大论。')
     if (hasStickers) {
-      lines.push('9. 想配一张表情包时，可以在回复里写 `<sticker:标签>`（如 `<sticker:开心>`、`<sticker:无语>`、`<sticker:卖萌>`）；不要主动发普通照片，只有对方明确要求发图时才调用发图工具。')
+      lines.push('9. 想配表情包时，可以在回复里写 `<sticker:标签或名称>`（从上下文「可用表情包」里挑选匹配项）；不要主动发普通照片，只有对方明确要求发图时才调用发图工具。')
     } else {
       lines.push('9. 不要主动发普通图片，只有对方明确要求发图时才调用发图工具。')
     }
@@ -215,6 +221,59 @@ async function convertAnimatedToJpeg(data: Buffer, runner?: Runner, workDir?: st
   }
 }
 
+/** 调用视觉模型为单张表情包生成贴切标签与语义描述（画面、配字、梗含义、适用语境）。 */
+export async function analyzeStickerWithVision(opts: {
+  agent: AgentRunner
+  data: Buffer
+  mime: string
+  name?: string
+  contextText?: string
+  frameRunner?: Runner
+  framesDir?: string
+  visionModel?: string
+  signal?: AbortSignal
+}): Promise<{ tags: string[]; desc?: string; name?: string } | null> {
+  if (!opts.agent.available) return null
+  let buf = opts.data
+  let mime = opts.mime
+  if (mime === 'image/gif' || mime === 'image/webp') {
+    const jpg = await convertAnimatedToJpeg(buf, opts.frameRunner, opts.framesDir)
+    if (jpg) {
+      buf = jpg
+      mime = 'image/jpeg'
+    } else if (mime === 'image/gif') {
+      return null
+    }
+  }
+  if (!mime.startsWith('image/') || buf.length > 4 * 1024 * 1024) return null
+  const hintParts: string[] = []
+  if (opts.name && opts.name !== '表情') hintParts.push(`平台原名：${opts.name}`)
+  if (opts.contextText) hintParts.push(`发送时的聊天语境：${opts.contextText.slice(0, 120)}`)
+  const prompt = [
+    '请看这张聊天表情包图片，只输出一个 JSON 对象，不要输出其他任何文字：',
+    '{"name":"2-6字简短名称","tags":["2-3个情绪或场景标签"],"desc":"20-45字说明：图里画了什么、图上写了什么字、是什么梗/语气、适合什么场合发"}',
+    hintParts.length ? `参考信息：\n${hintParts.join('\n')}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n')
+  try {
+    const res = await opts.agent.run({
+      sessionKey: 'dybot:sticker-vision',
+      ephemeral: true,
+      systemPrompt: '你是表情包语义标注助手。根据图片内容、图上文字与语境，准确识别表情包含义与热梗，只返回合法 JSON。',
+      userText: prompt,
+      images: [{ mediaType: mime, data: buf.toString('base64') }],
+      model: opts.visionModel || undefined,
+      signal: opts.signal,
+    })
+    return parseStickerVisionResult(res.text)
+  } catch {
+    return null
+  }
+}
+
+const inFlightStickerTagging = new Set<string>()
+
 export function createComposer(deps: ComposerDeps) {
   return async function compose(event: ChannelEvent, cfg: DouyinConfig): Promise<ComposeResult> {
     if (!deps.agent.available) {
@@ -299,8 +358,16 @@ export function createComposer(deps: ComposerDeps) {
     }
 
     const dshMeta = dshSessionMetaOf(event, cfg, deps.resolveContactName)
-    const hasStickers = Boolean(deps.stickers && deps.stickers.list().length > 0)
+    const stickerItems = surface !== 'comment' && deps.stickers ? deps.stickers.list() : []
+    const hasStickers = stickerItems.length > 0
+    if (hasStickers) {
+      const catalog = buildStickerCatalogText(stickerItems, 40)
+      if (catalog) {
+        userText += `\n\n## 可用表情包\n${catalog}`
+      }
+    }
     const allowSilentSkip = cfg.policy.allowSilentSkip !== false
+    const allowHostTools = cfg.policy.allowWebSearch !== false ? ['web_search', 'web_fetch'] : undefined
     const result = await deps.agent.run({
       sessionKey: deps.agent.persistentSessions ? dshMeta.key : sessionKeyOf(event, cfg),
       sessionTitle: dshMeta.title,
@@ -309,6 +376,7 @@ export function createComposer(deps: ComposerDeps) {
       userText,
       images: images.length ? images : undefined,
       tools: typeof deps.tools === 'function' ? deps.tools(event) : deps.tools,
+      allowHostTools,
       signal: deps.signal,
       model: images.length && cfg.media.visionModel ? cfg.media.visionModel : undefined,
     })
@@ -441,7 +509,7 @@ async function observeInboundAttachments(
         notes.push(`- 对方发来一张${att.kind === 'emoji' ? '表情包' : '图片'}，但返回非有效图片格式，请勿编造内容。`)
         continue
       }
-      // 仅对明确表情包做自动收藏（绝不收藏普通照片）
+      // 仅对明确表情包做自动收藏（绝不收藏普通照片），并后台异步由 AI 识图补全精准标签与语义描述
       if (att.kind === 'emoji' && deps.stickers) {
         try {
           const collected = deps.stickers.collect({
@@ -453,6 +521,46 @@ async function observeInboundAttachments(
           })
           if (!collected.ok) {
             deps.onNote?.({ stage: 'sticker', eventId: event.id, reason: `collect_skipped:${collected.reason ?? 'unknown'}` })
+          } else if (
+            collected.item &&
+            !collected.item.desc &&
+            deps.agent.available &&
+            deps.agent.persistentSessions &&
+            !inFlightStickerTagging.has(collected.item.md5)
+          ) {
+            const targetItem = collected.item
+            const rawSnap = Buffer.from(buf)
+            const rawMime = mime
+            inFlightStickerTagging.add(targetItem.md5)
+            void analyzeStickerWithVision({
+              agent: deps.agent,
+              data: rawSnap,
+              mime: rawMime,
+              name: att.label || targetItem.name,
+              contextText: event.text,
+              frameRunner: deps.audio?.runner,
+              framesDir: deps.framesDir || deps.audio?.dir,
+              visionModel: cfg.media.visionModel || undefined,
+              signal: deps.signal,
+            })
+              .then((parsed) => {
+                if (parsed) {
+                  deps.stickers?.updateMeta(targetItem.md5, {
+                    tags: parsed.tags.length ? parsed.tags : undefined,
+                    desc: parsed.desc,
+                    name: targetItem.name === '表情' && parsed.name ? parsed.name : undefined,
+                  })
+                  deps.onNote?.({
+                    stage: 'sticker',
+                    eventId: event.id,
+                    reason: `vision_tagged:${targetItem.md5.slice(0, 8)}`,
+                  })
+                }
+              })
+              .catch(() => {})
+              .finally(() => {
+                inFlightStickerTagging.delete(targetItem.md5)
+              })
           }
         } catch (err) {
           deps.onNote?.({ stage: 'sticker', eventId: event.id, reason: `collect_error:${(err as Error).message}` })

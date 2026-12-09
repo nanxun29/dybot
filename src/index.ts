@@ -32,7 +32,7 @@ import { createProcessRunner } from './media/runner.ts'
 import { createRoutes, toServerRoutes, type Route } from './web/routes.ts'
 import { bootstrapChannels, type BootstrapResult } from './runtime/bootstrap.ts'
 import type { AgentHostCtx, AgentRunner } from './agent/dsh-agent.ts'
-import { createComposer } from './agent/composer.ts'
+import { analyzeStickerWithVision, createComposer } from './agent/composer.ts'
 import { createAgentTools, actorOf } from './agent/tools.ts'
 import { createStickerStore, type StickerStore } from './agent/stickers.ts'
 import type { CapabilityEntry } from './capability/registry.ts'
@@ -301,6 +301,7 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
   let capabilitiesRef: CapabilityEntry[] = [
     { id: 'boot', support: '尚未验证', reason: '运行时装配尚未完成' },
   ]
+  let activeAgent: AgentRunner | undefined
 
   const routes = createRoutes({
     getChannels: () => ({ owner: ownerRef, avatar: avatarRef }),
@@ -369,6 +370,32 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
     },
     sendDraft: (id) => pipeline.sendDraft(id),
     stickers,
+    analyzeSticker: async (md5: string) => {
+      const hit = stickers.list().find((s) => s.md5 === md5)
+      if (!hit) return { ok: false, error: '表情包不存在' }
+      if (!activeAgent?.available) return { ok: false, error: 'AI 代理未就绪' }
+      const b64 = stickers.readBase64(hit)
+      if (!b64) return { ok: false, error: '表情包文件缺失' }
+      const mediaDir = join(opts.dshHome, 'plugins-data', 'dsh-aurabot-douyin', 'frames')
+      const runner = createProcessRunner({ command: config.media.ffmpegPath || 'ffmpeg', timeoutMs: 30_000 })
+      const parsed = await analyzeStickerWithVision({
+        agent: activeAgent,
+        data: Buffer.from(b64, 'base64'),
+        mime: hit.mime || 'image/png',
+        name: hit.name,
+        frameRunner: runner,
+        framesDir: mediaDir,
+        visionModel: config.media.visionModel || undefined,
+        signal: abort.signal,
+      })
+      if (!parsed) return { ok: false, error: 'AI 识图未返回有效标签或描述' }
+      const updated = stickers.updateMeta(hit.md5, {
+        tags: parsed.tags.length ? parsed.tags : undefined,
+        desc: parsed.desc,
+        name: hit.name === '表情' && parsed.name ? parsed.name : undefined,
+      })
+      return { ok: true, item: updated }
+    },
     setEmergencyStop: (on) => {
       const next: DouyinConfig = { ...config, runtime: { ...config.runtime, emergencyStop: on } }
       if (!opts.config) {
@@ -424,6 +451,7 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
 
   const setAgent = (agent: AgentRunner) => {
     if (disposed || !agent.available) return
+    activeAgent = agent
     const mediaDir = join(opts.dshHome, 'plugins-data', 'dsh-aurabot-douyin', 'frames')
     const runner = createProcessRunner({
       command: config.media.ffmpegPath || 'ffmpeg',

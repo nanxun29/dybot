@@ -19,6 +19,8 @@ export interface StickerItem {
   mime: string
   name: string
   tags: string[]
+  /** AI 识图或人工补充的简短语义说明（画面内容、图上文字、梗含义与适用语境） */
+  desc?: string
   from: string
   at: number
   width: number
@@ -93,10 +95,10 @@ const TAG_KEYWORDS: Array<[string, RegExp]> = [
   ['无语', /无语|汗|裂开|离谱|黑脸|白眼|沉默|麻了|救命/],
   ['嘲讽', /嘲讽|狗头|滑稽|笑死|就这|确实|懂了/],
   ['疑惑', /疑惑|问号|啥|啊这|懵|不懂|黑人问号|\?|？/],
-  ['早晚安', /早安|晚安|嗨|你好|哈喽|hi|hello|拜拜|再见|睡/i],
+  ['早晚安', /早安|晚安|早上好|晚上好|下午好|午安|早好|晚好|嗨|你好|哈喽|hi|hello|拜拜|再见|睡/i],
 ]
 
-/** 根据表情原名与附带文字推断默认标签，兜底归入「常用」以便自主触发命中 */
+/** 根据表情原名与附带文字做即时初始推断（后续由 AI 识图异步覆盖为精准标签与语义描述） */
 export function inferStickerTags(name?: string, contextText?: string): string[] {
   const combined = `${name ?? ''} ${contextText ?? ''}`.trim()
   const tags: string[] = []
@@ -106,19 +108,54 @@ export function inferStickerTags(name?: string, contextText?: string): string[] 
       if (tags.length >= 3) break
     }
   }
-  if (!tags.length) tags.push('常用')
   return tags
+}
+
+/** 从 AI 识图返回文本中提取 { tags, desc, name? } JSON */
+export function parseStickerVisionResult(raw: string): { tags: string[]; desc?: string; name?: string } | null {
+  const text = String(raw ?? '').trim()
+  if (!text) return null
+  const jsonMatch = text.match(/\{[\s\S]*\}/)
+  if (!jsonMatch) return null
+  try {
+    const parsed = JSON.parse(jsonMatch[0]) as { tags?: unknown; desc?: unknown; name?: unknown }
+    const tags = Array.isArray(parsed.tags)
+      ? parsed.tags
+          .map((t) => String(t ?? '').trim().slice(0, 12))
+          .filter(Boolean)
+          .slice(0, 4)
+      : []
+    const desc = typeof parsed.desc === 'string' ? parsed.desc.trim().slice(0, 80) : undefined
+    const name = typeof parsed.name === 'string' ? parsed.name.trim().slice(0, 16) : undefined
+    if (!tags.length && !desc) return null
+    return { tags, desc: desc || undefined, name: name || undefined }
+  } catch {
+    return null
+  }
+}
+
+/** 为提示词构建表情包库精简目录（只列出库里真实存在的表情及其含义，不硬塞不存在的示例） */
+export function buildStickerCatalogText(items: StickerItem[], maxItems = 40): string {
+  if (!items.length) return ''
+  return items
+    .slice(0, maxItems)
+    .map((it) => {
+      const tagStr = it.tags?.length ? it.tags.join('/') : '未分类'
+      const label = it.name && it.name !== '表情' ? it.name : ''
+      const head = label && !it.tags?.includes(label) ? `[${tagStr}] ${label}` : `[${tagStr}]`
+      return it.desc ? `- ${head}：${it.desc}` : `- ${head}`
+    })
+    .join('\n')
 }
 
 export function matchSticker(items: StickerItem[], query: string): StickerItem | null {
   const q = String(query || '').trim()
   if (!q || !items.length) return null
-  let best: StickerItem | null = null
-  let bestScore = 0
+  const scored: Array<{ item: StickerItem; score: number }> = []
   for (const it of items) {
-    const hay = [it.name || '', ...(it.tags || [])]
+    const primary = [it.name || '', ...(it.tags || [])]
     let score = 0
-    for (const h of hay) {
+    for (const h of primary) {
       if (!h) continue
       if (h === q) score = Math.max(score, 10)
       else if (h.includes(q) || q.includes(h)) score = Math.max(score, 6)
@@ -127,16 +164,23 @@ export function matchSticker(items: StickerItem[], query: string): StickerItem |
         if (common >= 2) score = Math.max(score, (common / Math.max(q.length, 1)) * 4)
       }
     }
-    if (score > bestScore) {
-      best = it
-      bestScore = score
+    if (it.desc) {
+      if (q.length >= 2 && it.desc.includes(q)) score = Math.max(score, 5)
+      else {
+        const common = [...new Set([...q])].filter((c) => c.trim() && it.desc!.includes(c)).length
+        if (common >= 2) score = Math.max(score, (common / Math.max(q.length, 1)) * 3.5)
+      }
     }
+    if (score >= 1.5) scored.push({ item: it, score })
   }
-  if (bestScore >= 1.5 && best) return best
-  // 未直接命中时，从「常用」或无标签的已收藏表情中按最少使用优先兜底，避免自动收藏的表情永远触发不了
-  const fallbackPool = items.filter((i) => !i.tags?.length || i.tags.includes('常用'))
-  if (!fallbackPool.length) return null
-  return [...fallbackPool].sort((a, b) => (a.uses || 0) - (b.uses || 0) || (a.lastUsed || 0) - (b.lastUsed || 0))[0] ?? null
+  if (!scored.length) return null
+  scored.sort(
+    (a, b) =>
+      b.score - a.score ||
+      (a.item.uses || 0) - (b.item.uses || 0) ||
+      (a.item.lastUsed || 0) - (b.item.lastUsed || 0),
+  )
+  return scored[0]?.item ?? null
 }
 
 export function pickStickerForReply(items: StickerItem[], replyText: string): StickerItem | null {
@@ -219,6 +263,7 @@ export function createStickerStore(opts: StickerStoreOptions) {
       data: Buffer
       name?: string
       tags?: string[]
+      desc?: string
       from: string
       stickerMeta?: Record<string, unknown>
       bypassLimits?: boolean
@@ -254,6 +299,7 @@ export function createStickerStore(opts: StickerStoreOptions) {
         mime,
         name: String(input.name || '表情').trim().slice(0, 16) || '表情',
         tags: (input.tags ?? []).filter(Boolean).slice(0, 4),
+        ...(input.desc ? { desc: String(input.desc).trim().slice(0, 80) } : {}),
         from: input.from,
         at: now(),
         width,
@@ -268,12 +314,17 @@ export function createStickerStore(opts: StickerStoreOptions) {
       return { ok: true, item }
     },
 
-    updateMeta(md5: string, patch: { name?: string; tags?: string[] }): StickerItem | undefined {
+    updateMeta(md5: string, patch: { name?: string; tags?: string[]; desc?: string }): StickerItem | undefined {
       const lib = load()
       const hit = lib.items.find((i) => i.md5 === md5)
       if (!hit) return undefined
       if (patch.name !== undefined) hit.name = String(patch.name).trim().slice(0, 16) || hit.name
       if (patch.tags !== undefined) hit.tags = patch.tags.filter(Boolean).slice(0, 4)
+      if (patch.desc !== undefined) {
+        const cleanDesc = String(patch.desc).trim().slice(0, 80)
+        if (cleanDesc) hit.desc = cleanDesc
+        else delete hit.desc
+      }
       save(lib)
       return hit
     },

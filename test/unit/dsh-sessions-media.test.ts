@@ -7,9 +7,17 @@ import { openDb } from '../../src/store/db.ts'
 import { deleteDshSession, getDshSession, listDshSessions, upsertDshSession } from '../../src/store/repos.ts'
 import { createDshAgentRunner, type NativeAgentLike, type NativeScope } from '../../src/agent/dsh-agent.ts'
 import { parseReply, stripMarkdown, bubbleDelayMs } from '../../src/agent/reply.ts'
-import { createStickerStore, detectImageMime, inferStickerTags, isStickerSizeOk, readImageSize } from '../../src/agent/stickers.ts'
+import {
+  buildStickerCatalogText,
+  createStickerStore,
+  detectImageMime,
+  inferStickerTags,
+  isStickerSizeOk,
+  parseStickerVisionResult,
+  readImageSize,
+} from '../../src/agent/stickers.ts'
 import { inject as pluginInject } from '../../src/index.ts'
-import { createComposer, dshSessionMetaOf } from '../../src/agent/composer.ts'
+import { analyzeStickerWithVision, createComposer, dshSessionMetaOf } from '../../src/agent/composer.ts'
 import { createAgentTools } from '../../src/agent/tools.ts'
 import { createPersonaStore } from '../../src/agent/persona.ts'
 import { createMemoryStore } from '../../src/agent/memory.ts'
@@ -260,7 +268,7 @@ test('composer 媒体观察：表情包自动收录而普通照片绝不收录�
     durationSeconds: 32,
   })
 
-  const capturedInputs: Array<{ sessionKey: string; sessionTitle?: string; userText: string; images?: unknown[] }> = []
+  const capturedInputs: Array<{ sessionKey: string; sessionTitle?: string; userText: string; images?: unknown[]; ephemeral?: boolean }> = []
   const composer = createComposer({
     agent: {
       available: true,
@@ -271,7 +279,11 @@ test('composer 媒体观察：表情包自动收录而普通照片绝不收录�
           sessionTitle: input.sessionTitle,
           userText: input.userText,
           images: input.images,
+          ephemeral: input.ephemeral,
         })
+        if (input.ephemeral) {
+          return { text: '{"name":"开心小猫","tags":["开心","卖萌"],"desc":"笑眯眯的表情包，适合开心互动"}' }
+        }
         return { text: '收到啦 <sticker:开心>' }
       },
     },
@@ -337,15 +349,17 @@ test('composer 媒体观察：表情包自动收录而普通照片绝不收录�
 
   const out = await composer(dmEvent, cfg)
   assert.equal(out.text, '收到啦 <sticker:开心>')
-  assert.equal(capturedInputs.length, 1)
-  assert.equal(capturedInputs[0].sessionKey, 'douyin:avatar:dm:conv-1')
-  assert.equal(capturedInputs[0].sessionTitle, '抖音私聊 · 阿明')
-  assert.equal(capturedInputs[0].images?.length, 2)
-  assert.match(capturedInputs[0].userText, /明天一起吃饭吗/)
-  assert.match(capturedInputs[0].userText, /周末露营 vlog/)
-  // 表情包自动收录 1 张，普通照片绝不进入表情库
+  const mainInputs = capturedInputs.filter((x) => !x.ephemeral)
+  assert.equal(mainInputs.length, 1)
+  assert.equal(mainInputs[0].sessionKey, 'douyin:avatar:dm:conv-1')
+  assert.equal(mainInputs[0].sessionTitle, '抖音私聊 · 阿明')
+  assert.equal(mainInputs[0].images?.length, 2)
+  assert.match(mainInputs[0].userText, /明天一起吃饭吗/)
+  assert.match(mainInputs[0].userText, /周末露营 vlog/)
+  // 表情包自动收录 1 张，普通照片绝不进入表情库，且后台异步 AI 识图已触发
   assert.equal(stickers.list().length, 1)
   assert.equal(stickers.list()[0].name, '开心')
+  assert.equal(capturedInputs.some((x) => x.ephemeral), true)
 }))
 
 test('Pipeline 多气泡与 <sticker:标签> 自主发送，并跳过未命中标签且不向评论发图', withTempDir(async (dir) => {
@@ -888,22 +902,33 @@ test('体检收口：2.65MB 动图表情包允许入库并自动打标、DSH 标
   // 1) 2.65MB 400x400 GIF 动图表情包应放行（8MB 上限），大图照片仍拦截
   assert.equal(isStickerSizeOk({ width: 400, height: 400, bytes: 2_652_735 }), true)
   assert.equal(isStickerSizeOk({ width: 1200, height: 900, bytes: 200_000 }), false)
-  assert.deepEqual(inferStickerTags('嗨', '你好'), ['早晚安'])
-  assert.deepEqual(inferStickerTags(undefined, undefined), ['常用'])
+  assert.deepEqual(inferStickerTags('晚上好', '你好'), ['早晚安'])
+  assert.deepEqual(inferStickerTags(undefined, undefined), [])
 
-  // 2) PUT /api/douyin/stickers 可编辑标签，且常用兜底可命中未匹配标签
+  // 2) PUT /api/douyin/stickers 可编辑标签与语义描述；未命中标签不盲目兜底
   const db = openDb(':memory:')
   try {
     const stickers = createStickerStore({ dir: join(dir, 'stickers') })
-    const c = stickers.collect({ data: TINY_GIF, name: '表情', tags: ['常用'], from: 'douyin:82166024912' })
+    const c = stickers.collect({
+      data: TINY_GIF,
+      name: '晚上好',
+      tags: ['早晚安'],
+      desc: '微笑发光的黄色小星星，用于晚上打招呼',
+      from: 'douyin:82166024912',
+    })
     assert.equal(c.ok, true)
-    assert.equal(stickers.match('开心')?.md5, c.item?.md5)
+    assert.equal(stickers.match('委屈'), null)
+    assert.equal(stickers.match('早晚安')?.md5, c.item?.md5)
+    assert.equal(stickers.match('小星星')?.md5, c.item?.md5)
 
     const routes = createRoutes({ db, getConfig: () => defaultConfig(), stickers })
     const putRoute = routes.find((r) => r.method === 'PUT' && r.path === '/api/douyin/stickers')!
-    const upd = await putRoute.handler({ body: { md5: c.item!.md5, name: '挥手', tags: ['早晚安', '卖萌'] } })
+    const upd = await putRoute.handler({
+      body: { md5: c.item!.md5, name: '挥手', tags: ['早晚安', '卖萌'], desc: '热情挥手打招呼' },
+    })
     assert.equal(upd.status, 200)
-    assert.deepEqual((upd.body as { item: { tags: string[] } }).item.tags, ['早晚安', '卖萌'])
+    assert.deepEqual((upd.body as { item: { tags: string[]; desc?: string } }).item.tags, ['早晚安', '卖萌'])
+    assert.equal((upd.body as { item: { desc?: string } }).item.desc, '热情挥手打招呼')
   } finally {
     db.close()
   }
@@ -1035,4 +1060,98 @@ test('记忆全量查询 & 表情原图接口：空参数返回全部记忆与 s
   } finally {
     db.close()
   }
+}))
+
+test('表情 AI 识图语义标注 + 动态目录注入 + DSH 原生联网搜索白名单开关', withTempDir(async (dir) => {
+  const parsed = parseStickerVisionResult('```json\n{"name":"你小子真刑","tags":["嘲讽","玩梗"],"desc":"熊猫头斜眼比赞配字你小子真刑，适合调侃朋友"}\n```')
+  assert.deepEqual(parsed, {
+    name: '你小子真刑',
+    tags: ['嘲讽', '玩梗'],
+    desc: '熊猫头斜眼比赞配字你小子真刑，适合调侃朋友',
+  })
+
+  const stickers = createStickerStore({ dir: join(dir, 'stickers') })
+  stickers.collect({
+    data: TINY_PNG,
+    name: '你小子真刑',
+    tags: ['嘲讽', '玩梗'],
+    desc: '熊猫头斜眼比赞配字你小子真刑，适合调侃朋友',
+    from: 'douyin:u1',
+  })
+  const catalog = buildStickerCatalogText(stickers.list())
+  assert.match(catalog, /\[嘲讽\/玩梗\] 你小子真刑：熊猫头斜眼比赞配字你小子真刑/)
+
+  // analyzeStickerWithVision 走 ephemeral 一次性识图，不污染侧栏会话
+  let ephemeralCalled = false
+  const visionAgent = {
+    available: true,
+    run: async (input: { ephemeral?: boolean }) => {
+      ephemeralCalled = Boolean(input.ephemeral)
+      return { text: '{"name":"星星晚安","tags":["早晚安"],"desc":"微笑黄色小星星，用于晚上打招呼"}' }
+    },
+  }
+  const vRes = await analyzeStickerWithVision({
+    agent: visionAgent,
+    data: TINY_PNG,
+    mime: 'image/png',
+    name: '晚上好',
+  })
+  assert.equal(ephemeralCalled, true)
+  assert.deepEqual(vRes?.tags, ['早晚安'])
+  assert.match(vRes?.desc ?? '', /小星星/)
+
+  // composer 动态注入可用表情目录 + 按 policy.allowWebSearch 控制 allowHostTools
+  const runs: Array<{ userText: string; allowHostTools?: string[] }> = []
+  const compose = createComposer({
+    agent: {
+      available: true,
+      run: async (input) => {
+        runs.push({ userText: input.userText, allowHostTools: input.allowHostTools })
+        return { text: '收到' }
+      },
+    },
+    buildInjection: () => '',
+    channel: createMockChannel({ role: 'avatar' }),
+    stickers,
+  })
+
+  const cfgOn = defaultConfig()
+  cfgOn.policy.allowWebSearch = true
+  await compose(
+    {
+      id: 'dm-web-1',
+      type: 'dm.received',
+      at: Date.now(),
+      receivedBy: 'avatar',
+      sendAs: 'avatar',
+      actorId: 'u1',
+      conversationId: 'c1',
+      text: '今天热搜是啥',
+      source: 'ws',
+      confidence: 'high',
+    },
+    cfgOn,
+  )
+  assert.deepEqual(runs[0]?.allowHostTools, ['web_search', 'web_fetch'])
+  assert.match(runs[0]?.userText ?? '', /## 可用表情包/)
+  assert.match(runs[0]?.userText ?? '', /你小子真刑/)
+
+  const cfgOff = defaultConfig()
+  cfgOff.policy.allowWebSearch = false
+  await compose(
+    {
+      id: 'dm-web-2',
+      type: 'dm.received',
+      at: Date.now(),
+      receivedBy: 'avatar',
+      sendAs: 'avatar',
+      actorId: 'u1',
+      conversationId: 'c1',
+      text: '关掉搜索',
+      source: 'ws',
+      confidence: 'high',
+    },
+    cfgOff,
+  )
+  assert.equal(runs[1]?.allowHostTools, undefined)
 }))

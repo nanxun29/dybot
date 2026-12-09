@@ -259,6 +259,8 @@ export interface PolicyConfig {
   allowOwnerChatPersona?: boolean
   /** 允许 AI 自主输出 [沉默]/SKIP 放弃回复（关闭后命中触发规则的事件将强制自然回复） */
   allowSilentSkip?: boolean
+  /** 允许 AI 调用 DSH 原生联网搜索与网页抓取工具（web_search / web_fetch） */
+  allowWebSearch?: boolean
 }
 
 export interface DouyinConfig {
@@ -472,6 +474,7 @@ export const DEFAULT_CONFIG: DouyinConfig = {
     rateLimitEnabled: true,
     untrustedContentPolicy: 'wrap',
     allowSilentSkip: true,
+    allowWebSearch: true,
   },
   relationship: { enabled: false, halfLifeDays: 30 },
   mood: { enabled: false, halfLifeHours: 6 },

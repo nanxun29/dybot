@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { mkdirSync } from 'node:fs'
+import { mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import type { DshSessionRow } from '../store/repos.ts'
 
@@ -28,6 +28,10 @@ export interface AgentTurnInput {
     inputSchema: Record<string, unknown>
     handler: (input: Record<string, unknown>) => Promise<unknown>
   }>
+  /** 允许保留的宿主内置安全工具白名单（如 ['web_search', 'web_fetch']）；其余高危工具一律屏蔽 */
+  allowHostTools?: string[]
+  /** 后台一次性辅助任务（如表情包 AI 识图打标）：不进入用户侧栏会话，结束后清理临时目录 */
+  ephemeral?: boolean
   signal?: AbortSignal
   model?: string
 }
@@ -336,6 +340,31 @@ export function createDshAgentRunner(ctx: AgentHostCtx | undefined, options: Dsh
     return reg.create(dir, workspaceTitle)
   }
 
+  const restrictInheritedTools = (scope: NativeScope, wanted?: string[]): (() => void) | undefined => {
+    const candidates = (wanted ?? []).filter(Boolean)
+    if (!candidates.length) {
+      return scope.tools.restrict({ allow: [] })
+    }
+    try {
+      const namesApi = (scope.tools as { names?: () => { restrictable?: Set<string> } }).names
+      const known = typeof namesApi === 'function' ? namesApi.call(scope.tools)?.restrictable : undefined
+      const filtered = known instanceof Set ? candidates.filter((n) => known.has(n)) : candidates
+      return scope.tools.restrict({ allow: filtered })
+    } catch {
+      const allowed: string[] = []
+      for (const name of candidates) {
+        try {
+          const off = scope.tools.restrict({ allow: [name] })
+          off()
+          allowed.push(name)
+        } catch {
+          /* ignore unavailable host tool */
+        }
+      }
+      return scope.tools.restrict({ allow: allowed })
+    }
+  }
+
   const runPersistent = async (
     reg: WorkspaceRegistryLike,
     ctrl: SessionControllerLike,
@@ -414,7 +443,8 @@ export function createDshAgentRunner(ctx: AgentHostCtx | undefined, options: Dsh
       const scope = agent.ctx
       if (scope) {
         try {
-          offs.push(scope.tools.restrict({ allow: [] }))
+          const off = restrictInheritedTools(scope, input.allowHostTools)
+          if (off) offs.push(off)
         } catch {
           /* ignore */
         }
@@ -485,12 +515,13 @@ export function createDshAgentRunner(ctx: AgentHostCtx | undefined, options: Dsh
     const sel = resolveModel(input.model)
     if (!sel) throw new Error('E_AGENT_UNAVAILABLE: 未配置模型（DYBO_AGENT_PROVIDER / DYBO_AGENT_MODEL）')
     const content = await buildContent(input, sel)
+    const sessionId = `dybot-${randomUUID()}`
     const handle = await agents.create!({
-      sessionId: `dybot-${randomUUID()}`,
+      sessionId,
       agentOptions: { provider: sel.provider, model: sel.model },
       signal: input.signal,
       setup(scope) {
-        scope.tools.restrict({ allow: [] })
+        restrictInheritedTools(scope, input.allowHostTools)
         scope.systemPrompt.suppressRuntimeContext()
         scope.systemPrompt.section({ name: 'douyin-turn', order: 0, text: input.systemPrompt, complete: true })
         for (const tool of input.tools ?? []) {
@@ -525,6 +556,13 @@ export function createDshAgentRunner(ctx: AgentHostCtx | undefined, options: Dsh
     } finally {
       input.signal?.removeEventListener('abort', cancel)
       await handle.dispose()
+      if (input.ephemeral && ctx?.dshHome) {
+        try {
+          rmSync(join(ctx.dshHome, 'sessions', '_no-cwd', sessionId), { recursive: true, force: true })
+        } catch {
+          /* ignore cleanup error */
+        }
+      }
     }
   }
 
@@ -537,6 +575,7 @@ export function createDshAgentRunner(ctx: AgentHostCtx | undefined, options: Dsh
       return Boolean(getWorkspaceRegistry() && getSessionController())
     },
     async run(input) {
+      if (input.ephemeral && typeof agents.create === 'function') return runEphemeral(input)
       const reg = getWorkspaceRegistry()
       const ctrl = getSessionController()
       if (reg && ctrl) return runPersistent(reg, ctrl, input)

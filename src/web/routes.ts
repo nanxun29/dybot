@@ -71,6 +71,8 @@ export interface WebDeps {
   syncBrowserToSpider?: (role: 'owner' | 'avatar') => Promise<{ ok: boolean; status: number; body: Record<string, unknown> }>
   /** 可选：表情包库 */
   stickers?: StickerStore
+  /** 可选：对已收藏表情包触发一次 AI 识图打标与语义描述 */
+  analyzeSticker?: (md5: string) => Promise<{ ok: boolean; item?: unknown; error?: string }>
   now?: () => number
 }
 
@@ -674,16 +676,30 @@ export function createRoutes(deps: WebDeps): Route[] {
       path: '/api/douyin/stickers',
       handler: (req) => {
         if (!deps.stickers) return { status: 501, body: { error: '表情包库未启用' } }
-        const body = req.body as { md5?: string; name?: string; tags?: string[] } | undefined
+        const body = req.body as { md5?: string; name?: string; tags?: string[]; desc?: string } | undefined
         const md5 = String(body?.md5 ?? '').trim()
         if (!md5) return bad('需要 md5')
         const tags = Array.isArray(body?.tags) ? body.tags.map((x) => String(x).trim()).filter(Boolean) : undefined
         const updated = deps.stickers.updateMeta(md5, {
           ...(body?.name !== undefined ? { name: String(body.name) } : {}),
           ...(tags !== undefined ? { tags } : {}),
+          ...(body?.desc !== undefined ? { desc: String(body.desc) } : {}),
         })
         if (!updated) return { status: 404, body: { error: '表情包不存在' } }
         return ok({ item: updated })
+      },
+    },
+    {
+      method: 'POST',
+      path: '/api/douyin/stickers/analyze',
+      handler: async (req) => {
+        if (!deps.analyzeSticker) return { status: 501, body: { error: '当前环境未启用 AI 表情识图' } }
+        const body = req.body as { md5?: string } | undefined
+        const md5 = String(body?.md5 ?? req.query?.md5 ?? '').trim()
+        if (!md5) return bad('需要 md5')
+        const res = await deps.analyzeSticker(md5)
+        if (!res.ok) return { status: 400, body: { ok: false, error: res.error || '识图失败' } }
+        return ok({ ok: true, item: res.item })
       },
     },
     {
