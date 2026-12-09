@@ -651,6 +651,23 @@ export function createRoutes(deps: WebDeps): Route[] {
       handler: () => ok({ items: deps.stickers ? deps.stickers.list() : [] }),
     },
     {
+      method: 'PUT',
+      path: '/api/douyin/stickers',
+      handler: (req) => {
+        if (!deps.stickers) return { status: 501, body: { error: '表情包库未启用' } }
+        const body = req.body as { md5?: string; name?: string; tags?: string[] } | undefined
+        const md5 = String(body?.md5 ?? '').trim()
+        if (!md5) return bad('需要 md5')
+        const tags = Array.isArray(body?.tags) ? body.tags.map((x) => String(x).trim()).filter(Boolean) : undefined
+        const updated = deps.stickers.updateMeta(md5, {
+          ...(body?.name !== undefined ? { name: String(body.name) } : {}),
+          ...(tags !== undefined ? { tags } : {}),
+        })
+        if (!updated) return { status: 404, body: { error: '表情包不存在' } }
+        return ok({ item: updated })
+      },
+    },
+    {
       method: 'DELETE',
       path: '/api/douyin/stickers',
       handler: (req) => {

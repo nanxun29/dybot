@@ -7,7 +7,8 @@ import { openDb } from '../../src/store/db.ts'
 import { deleteDshSession, getDshSession, listDshSessions, upsertDshSession } from '../../src/store/repos.ts'
 import { createDshAgentRunner, type NativeAgentLike, type NativeScope } from '../../src/agent/dsh-agent.ts'
 import { parseReply, stripMarkdown, bubbleDelayMs } from '../../src/agent/reply.ts'
-import { createStickerStore, detectImageMime, isStickerSizeOk, readImageSize } from '../../src/agent/stickers.ts'
+import { createStickerStore, detectImageMime, inferStickerTags, isStickerSizeOk, readImageSize } from '../../src/agent/stickers.ts'
+import { inject as pluginInject } from '../../src/index.ts'
 import { createComposer, dshSessionMetaOf } from '../../src/agent/composer.ts'
 import { createAgentTools } from '../../src/agent/tools.ts'
 import { createPersonaStore } from '../../src/agent/persona.ts'
@@ -880,4 +881,70 @@ test('分享作品自动抽帧 + 跨场景缓存复用：私聊推荐作品抽�
   )
   assert.equal(extractCalls, 1)
   assert.equal(r2.cacheHit, true)
+}))
+
+test('体检收口：2.65MB 动图表情包允许入库并自动打标、DSH 标题优先用主人昵称/联系人备注、插件 inject 兼容精简 CI 宿主', withTempDir(async (dir) => {
+  // 1) 2.65MB 400x400 GIF 动图表情包应放行（8MB 上限），大图照片仍拦截
+  assert.equal(isStickerSizeOk({ width: 400, height: 400, bytes: 2_652_735 }), true)
+  assert.equal(isStickerSizeOk({ width: 1200, height: 900, bytes: 200_000 }), false)
+  assert.deepEqual(inferStickerTags('嗨', '你好'), ['早晚安'])
+  assert.deepEqual(inferStickerTags(undefined, undefined), ['常用'])
+
+  // 2) PUT /api/douyin/stickers 可编辑标签，且常用兜底可命中未匹配标签
+  const db = openDb(':memory:')
+  try {
+    const stickers = createStickerStore({ dir: join(dir, 'stickers') })
+    const c = stickers.collect({ data: TINY_GIF, name: '表情', tags: ['常用'], from: 'douyin:82166024912' })
+    assert.equal(c.ok, true)
+    assert.equal(stickers.match('开心')?.md5, c.item?.md5)
+
+    const routes = createRoutes({ db, getConfig: () => defaultConfig(), stickers })
+    const putRoute = routes.find((r) => r.method === 'PUT' && r.path === '/api/douyin/stickers')!
+    const upd = await putRoute.handler({ body: { md5: c.item!.md5, name: '挥手', tags: ['早晚安', '卖萌'] } })
+    assert.equal(upd.status, 200)
+    assert.deepEqual((upd.body as { item: { tags: string[] } }).item.tags, ['早晚安', '卖萌'])
+  } finally {
+    db.close()
+  }
+
+  // 3) DSH 私聊标题优先取主人昵称 / 联系人备注，不再裸露纯数字 UID
+  const cfg = defaultConfig()
+  cfg.accounts.owner.uid = '82166024912'
+  cfg.accounts.owner.nickname = '南浔'
+  const ownerMeta = dshSessionMetaOf(
+    {
+      id: 'dm-owner',
+      type: 'dm.received',
+      at: Date.now(),
+      receivedBy: 'avatar',
+      sendAs: 'avatar',
+      actorId: '82166024912',
+      conversationId: '0:1:82166024912:7497125513350530106',
+      source: 'ws',
+      confidence: 'high',
+    },
+    cfg,
+  )
+  assert.equal(ownerMeta.title, '抖音私聊 · 南浔')
+
+  const friendMeta = dshSessionMetaOf(
+    {
+      id: 'dm-friend',
+      type: 'dm.received',
+      at: Date.now(),
+      receivedBy: 'avatar',
+      sendAs: 'avatar',
+      actorId: '999001',
+      conversationId: '0:1:999001:7497125513350530106',
+      source: 'ws',
+      confidence: 'high',
+    },
+    cfg,
+    (uid) => (uid === '999001' ? '小王' : undefined),
+  )
+  assert.equal(friendMeta.title, '抖音私聊 · 小王')
+
+  // 4) 插件顶层 inject 不强制要求 workspaceRegistry/attachments，保证 CI dsh-smoke.mjs 顺利激活
+  assert.equal(pluginInject.includes('workspaceRegistry'), false)
+  assert.equal(pluginInject.includes('attachments'), false)
 }))

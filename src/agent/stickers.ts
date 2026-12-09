@@ -77,11 +77,37 @@ export function readImageSize(buf: Buffer): { width: number; height: number } {
 }
 
 export function isStickerSizeOk(info: { width: number; height: number; bytes: number }): boolean {
-  if (!(info.bytes > 0) || info.bytes > 2 * 1024 * 1024) return false
+  // 抖音收藏动图 GIF 常见 2–5MB，放宽体积上限至 8MB，同时用尺寸/比例继续挡掉普通大图照片
+  if (!(info.bytes > 0) || info.bytes > 8 * 1024 * 1024) return false
   if (!(info.width > 0) || !(info.height > 0)) return true
-  if (info.width > 640 || info.height > 640) return false
+  if (info.width > 800 || info.height > 800) return false
   const ratio = info.width / info.height
-  return ratio >= 0.6 && ratio <= 1.67
+  return ratio >= 0.5 && ratio <= 2.0
+}
+
+const TAG_KEYWORDS: Array<[string, RegExp]> = [
+  ['开心', /开心|哈哈|笑|喜|乐|棒|赞|牛|厉害|好耶|嘻/],
+  ['卖萌', /萌|可爱|贴贴|抱抱|比心|猫|狗|乖|撒娇|呜哇/],
+  ['生气', /生气|气死|怒|火大|滚|揍|敲|刀|烦/],
+  ['委屈', /委屈|哭|呜|泪|难过|惨|心碎|可怜/],
+  ['无语', /无语|汗|裂开|离谱|黑脸|白眼|沉默|麻了|救命/],
+  ['嘲讽', /嘲讽|狗头|滑稽|笑死|就这|确实|懂了/],
+  ['疑惑', /疑惑|问号|啥|啊这|懵|不懂|黑人问号|\?|？/],
+  ['早晚安', /早安|晚安|嗨|你好|哈喽|hi|hello|拜拜|再见|睡/i],
+]
+
+/** 根据表情原名与附带文字推断默认标签，兜底归入「常用」以便自主触发命中 */
+export function inferStickerTags(name?: string, contextText?: string): string[] {
+  const combined = `${name ?? ''} ${contextText ?? ''}`.trim()
+  const tags: string[] = []
+  if (combined) {
+    for (const [tag, re] of TAG_KEYWORDS) {
+      if (re.test(combined) && !tags.includes(tag)) tags.push(tag)
+      if (tags.length >= 3) break
+    }
+  }
+  if (!tags.length) tags.push('常用')
+  return tags
 }
 
 export function matchSticker(items: StickerItem[], query: string): StickerItem | null {
@@ -106,7 +132,11 @@ export function matchSticker(items: StickerItem[], query: string): StickerItem |
       bestScore = score
     }
   }
-  return bestScore >= 1.5 ? best : null
+  if (bestScore >= 1.5 && best) return best
+  // 未直接命中时，从「常用」或无标签的已收藏表情中按最少使用优先兜底，避免自动收藏的表情永远触发不了
+  const fallbackPool = items.filter((i) => !i.tags?.length || i.tags.includes('常用'))
+  if (!fallbackPool.length) return null
+  return [...fallbackPool].sort((a, b) => (a.uses || 0) - (b.uses || 0) || (a.lastUsed || 0) - (b.lastUsed || 0))[0] ?? null
 }
 
 export function pickStickerForReply(items: StickerItem[], replyText: string): StickerItem | null {

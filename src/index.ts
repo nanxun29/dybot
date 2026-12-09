@@ -38,6 +38,8 @@ import { createStickerStore, type StickerStore } from './agent/stickers.ts'
 import type { CapabilityEntry } from './capability/registry.ts'
 
 export const name = 'dsh-aurabot-douyin'
+// 仅声明 7 个核心必需服务以兼容精简宿主（如 CI dsh-smoke.mjs）；
+// workspaceRegistry / attachments / sessionController / speechToText 统一通过 ctx.get() 按需获取。
 export const inject = [
   'agents',
   'agentLoop',
@@ -46,8 +48,6 @@ export const inject = [
   'tools',
   'llm',
   'webServer',
-  'workspaceRegistry',
-  'attachments',
 ]
 
 /** DSH 传给插件的 ctx（只声明用到的部分，便于脱离宿主测试） */
@@ -500,6 +500,14 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
         })
       },
       stickers,
+      resolveContactName: (uid: string) => {
+        try {
+          const row = db.prepare('SELECT note FROM contacts WHERE uid = ?').get(uid) as { note?: string | null } | undefined
+          return (row?.note ?? '').trim() || undefined
+        } catch {
+          return undefined
+        }
+      },
       signal: abort.signal,
       cache: videoCache,
       // 优先走 DSH 原生 speechToText（SenseVoice），未就绪时明确标不可用，不让模型编

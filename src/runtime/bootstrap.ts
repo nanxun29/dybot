@@ -122,6 +122,7 @@ export async function bootstrapChannels(input: BootstrapInput): Promise<Bootstra
         note: agent.reason,
         toolsPassed: agent.lastToolsPassed,
       },
+      backend: isSpiderBackend ? 'spider' : (process.env.DYBO_BROWSER_BACKEND || 'upstream'),
       adminProtected: Boolean(process.env.DYBO_ADMIN_TOKEN),
     })
 

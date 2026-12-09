@@ -15,6 +15,11 @@ on:
         required: false
         type: boolean
         default: true
+      push_spider:
+        description: 'Also build and push DouYin_Spider sidecar image (:spider)'
+        required: false
+        type: boolean
+        default: true
 
 env:
   REGISTRY: ccr.ccs.tencentyun.com
@@ -144,3 +149,56 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=dybot-browser
           cache-to: type=gha,mode=min,scope=dybot-browser
+
+  build-spider:
+    needs: build-app
+    if: github.event_name != 'workflow_dispatch' || inputs.push_spider
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU (amd64 / arm64)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          buildkitd-config-inline: |
+            [registry."ccr.ccs.tencentyun.com"]
+              http = false
+              insecure = false
+
+      - name: Log in to Tencent Cloud CCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.CCC_USERNAME }}
+          password: ${{ secrets.CCC_PASSWORD }}
+
+      - name: Extract Docker metadata (spider sidecar)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=spider,enable={{is_default_branch}}
+            type=sha,prefix=spider-sha-
+            type=semver,pattern=spider-{{version}}
+
+      - name: Build and push spider sidecar image (linux/amd64, linux/arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: ./deploy/spider
+          file: deploy/spider/Dockerfile.spider
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          sbom: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=dybot-spider
+          cache-to: type=gha,mode=min,scope=dybot-spider

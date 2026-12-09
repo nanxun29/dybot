@@ -1289,6 +1289,21 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
         } catch (e) { toast(e.message, 'err') }
       }
 
+      const editSticker = async (st) => {
+        if (typeof window === 'undefined') return
+        const nextTags = window.prompt('编辑表情「' + (st.name || '表情') + '」标签（逗号分隔，如：开心,卖萌,常用）', (st.tags || []).join(','))
+        if (nextTags === null) return
+        try {
+          await api('/stickers', {
+            method: 'PUT',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ md5: st.md5, tags: splitList(nextTags) }),
+          })
+          toast('表情标签已更新', 'ok')
+          load()
+        } catch (e) { toast(e.message, 'err') }
+      }
+
       const renderSpiderAccount = (role, label, info) => {
         const logged = Boolean(info && info.loggedIn)
         return h(
@@ -1488,6 +1503,7 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
                     h('span', null, st.name || '表情'),
                     (st.tags || []).length ? h('span', { className: 'dy-sub' }, ' [' + st.tags.join('/') + ']') : null,
                     h('span', { className: 'dy-sub' }, ' · 用过 ' + (st.uses || 0) + ' 次'),
+                    h('button', { type: 'button', className: 'dy-btn sm', style: { padding: '1px 6px', fontSize: 11 }, onClick: () => editSticker(st) }, '改标签'),
                     h('button', { type: 'button', className: 'dy-btn sm danger', style: { padding: '1px 6px', fontSize: 11 }, onClick: () => delSticker(st.md5) }, '删'),
                   ),
                 ),

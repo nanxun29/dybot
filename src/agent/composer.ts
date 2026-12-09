@@ -13,7 +13,7 @@ import { resolveRule } from '../policy/trigger.ts'
 import { wrapUntrusted } from './context.ts'
 import type { AgentTool } from './tools.ts'
 import { isSilence, stripMarkdown } from './reply.ts'
-import { detectImageMime, type StickerStore } from './stickers.ts'
+import { detectImageMime, inferStickerTags, type StickerStore } from './stickers.ts'
 
 /**
  * 把「一条事件」变成「一次 DSH Agent 回合」（对齐 AuraBot 体验 + 保留抖音双号红线）。
@@ -55,6 +55,8 @@ export interface ComposerDeps {
   tools?: AgentTool[] | ((event: ChannelEvent) => AgentTool[])
   /** 表情包库（可选；启用后自动收藏收到的表情包，并在提示词里告知可用标签） */
   stickers?: StickerStore
+  /** 根据 UID 解析联系人昵称（用于 DSH 侧栏可读标题，避免只显示纯数字 UID） */
+  resolveContactName?: (uid: string) => string | undefined
   signal?: AbortSignal
   cache?: VideoCacheLike
   /** 音频能力：优先接 DSH 原生 speechToText，没有就明确说听不到 */
@@ -130,10 +132,19 @@ export function sessionKeyOf(e: ChannelEvent, cfg: DouyinConfig): string {
 }
 
 /** DSH 侧栏持久会话键与可读标题（方案 A：私信按联系人、群聊按群、评论按作品聚合） */
-export function dshSessionMetaOf(e: ChannelEvent, cfg: DouyinConfig): { key: string; title: string } {
+export function dshSessionMetaOf(
+  e: ChannelEvent,
+  cfg: DouyinConfig,
+  resolveContactName?: (uid: string) => string | undefined,
+): { key: string; title: string } {
   const avatar = cfg.accounts.avatar.uid || 'avatar'
   if (e.type === 'dm.received') {
-    const who = e.actorName || e.actorId || e.conversationId || '私信'
+    const ownerNick =
+      e.actorId && cfg.accounts.owner.uid && e.actorId === cfg.accounts.owner.uid
+        ? cfg.accounts.owner.nickname
+        : undefined
+    const contactNick = e.actorId ? resolveContactName?.(e.actorId) : undefined
+    const who = e.actorName || ownerNick || contactNick || e.actorId || e.conversationId || '私信'
     return {
       key: `douyin:${avatar}:dm:${e.conversationId ?? e.actorId ?? 'unknown'}`,
       title: `抖音私聊 · ${who}`,
@@ -265,7 +276,7 @@ export function createComposer(deps: ComposerDeps) {
       userText += '\n\n## 画面说明\n本次未获取画面（策略未要求或未开启视觉理解），不得声称看过视频，也不要向对方提及"未抽取画面"。'
     }
 
-    const dshMeta = dshSessionMetaOf(event, cfg)
+    const dshMeta = dshSessionMetaOf(event, cfg, deps.resolveContactName)
     const hasStickers = Boolean(deps.stickers && deps.stickers.list().length > 0)
     const result = await deps.agent.run({
       sessionKey: deps.agent.persistentSessions ? dshMeta.key : sessionKeyOf(event, cfg),
@@ -382,14 +393,18 @@ async function observeInboundAttachments(
       // 仅对明确表情包做自动收藏（绝不收藏普通照片）
       if (att.kind === 'emoji' && deps.stickers) {
         try {
-          deps.stickers.collect({
+          const collected = deps.stickers.collect({
             data: buf,
             name: att.label || '表情',
+            tags: inferStickerTags(att.label, event.text),
             from: `douyin:${event.actorId || 'peer'}`,
             stickerMeta: att.stickerMeta,
           })
-        } catch {
-          /* ignore */
+          if (!collected.ok) {
+            deps.onNote?.({ stage: 'sticker', eventId: event.id, reason: `collect_skipped:${collected.reason ?? 'unknown'}` })
+          }
+        } catch (err) {
+          deps.onNote?.({ stage: 'sticker', eventId: event.id, reason: `collect_error:${(err as Error).message}` })
         }
       }
       // GIF / WEBP 动图转首帧 JPEG 喂给视觉模型，确保 DeepSeek Vision 兼容
