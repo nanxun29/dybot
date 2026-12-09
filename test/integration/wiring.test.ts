@@ -9,7 +9,7 @@ import { createMockChannel } from '../../src/channel/mock-adapter.ts'
 import { createCursorStore } from '../../src/store/repos.ts'
 import { openDb } from '../../src/store/db.ts'
 import { AvatarDMWatcher, AvatarGroupWatcher, AvatarNotificationWatcher, OwnerNotificationWatcher } from '../../src/runtime/watchers.ts'
-import { createComposer, sessionKeyOf } from '../../src/agent/composer.ts'
+import { cleanReplyText, createComposer, sessionKeyOf } from '../../src/agent/composer.ts'
 import { createAgentTools, actorOf } from '../../src/agent/tools.ts'
 import type { AgentRunner } from '../../src/agent/dsh-agent.ts'
 import type { ChannelEvent } from '../../src/types.ts'
@@ -216,6 +216,22 @@ test('composer：会话 key 按联系人/群/作品线程隔离', () => {
     sessionKeyOf(dmEvent({ type: 'comment.created', workId: 'w1', threadId: 't1' }), cfg),
     'douyin:2002:comment:w1:t1',
   )
+})
+
+test('composer：cleanReplyText 剥离思考标签、分析前缀、引用符与括号元说明，不破坏正常回复', () => {
+  const leaked = [
+    '南浔直接在评论里 @ 了我，但内容只有一串[黑脸]，简单回一句就好。',
+    '',
+    '回帖：',
+    '',
+    '> 喊我干嘛呀[举手]光刷黑脸我可猜不出你想说啥[笑哭]',
+    '',
+    '（说明：这条作品我只拿到了标题等元信息，没有抽取画面。）',
+  ].join('\n')
+  assert.equal(cleanReplyText(leaked), '喊我干嘛呀[举手]光刷黑脸我可猜不出你想说啥[笑哭]')
+
+  assert.equal(cleanReplyText('<think>先想想怎么回复</think>\n“哈哈收到啦”'), '哈哈收到啦')
+  assert.equal(cleanReplyText('好的，晚点聊～'), '好的，晚点聊～')
 })
 
 // ---------- 工具权限 ----------
