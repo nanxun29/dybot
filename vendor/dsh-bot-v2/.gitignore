@@ -1,0 +1,19 @@
+# Dependencies and generated caches
+**/node_modules/
+/graft/
+**/.pytest_cache/
+**/__pycache__/
+**/.expert-bus/
+**/.expert-taskboards/
+
+# Local credentials, runtime data, and user media
+**/config.json
+**/.env
+**/.env.local
+**/.env.*.local
+**/state/
+**/audio/
+*.log
+*.bak
+*.bak-*
+*.tmp-*

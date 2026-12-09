@@ -20,6 +20,8 @@ import { createDouyinApi, DouyinApiError, type CommentDto, type DouyinApi } from
 export interface PageOps {
   eval(expr: string): Promise<unknown>
   type(text: string): Promise<void>
+  click?(x: number, y: number): Promise<void>
+  pressEnter?(): Promise<void>
   navigate(url: string): Promise<void>
   currentUrl(): Promise<string>
 }
@@ -43,12 +45,46 @@ export function createPageOps(client: CdpClient): PageOps {
       }
       return v
     },
+    async pressEnter() {
+      await client.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13, text: '\r', unmodifiedText: '\r' })
+      await client.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 })
+    },
+    async click(x, y) {
+      for (const type of ['mousePressed', 'mouseReleased']) {
+        await client.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 })
+      }
+      await client.send('Runtime.evaluate', {
+        expression: 'new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))',
+        awaitPromise: true, returnByValue: true,
+      })
+    },
     async type(text) {
       // 用 CDP 原生输入，而不是 dispatchEvent 伪造事件（后者很多前端框架不认）
       await client.send('Input.insertText', { text })
+      await client.send('Runtime.evaluate', { expression: 'new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))', awaitPromise: true, returnByValue: true })
     },
     async navigate(url) {
-      await client.send('Page.navigate', { url })
+      const current = await client.send<{ result?: { value?: string } }>('Runtime.evaluate', {
+        expression: 'location.href', returnByValue: true,
+      })
+      if (current.result?.value === url) return
+      await client.send('Page.enable')
+      let timer: ReturnType<typeof setTimeout> | undefined
+      let off = () => {}
+      const loaded = new Promise<boolean>((resolve) => {
+        off = client.on((event) => {
+          if (event.method === 'Page.loadEventFired') resolve(true)
+        })
+        timer = setTimeout(() => resolve(false), 15_000)
+      })
+      try {
+        const result = await client.send<{ errorText?: string }>('Page.navigate', { url })
+        if (result.errorText) throw new NotSupportedError(`页面导航失败：${result.errorText}`)
+        if (!await loaded) throw new NotSupportedError('页面加载超时')
+      } finally {
+        off()
+        clearTimeout(timer)
+      }
     },
     async currentUrl() {
       const res = (await client.send('Runtime.evaluate', {
@@ -115,7 +151,24 @@ export function createBrowserChannel(opts: BrowserChannelOptions): BrowserChanne
   const ensureWorkOpen = async (workId?: string) => {
     if (!workId) return
     const url = await page.currentUrl()
-    if (!url.includes(workId)) await page.navigate(`https://www.douyin.com/video/${workId}`)
+    if (!url.includes(workId)) {
+      await page.navigate(`https://www.douyin.com/video/${workId}`)
+      if (page.click) {
+        // 兼容 /video/<id> 自动跳转 /note/<id> 以及评论区异步渲染
+        for (let attempt = 0; attempt < 25; attempt++) {
+          try {
+            const cur = await page.currentUrl()
+            if (cur.includes(workId)) {
+              const ready = await call(`(() => JSON.stringify({ ok: true, ready: Boolean(document.querySelector('[data-e2e="comment-item"], #comment-input-container')) }))()`)
+              if (ready.ready === true) break
+            }
+          } catch {
+            // 重定向瞬间上下文切换，稍等继续
+          }
+          await new Promise((resolve) => setTimeout(resolve, 250))
+        }
+      }
+    }
   }
 
   const channel: BrowserChannel = {
@@ -166,36 +219,22 @@ export function createBrowserChannel(opts: BrowserChannelOptions): BrowserChanne
           await ensureWorkOpen(target.workId)
           const url = await page.currentUrl()
           if (!url.includes(target.workId)) return { ok: false, reason: 'work_not_open' }
-          // 目标评论必须当前可见，避免回错楼
-          const snapshot = await call(`(() => {
-            const id = ${JSON.stringify(target.commentId)};
-            const el = document.querySelector('[data-comment-id="' + id + '"]');
-            return JSON.stringify({ ok: true, visible: Boolean(el) });
-          })()`)
+          // 目标评论必须当前可见（支持新版 React Fiber commentInfo.cid 与旧 data-comment-id），避免回错楼
+          const snapshot = await call(SCRIPTS.findCommentByIdScript(target.commentId))
           if (snapshot.visible !== true) return { ok: false, reason: 'comment_not_visible' }
           return { ok: true, reason: 'ok' }
         }
 
         if (target.kind === 'dm') {
           await page.navigate('https://www.douyin.com/chat')
-          const state = await call(`(() => {
-            const want = ${JSON.stringify(target.conversationId)};
-            const rows = [...document.querySelectorAll('[data-e2e="conversation-item"]')];
-            const hit = rows.find((n) => (n.getAttribute('data-conversation-id') || n.getAttribute('data-id')) === want);
-            return JSON.stringify({ ok: true, hit: Boolean(hit), rows: rows.length });
-          })()`)
+          const state = await call(SCRIPTS.findConversationScript(target.conversationId))
           if (state.hit !== true) return { ok: false, reason: 'conversation_not_found' }
           return { ok: true, reason: 'ok' }
         }
 
         if (target.kind === 'group') {
           await page.navigate('https://www.douyin.com/chat')
-          const state = await call(`(() => {
-            const want = ${JSON.stringify(target.groupId)};
-            const hit = [...document.querySelectorAll('[data-e2e="conversation-item"]')]
-              .find((n) => (n.getAttribute('data-conversation-id') || n.getAttribute('data-id')) === want);
-            return JSON.stringify({ ok: true, hit: Boolean(hit) });
-          })()`)
+          const state = await call(SCRIPTS.findConversationScript(target.groupId))
           if (state.hit !== true) return { ok: false, reason: 'group_not_found' }
           return { ok: true, reason: 'ok' }
         }
@@ -207,7 +246,11 @@ export function createBrowserChannel(opts: BrowserChannelOptions): BrowserChanne
 
     async listConversations({ limit = 20 } = {}): Promise<ConversationRow[]> {
       await page.navigate('https://www.douyin.com/chat')
-      const res = await call(SCRIPTS.readChatRowsScript(limit))
+      let res = await call(SCRIPTS.readChatRowsScript(limit))
+      for (let attempt = 0; res.reason === 'conversations_loading' && attempt < 50; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 200))
+        res = await call(SCRIPTS.readChatRowsScript(limit))
+      }
       if (res.ok !== true) {
         throw new NotSupportedError(`读取会话列表失败：${String(res.reason ?? 'unknown')}`)
       }
@@ -225,16 +268,36 @@ export function createBrowserChannel(opts: BrowserChannelOptions): BrowserChanne
       await page.navigate('https://www.douyin.com/chat')
       const res = await call(SCRIPTS.openConversationScript(conversationId))
       if (res.ok !== true) throw new NotSupportedError(`切换会话失败：${String(res.reason ?? 'unknown')}`)
+      const point = res.clickPoint as { x?: number; y?: number } | undefined
+      if (point) {
+        if (!page.click || !Number.isFinite(point.x) || !Number.isFinite(point.y)) {
+          throw new NotSupportedError('会话需要真实鼠标输入，但页面操作器不可用')
+        }
+        await page.click(point.x!, point.y!)
+      }
       // 切完再核一次，防止点错行
-      const cur = await call(SCRIPTS.readCurrentChatScript())
-      if (cur.conversationId && cur.conversationId !== conversationId) {
+      let cur = await call(SCRIPTS.readCurrentChatScript())
+      if (point && cur.conversationId !== conversationId) {
+        // 当前站点行处理器绑定 onMouseDown；虚拟显示器下原生点击未触发时走同一 DOM 事件。
+        await call(SCRIPTS.openConversationScript(conversationId, true))
+      }
+      for (let attempt = 0; point && cur.conversationId !== conversationId && attempt < 25; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 200))
+        cur = await call(SCRIPTS.readCurrentChatScript())
+      }
+      if (cur.conversationId !== conversationId) {
         throw new NotSupportedError(`切换后会话不一致：want=${conversationId} got=${String(cur.conversationId)}`)
       }
     },
 
     async readMessages({ conversationId, limit = 30 }): Promise<ChatMessage[]> {
       await this.openConversation(conversationId)
-      const res = await call(SCRIPTS.readMessagesScript(limit))
+      let res = await call(SCRIPTS.readMessagesScript(limit))
+      // React 先切换当前会话，再异步挂载消息气泡；空结果短暂重试。
+      for (let attempt = 0; page.click && res.ok === true && res.count === 0 && attempt < 10; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 200))
+        res = await call(SCRIPTS.readMessagesScript(limit))
+      }
       if (res.ok !== true) throw new NotSupportedError(`读取消息失败：${String(res.reason ?? 'unknown')}`)
       return ((res.items as Array<Record<string, unknown>> | undefined) ?? []).map((it) => ({
         seq: it.seq ? String(it.seq) : undefined,
@@ -285,6 +348,9 @@ export function createBrowserChannel(opts: BrowserChannelOptions): BrowserChanne
           authorName: it.authorName ? String(it.authorName) : undefined,
           text: String(it.text ?? ''),
           replyCount: it.replyCountText ? Number(it.replyCountText) : undefined,
+          repliedAuthorIds:
+            Array.isArray(it.repliedAuthorIds) && it.repliedAuthorIds.length ? (it.repliedAuthorIds as string[]) : undefined,
+          mentionIds: Array.isArray(it.mentionIds) && it.mentionIds.length ? (it.mentionIds as string[]) : undefined,
         }))
         return { workId, items: nodes, hasMore: nodes.length >= limit }
       }
@@ -336,6 +402,46 @@ export function createBrowserChannel(opts: BrowserChannelOptions): BrowserChanne
           isImages: res.isImages === true,
         }
       }
+    },
+
+    async listUserWorks({ secUid, limit = 20 } = {}): Promise<WorkMeta[]> {
+      if (apiAllowed) {
+        try {
+          const targetSecUid = secUid || (await api.selfProfile()).secUid
+          if (targetSecUid) {
+            const posts = await api.userPosts({ secUid: targetSecUid, count: limit })
+            if (posts.length) {
+              return posts.map((d) => ({
+                workId: d.awemeId,
+                title: d.desc || undefined,
+                authorId: d.authorUid || undefined,
+                authorName: d.authorName,
+                durationSeconds: d.durationMs ? Math.round(d.durationMs / 1000) : undefined,
+                isImages: d.isImages,
+              }))
+            }
+          }
+        } catch {
+          // 降级到页面 DOM 读取
+        }
+      }
+      const targetUrl = secUid
+        ? `https://www.douyin.com/user/${encodeURIComponent(secUid)}`
+        : 'https://www.douyin.com/user/self'
+      await page.navigate(targetUrl)
+      let res = await call(SCRIPTS.readUserWorksScript(limit))
+      for (let attempt = 0; res.reason === 'works_loading' && attempt < 40; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 250))
+        res = await call(SCRIPTS.readUserWorksScript(limit))
+      }
+      if (res.ok !== true) return []
+      return ((res.items as Array<Record<string, unknown>> | undefined) ?? [])
+        .map((it) => ({
+          workId: String(it.workId ?? ''),
+          title: it.title ? String(it.title) : undefined,
+          isImages: it.isImages === true,
+        }))
+        .filter((w) => w.workId.length > 0)
     },
 
     async fetchMedia({ workId }): Promise<MediaRef[]> {
@@ -402,11 +508,109 @@ export function createBrowserChannel(opts: BrowserChannelOptions): BrowserChanne
       if (out.target.kind === 'comment') await ensureWorkOpen(out.target.workId)
       else await this.openConversation(out.target.kind === 'dm' ? out.target.conversationId : out.target.groupId)
 
+      // 真实浏览器下的评论定向回复：优先用真实鼠标点击展开抽屉、点击精确 cid 的「回复」、聚焦输入、点击提交，并实时识别二级验证弹窗
+      if (out.target.kind === 'comment' && page.pressEnter) {
+        const useNativeClick = typeof page.click === 'function'
+        const panel = await call(SCRIPTS.ensureCommentPanelOpenScript(!useNativeClick))
+        if (panel.alreadyOpen === false) {
+          const iconPt = panel.clickPoint as { x?: number; y?: number } | undefined
+          if (useNativeClick && iconPt && Number.isFinite(iconPt.x) && Number.isFinite(iconPt.y)) {
+            await page.click!(iconPt.x!, iconPt.y!)
+          }
+          await new Promise((resolve) => setTimeout(resolve, 600))
+        }
+        const prep = await call(SCRIPTS.prepareCommentReplyScript(out.target.commentId, !useNativeClick))
+        if (prep.ok !== true) {
+          return { status: 'failed', code: `E_${String(prep.reason ?? 'REPLY_PREPARE_FAILED').toUpperCase()}`, at: now() }
+        }
+        const pt = prep.clickPoint as { x?: number; y?: number } | undefined
+        if (useNativeClick && pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+          await page.click!(pt.x!, pt.y!)
+          await new Promise((resolve) => setTimeout(resolve, 250))
+        }
+        let focus = await call(SCRIPTS.focusCommentReplyInputScript())
+        for (let attempt = 0; focus.ok !== true && attempt < 12; attempt++) {
+          if (attempt === 3 && useNativeClick && pt && Number.isFinite(pt.x) && Number.isFinite(pt.y)) {
+            await page.click!(pt.x!, pt.y!)
+          }
+          await new Promise((resolve) => setTimeout(resolve, 200))
+          focus = await call(SCRIPTS.focusCommentReplyInputScript())
+        }
+        if (focus.ok !== true) {
+          return { status: 'failed', code: `E_${String(focus.reason ?? 'INPUT_NOT_FOUND').toUpperCase()}`, at: now() }
+        }
+        const boxPt = focus.clickPoint as { x?: number; y?: number } | null | undefined
+        if (useNativeClick && boxPt && Number.isFinite(boxPt.x) && Number.isFinite(boxPt.y)) {
+          await page.click!(boxPt.x!, boxPt.y!)
+          await new Promise((resolve) => setTimeout(resolve, 200))
+        }
+        await page.type(out.content)
+        await new Promise((resolve) => setTimeout(resolve, 700))
+        const submit = await call(SCRIPTS.submitCommentReplyScript(!useNativeClick))
+        if (submit.ok !== true) {
+          return { status: 'failed', code: `E_${String(submit.reason ?? 'SUBMIT_NOT_FOUND').toUpperCase()}`, at: now() }
+        }
+        const submitPt = submit.clickPoint as { x?: number; y?: number } | null | undefined
+        if (useNativeClick) {
+          if (submitPt && Number.isFinite(submitPt.x) && Number.isFinite(submitPt.y)) {
+            await page.click!(submitPt.x!, submitPt.y!)
+          } else {
+            await call(SCRIPTS.submitCommentReplyScript(true))
+          }
+        }
+        const prevCids = Array.isArray(prep.previousCids) ? (prep.previousCids as string[]) : []
+        const uid = String(prep.uid ?? '')
+        for (let attempt = 0; attempt < 25; attempt++) {
+          const verified = await call(SCRIPTS.verifyCommentSentScript(out.content, prevCids, uid))
+          if (verified.verified === true) {
+            return { status: 'confirmed', messageId: String(verified.commentId), at: now() }
+          }
+          if (attempt >= 2) {
+            const challenge = await call(SCRIPTS.detectChallengeScript())
+            if (challenge.blocked === true) {
+              return { status: 'failed', code: 'E_CHALLENGE_REQUIRED', at: now() }
+            }
+          }
+          await new Promise((resolve) => setTimeout(resolve, 300))
+        }
+        return { status: 'uncertain', code: 'E_VERIFY_FAILED', at: now() }
+      }
+
+      if (kind === 'chat' && page.pressEnter) {
+        for (let attempt = 0; attempt < 25; attempt++) {
+          const ready = await call(SCRIPTS.prepareChatSendScript())
+          if (ready.ok === true) break
+          if (attempt === 24) return { status: 'failed', code: 'E_CHAT_NOT_READY', at: now() }
+          await new Promise(resolve => setTimeout(resolve, 200))
+        }
+      }
       const focus = await call(SCRIPTS.focusInputScript(kind))
       if (focus.ok !== true) {
         return { status: 'failed', code: `E_${String(focus.reason ?? 'INPUT_NOT_FOUND').toUpperCase()}`, at: now() }
       }
 
+      if (kind === 'chat' && page.pressEnter) {
+        const expectedId = out.target.kind === 'dm' ? out.target.conversationId : out.target.kind === 'group' ? out.target.groupId : ''
+        const before = await call(SCRIPTS.prepareChatSendScript())
+        if (before.ok !== true || before.conversationId !== expectedId || !before.uid) {
+          return { status: 'failed', code: 'E_CHAT_NOT_READY', at: now() }
+        }
+        await page.type(out.content)
+        const current = await call(SCRIPTS.readCurrentChatScript())
+        if (current.conversationId !== expectedId || current.renderedConversationId !== expectedId) return { status: 'failed', code: 'E_TARGET_CHANGED', at: now() }
+        // Enter 只触发一次。后续只查询新消息，不因回执超时重发。
+        const submit = await call(SCRIPTS.submitChatScript())
+        if (submit.ok !== true) {
+          if (submit.reason !== 'submit_not_found') return { status: 'failed', code: 'E_SUBMIT_FAILED', at: now() }
+          await page.pressEnter()
+        }
+        for (let attempt = 0; attempt < 30; attempt++) {
+          const verified = await call(SCRIPTS.verifyChatSendScript(out.content, before.ids as string[], String(before.uid), expectedId))
+          if (verified.verified === true) return { status: 'confirmed', messageId: String(verified.messageId), at: now() }
+          await new Promise((resolve) => setTimeout(resolve, 200))
+        }
+        return { status: 'uncertain', code: 'E_VERIFY_FAILED', at: now() }
+      }
       await page.type(out.content)
       let submit = await call(SCRIPTS.submitAndVerifyScript(kind, out.content))
       if (submit.ok !== true && submit.reason === 'submit_not_found') {
@@ -437,5 +641,18 @@ export function createBrowserChannel(opts: BrowserChannelOptions): BrowserChanne
     },
   }
 
-  return channel
+  // 一个账号一个页面：发送与感知器的完整页面操作共用队列。
+  // 方法内部 this 指向原对象，嵌套调用不会再次排队而死锁。
+  let tail: Promise<unknown> = Promise.resolve()
+  return new Proxy(channel, {
+    get(target, key, receiver) {
+      const value = Reflect.get(target, key, receiver)
+      if (typeof value !== 'function' || key === 'subscribe' || key === 'push') return value
+      return (...args: unknown[]) => {
+        const task = tail.then(() => value.apply(target, args))
+        tail = task.catch(() => undefined)
+        return task
+      }
+    },
+  })
 }

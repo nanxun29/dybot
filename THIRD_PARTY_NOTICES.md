@@ -1,3 +1,15 @@
+# 2026-12-09 完整上游迁移更新
+
+用户要求抖音底层尽量完整迁移。当前快照、提交和逐文件校验见 [vendor/README.md](vendor/README.md) 与 [vendor/upstreams.lock.json](vendor/upstreams.lock.json)。全部 1007 个 Git 跟踪文件保留；适配只在 src/channel/upstream 中。
+
+- muxicangxin/dsh-douyin @ 356427f6d475f30af5590ec636fb137e30fe6ecb：完整桥、runtime、队列、watcher 和工具实现。package.json 声明 MIT，该快照无独立 LICENSE 文件，未自行补造许可。
+- LockyBee/dsh-douyin-agent @ 9c49833078f4b4d18b9211ef86d024e7f2e15739：完整仓库及其 LICENSE、媒体/分镜子依赖的来源和第三方声明。
+- WangJiu-czy/dsh-bot-v2 @ 3dbe5496aa54c6cb515d5b588d5451b6a4af0510：完整工作区；各子目录原许可分别保留，dsh-aurabot/LICENSE 是 MIT，不能用根目录是否有 LICENSE 代替子项目核对。
+
+本项目自身的 MIT 声明不替换上游及其子依赖的原始声明。下方是迁移前历史记录，“仅作行为规格”不再描述当前接入方式，douyin-im 也未作为运行依赖启用。
+
+---
+
 # 第三方声明
 
 本项目采用 MIT。下列项目被**阅读、参考或（部分）复用**，按仓库与 commit 记录。

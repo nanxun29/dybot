@@ -7,6 +7,7 @@
 set -eu
 
 PROFILE_DIR="${PROFILE_DIR:-/profile}"
+START_URL="${START_URL:-https://www.douyin.com/}"
 CHROME_BIN="$(command -v chromium || command -v chromium-browser || command -v google-chrome || command -v chrome)"
 
 if [ -z "${CHROME_BIN:-}" ]; then
@@ -28,8 +29,10 @@ if command -v pkill >/dev/null 2>&1; then
   pkill -f "user-data-dir=$PROFILE_DIR" 2>/dev/null || true
 fi
 
+# Dedicated non-root Docker process; isolation is provided by the container.
 exec "$CHROME_BIN" \
   --user-data-dir="$PROFILE_DIR" \
+  --no-sandbox \
   --remote-debugging-port=9223 \
   --remote-debugging-address=127.0.0.1 \
   --no-first-run \
@@ -38,4 +41,4 @@ exec "$CHROME_BIN" \
   --disable-features=Translate,MediaRouter \
   --window-size=1440,900 \
   --start-maximized \
-  about:blank
+  "$START_URL"

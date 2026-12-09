@@ -2,6 +2,8 @@
  * 极简 CDP 客户端：只用 Node 内置 WebSocket，不引入 puppeteer/playwright。
  * 只做三件事：连上某个已打开的 target、发命令、收事件。
  */
+import { lookup } from 'node:dns/promises'
+
 export interface CdpMessage {
   id?: number
   method?: string
@@ -60,13 +62,22 @@ export class CdpClient {
     return this.closed
   }
 
-  /** 连接 http://host:port 上第一个 page target；没有就新建一个 */
-  static async connect(endpoint: string, timeoutMs = 10_000): Promise<{ client: CdpClient; target: CdpTarget }> {
-    const base = endpoint.replace(/\/+$/, '')
-    const target = await pickPageTarget(base, timeoutMs)
-    const ws = new WebSocket(target.webSocketDebuggerUrl)
+  /** 连接 http://host:port 上匹配的 page target；没有就新建一个 */
+  static async connect(
+    endpoint: string,
+    options: number | { timeoutMs?: number; targetUrlIncludes?: string } = 10_000,
+  ): Promise<{ client: CdpClient; target: CdpTarget }> {
+    const timeoutMs = typeof options === 'number' ? options : (options.timeoutMs ?? 10_000)
+    const targetUrlIncludes = typeof options === 'number' ? undefined : options.targetUrlIncludes
+    const base = await resolveEndpoint(endpoint)
+    const target = await pickPageTarget(base, timeoutMs, targetUrlIncludes)
+    const wsUrl = rewriteWsUrl(target.webSocketDebuggerUrl, base)
+    const ws = new WebSocket(wsUrl)
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new CdpError('E_CDP_TIMEOUT', 'CDP WebSocket 连接超时')), timeoutMs)
+      const timer = setTimeout(() => {
+        try { ws.close() } catch { /* may still be connecting */ }
+        reject(new CdpError('E_CDP_TIMEOUT', 'CDP WebSocket 连接超时'))
+      }, timeoutMs)
       ws.addEventListener('open', () => {
         clearTimeout(timer)
         resolve()
@@ -99,6 +110,12 @@ export class CdpClient {
 
   close(): void {
     this.closed = true
+    for (const p of this.pending.values()) {
+      clearTimeout(p.timer)
+      p.reject(new CdpError('E_CDP_CLOSED', 'CDP 连接已关闭'))
+    }
+    this.pending.clear()
+    this.listeners.clear()
     try {
       this.ws.close()
     } catch {
@@ -137,10 +154,66 @@ export class CdpClient {
 
 type Timer = ReturnType<typeof setTimeout>
 
-async function pickPageTarget(endpoint: string, timeoutMs: number): Promise<CdpTarget> {
+/**
+ * 把 CDP endpoint 解析为「用 IP 访问」的形式。
+ *
+ * Chrome 的 CDP HTTP 端点（/json/version、/json/list 等）会拒绝 Host header
+ * 不是 IP 或 localhost 的请求（DNS rebinding 防护，Chrome 66 起）。在容器网络里
+ * 常以 `http://browser-owner:9222` 这种服务名访问，Node fetch 会带上
+ * `Host: browser-owner:9222`，从而被 Chrome 返回 500。
+ *
+ * 这里把 hostname 预解析成 IPv4 地址再发请求，绕开该限制；同时对已经是 IP /
+ * localhost 的 endpoint 原样放行。
+ */
+async function resolveEndpoint(endpoint: string): Promise<string> {
+  const base = endpoint.replace(/\/+$/, '')
+  let url: URL
+  try {
+    url = new URL(base)
+  } catch {
+    return base // 非法 URL 交给下游报错
+  }
+  const host = url.hostname
+  // 已经是 IPv4 / IPv6 / localhost 的无需解析
+  if (host === 'localhost' || host === '::1' || /^\d+\.\d+\.\d+\.\d+$/.test(host) || host.includes(':')) {
+    return base
+  }
+  try {
+    const { address } = await lookup(host, { family: 4 })
+    url.hostname = address
+    return url.toString().replace(/\/$/, '')
+  } catch {
+    return base // 解析失败则原样返回，交由下游报连接错误
+  }
+}
+
+/**
+ * Chrome 返回的 webSocketDebuggerUrl 使用它自己监听的地址（通常是 127.0.0.1）。
+ * 在容器网络里，客户端拿到的 127.0.0.1 指向自己而非浏览器，必须替换成 endpoint 的实际 host。
+ */
+function rewriteWsUrl(wsUrl: string, resolvedEndpoint: string): string {
+  try {
+    const target = new URL(wsUrl)
+    const base = new URL(resolvedEndpoint)
+    // 只有当 ws URL 是回环地址时才改写，避免误改真实公网地址
+    if (target.hostname === '127.0.0.1' || target.hostname === 'localhost' || target.hostname === '::1') {
+      target.hostname = base.hostname
+      target.port = base.port || target.port
+    }
+    return target.toString()
+  } catch {
+    return wsUrl
+  }
+}
+
+async function pickPageTarget(endpoint: string, timeoutMs: number, targetUrlIncludes?: string): Promise<CdpTarget> {
   const list = (await httpJson(`${endpoint}/json/list`, timeoutMs)) as CdpTarget[]
-  const page = list.find((t) => t.type === 'page' && t.webSocketDebuggerUrl)
-  if (page) return page
+  const pages = list.filter((t) => t.type === 'page' && t.webSocketDebuggerUrl)
+  if (targetUrlIncludes) {
+    const matched = pages.find((t) => t.url.includes(targetUrlIncludes))
+    if (matched) return matched
+  }
+  if (pages[0]) return pages[0]
   // 没有页面就开一个空白页
   const created = (await httpJson(`${endpoint}/json/new?about:blank`, timeoutMs, 'PUT')) as CdpTarget
   if (!created?.webSocketDebuggerUrl) throw new CdpError('E_NO_TARGET', 'CDP 端点没有可用的 page target')
@@ -154,8 +227,11 @@ async function httpJson(url: string, timeoutMs: number, method = 'GET'): Promise
 }
 
 export async function cdpVersion(endpoint: string, timeoutMs = 5000): Promise<{ Browser?: string; webSocketDebuggerUrl?: string }> {
-  return (await httpJson(`${endpoint.replace(/\/+$/, '')}/json/version`, timeoutMs)) as {
+  const base = await resolveEndpoint(endpoint)
+  return (await httpJson(`${base}/json/version`, timeoutMs)) as {
     Browser?: string
     webSocketDebuggerUrl?: string
   }
 }
+
+export { resolveEndpoint as resolveCdpEndpoint, rewriteWsUrl as rewriteCdpWebSocketUrl }

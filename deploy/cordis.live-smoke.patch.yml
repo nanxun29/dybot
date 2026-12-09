@@ -1,0 +1,3 @@
+- insert:
+    - id: dybot-live-smoke
+      name: file:///work/probes/dsh-live-smoke.mjs

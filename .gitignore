@@ -11,3 +11,6 @@ data/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+
+# 部署密钥（含真实 API key，勿提交）
+deploy/.env

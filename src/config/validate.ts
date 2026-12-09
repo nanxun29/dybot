@@ -22,6 +22,7 @@ const DEPLOY_MODES = new Set(['headless', 'xvfb', 'remote-cdp'])
 const ASR_PROVIDERS = new Set(['local_whisper', 'dsh', 'cloud', 'none'])
 const CW_TRIGGERS = new Set(['mention_only', 'owner_requested', 'question_only', 'selected', 'all'])
 const CW_SCOPES = new Set(['all', 'latest', 'ids', 'window'])
+const LIST_MODES = new Set(['auto', 'all', 'whitelist', 'blacklist'])
 
 const NUMERIC_UID = /^\d{1,40}$/
 
@@ -63,6 +64,12 @@ export function validateConfig(input: DouyinConfig): ValidationResult {
   ]
   for (const [path, value] of featureChecks) {
     if (!FEATURE_MODES.has(value)) err(path, `非法模式 ${value}`)
+  }
+  if (config.features.privateMessage.listMode && !LIST_MODES.has(config.features.privateMessage.listMode)) {
+    err('features.privateMessage.listMode', `非法名单模式 ${config.features.privateMessage.listMode}`)
+  }
+  if (config.features.group.listMode && !LIST_MODES.has(config.features.group.listMode)) {
+    err('features.group.listMode', `非法名单模式 ${config.features.group.listMode}`)
   }
   if (!MEDIA_STRATEGIES.has(config.media.strategy)) err('media.strategy', `非法值 ${config.media.strategy}`)
 

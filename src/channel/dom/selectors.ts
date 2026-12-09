@@ -20,6 +20,10 @@ export const SELECTORS = {
     '[id^="captcha"]',
     'iframe[src*="verify"]',
     'iframe[src*="captcha"]',
+    '[class*="verify_sms"]',
+    '[class*="second_verification"]',
+    '[id^="login-full-panel"]',
+    '[class*="login-full-panel"]',
   ],
   // dsh-douyin/bridge/cdp-bridge.js 原始写法，一字不差
   commentItem: [
@@ -69,6 +73,7 @@ export const SELECTORS = {
     'div[contenteditable="true"]',
   ],
   chatSend: [
+    '.e2e-send-msg-btn',
     '[data-e2e="chat-send"]',
     '[class*="chat"] button[class*="send"]',
   ],
@@ -79,6 +84,7 @@ export const SELECTORS = {
   ],
   // 会话内消息气泡（data-e2e 来自 dsh-douyin 的聊天页写法；无则退化到 class）
   chatMessage: [
+    '[data-message-server-id]',
     '[data-e2e="chat-message"]',
     '[class*="message-item"]',
     '[class*="msg-item"]',
@@ -110,7 +116,8 @@ export function selectorFor(key: keyof typeof SELECTORS): string {
 /** 需要按文本兜底的关键词（脚本里遍历元素 innerText 匹配，不塞进 CSS） */
 export const TEXT_MATCH: Partial<Record<keyof typeof SELECTORS, string[]>> = {
   commentSubmit: ['发送', '发布'],
-  chatSend: ['发送'],
+  chatSend: [
+    '.e2e-send-msg-btn','发送'],
   loginMarkers: ['登录', '扫码登录'],
 }
 

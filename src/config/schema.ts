@@ -3,6 +3,7 @@ import type { AccountRole, RunMode } from '../types.ts'
 export const SCHEMA_VERSION = 2
 
 export type FeatureMode = RunMode | 'inherit'
+export type ListAccessMode = 'auto' | 'all' | 'whitelist' | 'blacklist'
 
 export interface AccountConfig {
   uid: string
@@ -23,11 +24,19 @@ export interface Limits {
   maxSendsPerDay: number
   minIntervalMs: number
   maxConcurrentSessions: number
+  /** 明确失败任务的最大自动重试次数（0 = 关闭自动重试；uncertain 永不自动重试） */
+  maxTaskRetries?: number
+  /** 失败重试初始退避（毫秒，默认 30000） */
+  retryBaseMs?: number
+  /** 失败重试最大退避上限（毫秒，默认 600000） */
+  retryMaxMs?: number
 }
 
 export interface PrivateMessageFeature {
   enabled: boolean
   mode: FeatureMode
+  /** 显式名单策略：all=全部允许，whitelist=仅白名单，blacklist=仅黑名单不可用，auto=兼容旧逻辑 */
+  listMode?: ListAccessMode
   allowStrangers: boolean
   allowOwner: boolean
   whitelist: string[]
@@ -42,6 +51,8 @@ export interface PrivateMessageFeature {
 export interface GroupFeature {
   enabled: boolean
   mode: FeatureMode
+  /** 显式名单策略：all=全部允许，whitelist=仅白名单，blacklist=仅黑名单不可用，auto=兼容旧逻辑 */
+  listMode?: ListAccessMode
   mentionOnly: boolean
   whitelist: string[]
   blacklist: string[]
@@ -172,6 +183,8 @@ export interface CreatorWatchFeature {
   workIds: string[]
   workWhitelist: string[]
   workBlacklist: string[]
+  /** 完全屏蔽主账号本人发的评论（含主账号显式 @ 机器人的评论） */
+  blockOwnerComments?: boolean
   skipOwnerReplied: boolean
   skipAvatarReplied: boolean
   requireVideoUnderstanding: boolean
@@ -242,6 +255,8 @@ export interface PolicyConfig {
   protectPrivateMemory: boolean
   rateLimitEnabled: boolean
   untrustedContentPolicy: 'wrap' | 'strip'
+  /** 允许主人在私信聊天中直接生成/修改分身人格（绝不对陌生人/群聊/评论开放） */
+  allowOwnerChatPersona?: boolean
 }
 
 export interface DouyinConfig {

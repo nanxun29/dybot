@@ -1,5 +1,7 @@
 # 能力矩阵 v0.2（依据 [decisions.md](./decisions.md) 更新）
 
+> **2026-12-09 闭环更新**：完整上游底层私信收发闭环（`dmList`/`dmRead`/`dmSend` 测试006）、**V11 测试群 `7717004447167070757` 群 `@` 接收→生成→审批发送→回读全闭环**、**V13 DSH 多模态视觉（`attachments.saveImage` + `deepseek-flash`）**、**V14 评论 React Fiber `commentInfo` 读取、三层范围锁与正式定向楼中楼回复（`cid=7717098086065521471` confirmed）**、**DSH 侧边栏原生 `slots` 嵌入管理面板（Peer 免密 + 外部 `DYBO_ADMIN_TOKEN` 混合鉴权 + 全套 6 项可视化开关与聊天生成记忆/主人改人格）**及 Linux 三容器部署均已通过真实环境验证；本项目 **231/231** 与主上游 **310/310** 回归通过。剩余待办为 V9 新版通知浮层适配（可选）与 24h/72h 长跑观察，详见 [readiness.md](./readiness.md) 与 [probes.md](./probes.md)。
+
 > 状态词只有六种（与 [probes.md](./probes.md) 一致）：
 > **已实现**（代码在仓库）· **Mock 验证**（单测跑通）· **真实环境验证**（真浏览器/真容器跑通）·
 > **部分支持**（可行但有硬限制，必须写进 UI）· **尚未验证**（没跑过）· **不支持**（无合规路径或本期不做）。
@@ -62,12 +64,12 @@
 
 | 能力 | 状态 | 证据 / 限制 | 做法 | 期 |
 |---|---|---|---|---|
-| 群结构探针 | **工具已就绪，待真机** | `readChatRowsScript` + `probes/page-shape.ts --preset groups`；结构未验证 | 先实测再定映射 | P2 |
-| 群聊监听 | **已实现（轮询+游标）+ Mock 验证** | 五个 watcher 已接入总线；真实群结构仍未验（V11） | `src/runtime/watchers.ts` | P2 ✅ |
-| 独立群 Session | full | 设计项 | `dy:{avatar}:group:{gid}` | P1 |
-| 群成员身份识别 | partial | 需群成员列表接口/DOM | 缓存成员表 + 角色 | P5 |
-| 群上下文（最近 N 条） | full | 同私信读接口 | 读 + 截断 | P5 |
-| 群 @ / 引用触发 | unverified (V11) | @ 判定同 `richTextInfos` 解析（`dsh-bot-v2/im-adapter.js`） | mentions 含 avatarUid | P5 |
+| 群结构探针 | **真实环境验证** | `readChatRowsScript` + `readGroupMembersScript` + `probes/page-shape.ts --preset groups` 已在 Owner/Avatar 实测通过 | `conversationType=2` + 纯数字 `groupId` | P2 ✅ |
+| 群聊监听 | **真实环境验证** | `AvatarGroupWatcher` 在测试群 `7717004447167070757` 实测自动捕获 `group.mention` 并完成审批发送回读 | `src/runtime/watchers.ts` | P2 ✅ |
+| 独立群 Session | **真实环境验证** | `dy:{avatar}:group:{gid}` 已在真机测试群验证 | `dy:7497125513350530106:group:7717004447167070757` | P1 ✅ |
+| 群成员身份识别 | partial | `readGroupMembersScript` 读取 `conversationStore` 成员表；完整成员角色仍需扩展 | 缓存成员表 + 角色 | P5 |
+| 群上下文（最近 N 条） | **真实环境验证** | `listRecentConversationTurns` 按 `groupId` 物理隔离 + `wrapUntrusted` | 读 + 截断 | P5 ✅ |
+| 群 @ / 引用触发 | **真实环境验证** (V11) | `readMessagesScript` 从 React Fiber `mentionedUsers` / `ext['s:mentioned_users']` / `richTextInfos(infoType=1)` 解析 `mentionIds` 与 `quoteSeq` | 测试群实测通过 | P5 ✅ |
 | 群内视频分享理解 | partial | 分享卡片 → workId → 媒体管线 | 复用 P3 | P5 |
 | 群白名单 / 每群配置 | full | 设计项 | 配置覆盖 | P5 |
 | 自主参与讨论 | partial | 需要判断模型 + 频率闸门 | 默认关闭 | P5 |
@@ -93,11 +95,11 @@
 
 | 能力 | 状态 | 限制 | 期 |
 |---|---|---|---|
-| 读评论列表 | **已实现** | 接口 `/aweme/v1/web/comment/list/`（取自 douyin-cli）优先，DOM 兜底 | P2 ✅ |
+| 读评论列表 | **真实环境验证** | 页面 DOM React Fiber `commentInfo` 主路径（实测 `/video/` 与 `/note/` 均有效）；无签名直接 `fetch` 被服务端返回空 | P2 ✅ |
 | 楼中楼 | **已实现** | `/aweme/v1/web/comment/list/reply/`；DOM 展开作为兜底 | P2 ✅ |
-| @ 提及解析 | **已实现（字段来自参考实现）** | `comment.text_extra[].uid/user_id` → `mentionUids`；结构需真机确认 | P2 ✅ |
-| 回复评论 | **已实现** | `comment/publish`（含 celltime/reply_id 字段）→ 返回 cid 即确认；DOM 兜底 | P2 ✅ |
-| 回复后回读验证 | **已实现 + Mock 验证** | `submitAndVerifyScript` 回读正文；`verified=false` → uncertain | P2 ✅ |
+| @ 提及解析 | **真实环境验证** | React Fiber `commentInfo.textExtra[].userId` → `mentionIds` 已在真机作品实测 | P2 ✅ |
+| 回复评论 | **真实环境验证** | `BrowserChannel.send(comment)` 按精确 `cid` 真实鼠标点击展开抽屉→回复→自然节奏输入→提交，在测试作品 `7705836040930126457` 实测 `confirmed`（`cid=7717098086065521471`）；命中验证弹窗时自动识别并返回不可重试 `E_CHALLENGE_REQUIRED` | P2 ✅ |
+| 回复后回读验证 | **真实环境验证** | `verifyCommentSentScript` 校验新服务端 `cid` 已在真机实测命中；未确认返回 `uncertain` 绝不伪造成功 | P2 ✅ |
 | 删除自己评论 | full | 需 confirm，仅 Owner 工具 | P4 |
 | 他人作品下评论 | partial | 技术可行，风险高 | 默认关，`ownerRequestedOnly` |
 
@@ -130,8 +132,8 @@
 | 分镜合图 | full | 同上 `storyboard` | P3 |
 | 指定时间点取帧 | full | `-ss` 精确 seek | P3 |
 | 图片压缩 | full | 长边 ≤1024，单帧 ≤1.5MB | P3 |
-| DSH 多模态输入 | **unverified** (V13) | 需确认 image 内容块形态 | P3 |
-| DeepSeek Flash 视觉 | unverified (V13) | 模型名走配置 | P3 |
+| DSH 多模态输入 | **真实环境验证** (V13) | `attachments.saveImage` 注入图片附件，真机探针 `probes/dsh-vision-smoke.mjs` 通过 | P3 ✅ |
+| DeepSeek Flash 视觉 | **真实环境验证** (V13) | `deepseek-official/deepseek-flash` 准确识别合成测试图颜色与形状 | P3 ✅ |
 | OCR（视觉模型代做） | full | 不引入独立 OCR | P3 |
 | ASR | partial | 走 DSH 语音能力/云端；缺失显式标注 | P3 |
 | 作品理解缓存（三元组） | full | 自建 `video_cache` | P3 |

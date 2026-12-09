@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "LAN Web Access",
+    "description": "Binds the DSH Web UI to all network interfaces on port 49308."
+  }
+}

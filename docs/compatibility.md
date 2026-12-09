@@ -1,4 +1,8 @@
+> **2026-12-09 复用策略更新**：当前按用户要求保留完整上游源树，接入原运行时；下文的“只作行为规格，不复制”已被 D8 取代。先前按根目录认定 dsh-bot-v2 没有许可的结论不完整，dsh-aurabot 子目录保留 MIT LICENSE。详情见 [upstream-migration.md](./upstream-migration.md)，原始声明在 vendor 中逐一保留。
+
 # 兼容性与许可矩阵
+
+> **2026-12-08 本轮更新**：生命周期/恢复/并发隔离修复、198 项回归、真实 FFmpeg 与 DSH keyless 集成结果见 [readiness.md](./readiness.md)。下方保留历史阶段记录；抖音账号与 Linux 长跑仍未验收。
 
 > 目的：把「能不能跑」「能不能抄」「跑在什么机器上」三件事一次说清，避免后期返工。
 > 数据来源：`research/vendor/` 各仓库 `package.json`、`docs/`、`registry.npmjs.org`，2026-12-08。

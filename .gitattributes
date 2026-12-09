@@ -1,0 +1,8 @@
+deploy/start-app.sh text eol=lf
+deploy/Dockerfile.app text eol=lf
+deploy/start-chrome.sh text eol=lf
+deploy/supervisord.conf text eol=lf
+deploy/Dockerfile.browser text eol=lf
+
+# Vendored snapshots are exact upstream Git blobs.
+vendor/** -text

@@ -1,0 +1,5 @@
+# Container-local module URL: no globally installed dybot package is required.
+# Social tools and prompt are installed into each owned Agent scope by the plugin.
+- insert:
+    - id: douyin
+      name: file:///app/src/index.ts

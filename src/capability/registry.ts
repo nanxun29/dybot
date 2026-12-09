@@ -74,8 +74,8 @@ export function computeCapabilities(input: CapabilityInput): CapabilityEntry[] {
     },
     {
       id: 'video.multimodal',
-      support: input.dsh.multimodal ? '已实现' : '不可用',
-      reason: input.dsh.multimodal ? 'DSH 视觉模型可用' : (input.dsh.note ?? '未检测到支持图像输入的模型'),
+      support: input.dsh.multimodal ? '尚未验证' : '不可用',
+      reason: input.dsh.multimodal ? 'Agent 与图像附件入口已接线；模型图像能力仍需实测' : (input.dsh.note ?? '缺少图像附件入口或视觉模型配置'),
       source: 'src/media/content.ts',
     },
     {

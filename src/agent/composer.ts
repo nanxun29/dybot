@@ -31,13 +31,23 @@ export interface VideoCacheLike {
   }): void
 }
 
+export interface RecentTurn {
+  role: 'user' | 'assistant'
+  speaker: string
+  text: string
+  at?: number
+}
+
 export interface ComposerDeps {
   agent: AgentRunner
   /** 该会话的注入文本（人格 + 关系 + 记忆 + 场景规则） */
   buildInjection: (event: ChannelEvent) => string
   /** 读线程 / 看作品用的通道（只用 Avatar，Owner 不参与生成） */
   channel: DouyinChannel
-  tools?: AgentTool[]
+  /** 仅用于 dm/group 拼装同会话近期多轮历史；公开评论绝不调用 */
+  recentHistory?: (event: ChannelEvent, limit: number) => Promise<RecentTurn[]>
+  tools?: AgentTool[] | ((event: ChannelEvent) => AgentTool[])
+  signal?: AbortSignal
   cache?: VideoCacheLike
   /** 音频能力：只有注入了转写函数才会真的给出转写文本 */
   audio?: { runner: Runner; transcribe?: TranscribeFn; dir: string }
@@ -110,6 +120,10 @@ export function createComposer(deps: ComposerDeps) {
 
     let userText = `${describeEvent(event)}\n\n## 对方说的内容\n${wrapUntrusted(`event:${event.source}`, event.text ?? '（无文字）')}`
 
+    if (surface === 'dm' || surface === 'group') {
+      userText += await historySection(deps, event)
+    }
+
     if (surface === 'comment' && event.workId) {
       userText += await threadSection(deps, event)
     }
@@ -156,7 +170,9 @@ export function createComposer(deps: ComposerDeps) {
       systemPrompt: `${injection}\n\n${HARD_RULES}`,
       userText,
       images: images.length ? images : undefined,
-      tools: deps.tools,
+      tools: typeof deps.tools === 'function' ? deps.tools(event) : deps.tools,
+      signal: deps.signal,
+      model: images.length ? cfg.media.visionModel : undefined,
     })
 
     const text = result.text.trim()
@@ -181,6 +197,31 @@ export function createComposer(deps: ComposerDeps) {
     }
 
     return { text, usedFrames, sessionId: result.sessionId, cacheHit }
+  }
+}
+
+const MAX_HISTORY_CHARS = 2400
+
+async function historySection(deps: ComposerDeps, event: ChannelEvent): Promise<string> {
+  if (!deps.recentHistory) return ''
+  try {
+    const turns = await deps.recentHistory(event, 10)
+    if (!turns.length) return ''
+    const lines: string[] = []
+    let chars = 0
+    // 从最新一条往前保留，确保不超过字数上限
+    for (let i = turns.length - 1; i >= 0; i--) {
+      const t = turns[i]
+      const body = t.role === 'assistant' ? t.text : wrapUntrusted('history', t.text)
+      const line = `- ${t.speaker}: ${body}`
+      if (chars + line.length > MAX_HISTORY_CHARS && lines.length > 0) break
+      lines.unshift(line)
+      chars += line.length
+    }
+    return lines.length ? `\n\n## 近期对话上下文（同会话，按时间正序）\n${lines.join('\n')}` : ''
+  } catch (e) {
+    deps.onNote?.({ stage: 'compose', eventId: event.id, reason: `history_read_failed:${(e as Error).message}` })
+    return ''
   }
 }
 

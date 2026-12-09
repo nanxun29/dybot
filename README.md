@@ -2,15 +2,17 @@
 
 基于 DeepSeek Harness 的抖音 AI 社交分身：**双账号感知**（Owner 只读 + Avatar 执行）、独立人格、长期记忆、视频理解、可配置自动化。
 
-> **当前状态：生产接线完成，等真机验证。**
+> **当前状态：运行时修复与 DSH 无密钥联调已通过；抖音双账号真机验收待完成。**
 > 已实现：双账号事件总线 + 五感知器、**真实浏览器通道**（读评论/楼中楼/作品/媒体、发送并回读校验）、
 > 人格版本化、BM25 长期记忆 + 规则/模型两段式抽取 + 人物档案、关系与情绪、
 > CDP 被动 WebSocket 监听、ffmpeg 执行器、媒体缓存、**10 个管理接口 + 单文件控制台**、
 > Linux 三模式 + Docker Compose。
-> **182 个测试全绿，`tsc --noEmit` 零错误。**
+> **198 个测试全绿，`tsc --noEmit` 零错误。**
 > 生产模式**不再装配 Mock**：没有 CDP 端点即判定通道不可用；Agent 缺失时任务停在 awaiting_agent，不伪造回复。
 > **Agent 已接进编排**（composer + 5 个工具），**五个 Watcher 已实现真实轮询并有持久游标**，控制台 11 页签，管理接口支持令牌鉴权。
 > 仍需真机：抖音页面选择器、Owner 通知字段、群结构、真实 ffmpeg、DSH 宿主、Linux 容器（见 [`docs/probes.md`](docs/probes.md)）。
+
+原生 DSH 需要设置 `DYBO_AGENT_PROVIDER`、`DYBO_AGENT_MODEL`。本轮实测记录及真机步骤见 [`docs/readiness.md`](docs/readiness.md)。插件卸载应 `await dispose()`，以等待在途任务和连接释放。
 
 ## 权威文档
 
@@ -38,6 +40,8 @@
 npm install          # 仅 typescript 与 @types/node
 npm test             # node --experimental-strip-types --test
 npm run typecheck    # tsc --noEmit
+npm run probe:media     # 真实 ffmpeg 抽帧（合成素材，不需要账号）
+npm run probe:dsh -- --root <DSH源码目录>  # Node 24；需已有构建产物
 npm run probe:env       # 环境基线（ffmpeg/docker/浏览器）
 npm run probe:ws        # 用真实 Chrome 验证 CDP 被动监听
 npm run probe:coverage  # 连已登录浏览器，统计各端点的 WS 帧（需 --endpoint/--seconds）
@@ -85,5 +89,18 @@ src/
 ## 许可与风险
 
 - 本项目代码 MIT。
-- 复用边界见 [`docs/compatibility.md`](docs/compatibility.md) §4 与 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)：**两个无 License 仓库（`dsh-douyin`、`dsh-bot-v2`）只作行为规格，不复制代码**。
+- 完整上游的固定提交、原始声明和逐文件校验见 [vendor/README.md](vendor/README.md) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 - 抖音未提供此类用途的官方接口；自动化操作**可能导致账号被限制或封禁**。本项目默认关闭一切自动发送，不提供绕过验证码/风控的能力。
+
+
+## 完整抖音底层
+
+默认使用完整上游桥与服务运行时，每个账号各有 main/notify/dm 独立标签页。三个仓库的全部源文件、测试和部署脚本保存在 vendor，共 1007 个文件；来源和固定提交见 [vendor/README.md](vendor/README.md)。Node 24，依赖固定在 package-lock.json。
+
+- `npm run verify:upstreams`：逐文件校验没有裁剪或改动原始快照。
+- `npm run test:upstream`：运行完整原项目回归。
+- `GET /api/douyin/upstream`：管理员查看两个账号已接入的全部方法和桥命令。
+- `POST /api/douyin/upstream`：管理员调用原服务，继续受 Owner 只读、当前模式、急停及原上游 confirm 门禁约束。
+- `DYBO_BROWSER_BACKEND=legacy`：显式回退旧适配用于诊断；不会在上游失败时静默回退。
+
+完整源树不等于所有功能都已真机验收；当前结果与未通过项见 [迁移记录](docs/upstream-migration.md)。

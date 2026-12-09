@@ -6,21 +6,34 @@
   "main": "src/index.ts",
   "exports": {
     ".": "./src/index.ts",
+    "./client": "./client/client.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "slots"
+      ],
+      "external": [
+        "react"
+      ]
     }
   },
   "files": [
     "src",
+    "client",
     "cordis.patch.yml",
-    "docs"
+    "docs",
+    "vendor",
+    "scripts/verify-upstreams.mjs"
   ],
   "engines": {
-    "node": ">=22.13.0"
+    "node": ">=24"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
@@ -29,12 +42,20 @@
     "probe:env": "node --experimental-strip-types probes/env-probe.ts",
     "probe:ws": "node --experimental-strip-types probes/ws-cdp-probe.ts",
     "probe:coverage": "node --experimental-strip-types probes/ws-coverage.ts",
-    "probe:shape": "node --experimental-strip-types probes/page-shape.ts"
+    "probe:shape": "node --experimental-strip-types probes/page-shape.ts",
+    "probe:media": "node --experimental-strip-types probes/media-smoke.ts",
+    "probe:dsh": "node probes/dsh-smoke.mjs",
+    "verify:upstreams": "node scripts/verify-upstreams.mjs",
+    "test:upstream": "node scripts/test-upstreams.mjs"
   },
   "license": "MIT",
   "private": true,
   "devDependencies": {
     "@types/node": "^26.6.11",
     "typescript": "^5.6.0"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "3.19.0",
+    "playwright-core": "1.64.0-alpha-1790635538000"
   }
 }

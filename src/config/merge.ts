@@ -30,7 +30,7 @@ export function resolveMode(globalMode: RunMode, featureMode: FeatureMode): RunM
 export function clampLimits(limits: Partial<Limits>): Limits {
   const num = (v: unknown, fallback: number) =>
     typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : fallback
-  return {
+  const out: Limits = {
     maxSendsPerDay: Math.min(num(limits.maxSendsPerDay, HARD_LIMITS.maxSendsPerDay), HARD_LIMITS.maxSendsPerDay),
     minIntervalMs: Math.max(num(limits.minIntervalMs, HARD_LIMITS.minIntervalMs), HARD_LIMITS.minIntervalMs),
     maxConcurrentSessions: Math.min(
@@ -38,6 +38,17 @@ export function clampLimits(limits: Partial<Limits>): Limits {
       HARD_LIMITS.maxConcurrentSessions,
     ),
   }
+  if (limits.maxTaskRetries !== undefined) {
+    out.maxTaskRetries = Math.min(num(limits.maxTaskRetries, 3), 10)
+  }
+  if (limits.retryBaseMs !== undefined) {
+    out.retryBaseMs = Math.max(num(limits.retryBaseMs, 30_000), 1000)
+  }
+  if (limits.retryMaxMs !== undefined) {
+    const base = out.retryBaseMs ?? 30_000
+    out.retryMaxMs = Math.max(num(limits.retryMaxMs, 600_000), base)
+  }
+  return out
 }
 
 function qq(rank: RunMode): number {

@@ -1,14 +1,16 @@
+import { dirname, join } from 'node:path'
 import { existsSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import type { DouyinChannel } from '../channel/contract.ts'
 import type { DouyinConfig } from '../config/schema.ts'
+import { createProcessRunner } from '../media/runner.ts'
 import { createMockChannel } from '../channel/mock-adapter.ts'
 import { attachBrowser } from './attach.ts'
 import { computeCapabilities, type CapabilityEntry } from '../capability/registry.ts'
 import { createDshAgentRunner, type AgentHostCtx, type AgentRunner } from '../agent/dsh-agent.ts'
 
 export type ChannelState =
-  | { kind: 'real'; channel: DouyinChannel; frames: () => number; close: () => void }
+  | { kind: 'real'; channel: DouyinChannel; frames: () => number; close: () => void | Promise<void> }
   | { kind: 'mock'; channel: DouyinChannel }
   | { kind: 'unavailable'; reason: string }
 
@@ -56,7 +58,7 @@ export async function bootstrapChannels(input: BootstrapInput): Promise<Bootstra
     if (!wantReal) return { kind: 'unavailable', reason: 'channel.browser.enabled=false' }
     if (!endpoint) return { kind: 'unavailable', reason: `未配置 ${role} 的 CDP 端点` }
     try {
-      const a = await attachBrowser({ role, endpoint, framesDir: input.framesDir })
+      const a = await attachBrowser({ role, endpoint, ownerName: config.accounts.owner.nickname, directory: input.framesDir ? join(dirname(input.framesDir), 'upstream', role) : undefined, framesDir: input.framesDir, maxVideoDurationSeconds: config.media.maxVideoDurationSeconds, frameRunner: createProcessRunner({ command: config.media.ffmpegPath || 'ffmpeg', timeoutMs: 60_000 }) })
       return { kind: 'real', channel: a.channel, frames: () => a.observer.stats().frames, close: a.close }
     } catch (e) {
       return { kind: 'unavailable', reason: `${role} 通道连接失败：${(e as Error).message}` }
@@ -78,26 +80,33 @@ export async function bootstrapChannels(input: BootstrapInput): Promise<Bootstra
     if (avatar.kind !== 'real') avatar = { kind: 'mock', channel: createMockChannel({ role: 'avatar' }) }
   }
 
-  const agent = createDshAgentRunner(input.host)
+  const agent = createDshAgentRunner(input.host, { provider: process.env.DYBO_AGENT_PROVIDER, model: process.env.DYBO_AGENT_MODEL })
 
-  const realStatuses = await Promise.all(
-    [owner, avatar].map(async (s) => (s.kind === 'real' ? s.channel.status() : undefined)),
-  )
+  try {
+    const realStatuses = await Promise.all(
+      [owner, avatar].map(async (s) => (s.kind === 'real' ? s.channel.status() : undefined)),
+    )
 
-  const capabilities = computeCapabilities({
-    config,
-    mode,
-    owner: owner.kind === 'real' && realStatuses[0] ? { status: realStatuses[0], frames: (owner as { frames: () => number }).frames() } : undefined,
-    avatar: avatar.kind === 'real' && realStatuses[1] ? { status: realStatuses[1], frames: (avatar as { frames: () => number }).frames() } : undefined,
-    ffmpeg: ffmpegProbe(config),
-    dsh: {
-      agent: agent.available,
-      multimodal: Boolean(config.media.visionModel) && agent.available,
-      note: agent.reason,
-      toolsPassed: agent.lastToolsPassed,
-    },
-    adminProtected: Boolean(process.env.DYBO_ADMIN_TOKEN),
-  })
+    const capabilities = computeCapabilities({
+      config,
+      mode,
+      owner: owner.kind === 'real' && realStatuses[0] ? { status: realStatuses[0], frames: (owner as { frames: () => number }).frames() } : undefined,
+      avatar: avatar.kind === 'real' && realStatuses[1] ? { status: realStatuses[1], frames: (avatar as { frames: () => number }).frames() } : undefined,
+      ffmpeg: ffmpegProbe(config),
+      dsh: {
+        agent: agent.available,
+        multimodal: Boolean(config.media.visionModel && input.host?.attachments?.saveImage) && agent.available,
+        note: agent.reason,
+        toolsPassed: agent.lastToolsPassed,
+      },
+      adminProtected: Boolean(process.env.DYBO_ADMIN_TOKEN),
+    })
 
-  return { owner, avatar, agent, capabilities, blockers }
+    return { owner, avatar, agent, capabilities, blockers }
+  } catch (error) {
+    for (const state of [owner, avatar]) {
+      if (state.kind === 'real') { try { await state.close() } catch { /* close the other account too */ } }
+    }
+    throw error
+  }
 }

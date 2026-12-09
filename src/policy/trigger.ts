@@ -131,6 +131,14 @@ export function decideTrigger(rawEvent: ChannelEvent, rawCfg: DouyinConfig, ctx:
   const picked = pickMatrix(cfg, rawEvent)
   if (!picked) return deny('unknown', cfg.runtime.mode, `unknown_event_type:${String(rawEvent.type)}`)
 
+  if (
+    cfg.features.creatorWatch.blockOwnerComments === true &&
+    cfg.accounts.owner.uid &&
+    rawEvent.actorId === cfg.accounts.owner.uid
+  ) {
+    return deny('creatorWatch', cfg.runtime.mode, 'owner_comment_blocked')
+  }
+
   if (!cfg.features.triggers.scopes[picked.scope]) {
     return deny('triggers', cfg.runtime.mode, `${picked.scope}_out_of_scope`)
   }
@@ -164,8 +172,15 @@ function decideDm(e: ChannelEvent, cfg: DouyinConfig, relation: string): Trigger
   const f = cfg.features.privateMessage
   const mode = resolveMode(cfg.runtime.mode, f.mode)
   if (!f.enabled) return deny('privateMessage', mode, 'feature_disabled')
-  if (e.actorId && f.blacklist.includes(e.actorId)) return deny('privateMessage', mode, 'blacklisted')
-  if (f.whitelist.length > 0 && e.actorId && !f.whitelist.includes(e.actorId)) return deny('privateMessage', mode, 'not_whitelisted')
+  const listMode = f.listMode ?? 'auto'
+  if (listMode === 'whitelist') {
+    if (!e.actorId || !f.whitelist.includes(e.actorId)) return deny('privateMessage', mode, 'not_whitelisted')
+  } else if (listMode === 'blacklist') {
+    if (e.actorId && f.blacklist.includes(e.actorId)) return deny('privateMessage', mode, 'blacklisted')
+  } else if (listMode === 'auto') {
+    if (e.actorId && f.blacklist.includes(e.actorId)) return deny('privateMessage', mode, 'blacklisted')
+    if (f.whitelist.length > 0 && e.actorId && !f.whitelist.includes(e.actorId)) return deny('privateMessage', mode, 'not_whitelisted')
+  }
   if (relation === 'owner' && !f.allowOwner) return deny('privateMessage', mode, 'owner_disabled')
   if (relation === 'stranger' && !f.allowStrangers) return deny('privateMessage', mode, 'stranger_disabled')
   if (mode === 'observe') return allowRecord('privateMessage', mode, 'observe_only')
@@ -179,8 +194,15 @@ function decideGroup(e: ChannelEvent, cfg: DouyinConfig, relation: string, ctx: 
   const mode = resolveMode(cfg.runtime.mode, f.mode)
   if (!f.enabled) return deny('group', mode, 'feature_disabled')
   const gid = e.groupId
-  if (gid && f.blacklist.includes(gid)) return deny('group', mode, 'group_blacklisted')
-  if (f.whitelist.length > 0 && gid && !f.whitelist.includes(gid)) return deny('group', mode, 'group_not_whitelisted')
+  const listMode = f.listMode ?? 'auto'
+  if (listMode === 'whitelist') {
+    if (!gid || !f.whitelist.includes(gid)) return deny('group', mode, 'group_not_whitelisted')
+  } else if (listMode === 'blacklist') {
+    if (gid && f.blacklist.includes(gid)) return deny('group', mode, 'group_blacklisted')
+  } else if (listMode === 'auto') {
+    if (gid && f.blacklist.includes(gid)) return deny('group', mode, 'group_blacklisted')
+    if (f.whitelist.length > 0 && gid && !f.whitelist.includes(gid)) return deny('group', mode, 'group_not_whitelisted')
+  }
   const mentioned = e.type === 'group.mention' || ctx.mentionedAvatar === true
   if (f.mentionOnly && !mentioned) return deny('group', mode, 'not_mentioned')
   if (mode === 'observe') return allowRecord('group', mode, 'observe_only')

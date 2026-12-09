@@ -227,6 +227,15 @@ const MIGRATIONS: Migration[] = [
       );
     `,
   },
+  {
+    version: 6,
+    sql: `
+      -- 明确失败任务自动退避重试（uncertain 绝不进入 retry_wait）
+      ALTER TABLE tasks ADD COLUMN next_retry_at INTEGER;
+      ALTER TABLE tasks ADD COLUMN last_error TEXT;
+      CREATE INDEX IF NOT EXISTS idx_tasks_retry ON tasks(status, next_retry_at);
+    `,
+  },
 ]
 
 export function openDb(path = ':memory:'): Db {

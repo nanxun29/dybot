@@ -1,15 +1,17 @@
 # 正式应用镜像：DSH 宿主 + dybot 插件
 # 构建参数 DSH_PACKAGE 必须显式给出（不同发行方式包名不同，不猜）：
-#   docker build -f deploy/Dockerfile.app --build-arg DSH_PACKAGE=deepseek-harness@0.2.3-alpha.4 .
-FROM node:22-bookworm-slim
+#   docker build -f deploy/Dockerfile.app --build-arg DSH_PACKAGE=@deepseek-ai/dsh@0.2.3-alpha.4 .
+FROM registry-1.docker.io/library/node:24-bookworm-slim
 
 ARG DSH_PACKAGE=""
 ENV DEBIAN_FRONTEND=noninteractive \
     NODE_OPTIONS=--experimental-strip-types \
     DSH_HOME=/data/dsh \
-    DYBO_HOME=/app
+    DYBO_HOME=/app \
+    NPM_CONFIG_PREFIX=/home/dybot/.npm-global \
+    PATH=/home/dybot/.npm-global/bin:$PATH
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get -o Acquire::Retries=3 -o Acquire::http::Pipeline-Depth=0 update && apt-get -o Acquire::Retries=3 -o Acquire::http::Pipeline-Depth=0 install -y --no-install-recommends \
       ffmpeg ca-certificates curl tini \
     && rm -rf /var/lib/apt/lists/*
 
@@ -17,25 +19,34 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN useradd -m -u 10001 dybot && mkdir -p /app /data/dsh && chown -R dybot:dybot /app /data
 
 WORKDIR /app
-COPY --chown=dybot:dybot package.json tsconfig.json cordis.patch.yml ./
-COPY --chown=dybot:dybot src ./src
-COPY --chown=dybot:dybot probes ./probes
-COPY --chown=dybot:dybot docs ./docs
-
 USER dybot
 
-# 安装 DSH：包名/版本由构建参数决定，不给默认值避免装错东西
+# Install the pinned host before copying application code; source changes do not reinstall DSH.
 RUN if [ -z "$DSH_PACKAGE" ]; then \
-      echo "ERROR: 必须传 --build-arg DSH_PACKAGE=<dsh 包名@版本>；参见 deploy/README.md" >&2; exit 1; \
+      echo "ERROR: 必须传 --build-arg DSH_PACKAGE=<dsh 包名@版本>" >&2; exit 1; \
     fi && npm install -g "$DSH_PACKAGE"
 
+COPY --chown=dybot:dybot package.json package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+COPY --chown=dybot:dybot tsconfig.json cordis.patch.yml ./
+COPY --chown=dybot:dybot src ./src
+COPY --chown=dybot:dybot client ./client
+COPY --chown=dybot:dybot vendor ./vendor
+COPY --chown=dybot:dybot scripts ./scripts
+COPY --chown=dybot:dybot probes ./probes
+COPY --chown=dybot:dybot docs ./docs
+COPY --chown=dybot:dybot deploy/cordis.app.patch.yml ./cordis.app.patch.yml
+RUN node scripts/verify-upstreams.mjs
+
 # 插件以 patch 方式挂载（不复制到 DSH 安装目录，升级宿主不丢）
-ENV DSH_PATCH=/app/cordis.patch.yml
+COPY --chown=dybot:dybot deploy/start-app.sh ./start-app.sh
+
+ENV DSH_PATCH=/app/cordis.app.patch.yml
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
-    CMD curl -fsS "http://127.0.0.1:${DYBO_PORT:-8080}/api/douyin/capabilities" >/dev/null || exit 1
+    CMD ["sh", "/app/start-app.sh", "--healthcheck"]
 
 EXPOSE 8080
 ENTRYPOINT ["/usr/bin/tini", "--"]
 # 正式启动：DSH web profile + 我们的 patch；不再跑 env-probe
-CMD ["sh", "-c", "exec dsh --profile web --patch \"$DSH_PATCH\""]
+CMD ["sh", "/app/start-app.sh"]

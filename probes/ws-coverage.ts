@@ -20,9 +20,10 @@ function arg(name: string, fallback?: string): string | undefined {
 async function main(): Promise<void> {
   const endpoint = arg('endpoint', 'http://127.0.0.1:9222')!
   const url = arg('url')
+  const targetUrl = arg('target-url')
   const seconds = Number(arg('seconds', '60'))
 
-  const { client, target } = await CdpClient.connect(endpoint)
+  const { client, target } = await CdpClient.connect(endpoint, { targetUrlIncludes: targetUrl })
   const byUrl = new Map<string, { frames: number; received: number; sent: number; json: number; binary: number; sample: string[] }>()
 
   const obs = new WsObserver(client, {

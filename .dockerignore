@@ -1,0 +1,9 @@
+.git
+node_modules
+research/vendor
+data
+deploy/.env
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log

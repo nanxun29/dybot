@@ -109,7 +109,7 @@ export interface AuditEntry {
   at: number
   eventId?: string
   taskId?: string
-  stage: 'normalize' | 'dedupe' | 'trigger' | 'route' | 'reply' | 'delivery' | 'send' | 'recovery'
+  stage: 'normalize' | 'dedupe' | 'trigger' | 'route' | 'reply' | 'delivery' | 'send' | 'recovery' | 'retry'
   decision: string
   reason?: string
   detail?: Record<string, unknown>

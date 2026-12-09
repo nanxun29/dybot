@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto'
+
 /**
  * DSH 原生 Agent 适配层。
  *
@@ -19,6 +21,7 @@ export interface AgentTurnInput {
     handler: (input: Record<string, unknown>) => Promise<unknown>
   }>
   signal?: AbortSignal
+  model?: string
 }
 
 export interface AgentTurnResult {
@@ -37,95 +40,147 @@ export interface AgentRunner {
   run(input: AgentTurnInput): Promise<AgentTurnResult>
 }
 
-/** 宿主 ctx 里我们依赖的最小面（避免硬依赖具体类型） */
+/** Structural seam for the current DSH registry (verified against rc.5 source). */
+export interface NativeScope {
+  systemPrompt: {
+    section(section: { name: string; order: number; text: string; complete?: boolean }): () => void
+    suppressRuntimeContext(): () => void
+  }
+  tools: {
+    restrict(filter: { allow: string[] }): () => void
+    register(definition: {
+      name: string; description: string; parameters: Record<string, unknown>
+      output: { schema: Record<string, unknown>; render: (args: unknown, value: unknown) => unknown[] }
+      execute: (args: unknown) => Promise<unknown>
+    }): () => void
+  }
+}
+
+export interface NativeHandle {
+  agent: {
+    id: string
+    followup(message: { id: string; role: 'user'; source: { kind: 'user' }; content: unknown[] }): void
+    whenIdle(): Promise<void>
+    cancel(cause: { kind: 'disposed' }): void
+    session: {
+      events?: Array<{ type: string; data: Record<string, unknown> }>
+      readEvents?: () => Promise<Array<{ type: string; data: Record<string, unknown> }>>
+    }
+  }
+  dispose(): Promise<void>
+}
+
+export interface NativeCreateOptions {
+  sessionId: string
+  agentOptions: { provider: string; model: string }
+  signal?: AbortSignal
+  setup: (scope: NativeScope) => void
+}
+
 export interface AgentHostCtx {
   agents?: {
-    create?: (opts: Record<string, unknown>) => Promise<{ id?: string }>
+    create?: (opts: NativeCreateOptions) => Promise<NativeHandle>
+    // Older explicitly exposed run API; never infer prompt() compatibility.
     run?: (opts: Record<string, unknown>) => Promise<{ text?: string; output?: string; steps?: number }>
-    prompt?: (agentId: string, content: unknown) => Promise<{ text?: string }>
   }
-  sessions?: { create?: (opts: Record<string, unknown>) => Promise<{ id?: string }>; get?: (id: string) => unknown }
+  attachments?: { saveImage(input: { data: Uint8Array; mediaType: string }): Promise<unknown> }
   get?: (name: string) => unknown
-  llm?: { models?: () => Promise<unknown> | unknown }
 }
 
-function hasFn(v: unknown): boolean {
-  return typeof v === 'function'
+function unavailable(reason: string): AgentRunner {
+  return { available: false, reason, run: async () => { throw new Error(`E_AGENT_UNAVAILABLE: ${reason}`) } }
 }
 
-export function createDshAgentRunner(ctx: AgentHostCtx | undefined): AgentRunner {
-  const agents = ctx?.agents ?? (hasFn(ctx?.get) ? (ctx!.get!('agents') as AgentHostCtx['agents']) : undefined)
-
-  if (!agents) {
-    return {
-      available: false,
-      reason: '宿主没有注入 agents 服务（插件 inject 未满足或运行在无 Agent 的环境）',
-      run: async () => {
-        throw new Error('E_AGENT_UNAVAILABLE')
-      },
-    }
-  }
-  if (!hasFn(agents.run) && !hasFn(agents.prompt)) {
-    return {
-      available: false,
-      reason: 'agents 服务存在但没有 run/prompt 方法（DSH 版本不匹配）',
-      run: async () => {
-        throw new Error('E_AGENT_API_MISMATCH')
-      },
-    }
-  }
-
+export function createDshAgentRunner(
+  ctx: AgentHostCtx | undefined,
+  options: { provider?: string; model?: string } = {},
+): AgentRunner {
+  let agents = ctx?.agents
+  try { agents ??= ctx?.get?.('agents') as AgentHostCtx['agents'] } catch { /* unavailable */ }
+  if (!agents) return unavailable('宿主没有注入 agents 服务')
   let lastToolsPassed = false
 
+  if (typeof agents.run === 'function') {
+    return {
+      available: true,
+      get lastToolsPassed() { return lastToolsPassed },
+      async run(input) {
+        input.signal?.throwIfAborted()
+        const content = input.images?.length
+          ? [{ type: 'text', text: input.userText }, ...input.images.map((img) => ({ type: 'image', source: { type: 'base64', media_type: img.mediaType, data: img.data } }))]
+          : input.userText
+        const tools = input.tools?.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema, execute: t.handler }))
+        const out = await agents!.run!({ sessionKey: input.sessionKey, systemPrompt: input.systemPrompt, content, tools, signal: input.signal })
+        lastToolsPassed = Boolean(tools?.length)
+        return { text: String(out.text ?? out.output ?? ''), steps: out.steps, toolsPassed: lastToolsPassed }
+      },
+    }
+  }
+  if (typeof agents.create !== 'function') return unavailable('agents 服务缺少 create/run（DSH 版本不匹配）')
+  if (!options.provider || !options.model) return unavailable('原生 DSH Agent 需要配置 DYBO_AGENT_PROVIDER 与 DYBO_AGENT_MODEL')
+  const provider = options.provider
+  const model = options.model
   return {
     available: true,
-    get lastToolsPassed() {
-      return lastToolsPassed
-    },
+    get lastToolsPassed() { return lastToolsPassed },
     async run(input) {
-      const content = input.images?.length
-        ? [
-            { type: 'text', text: input.userText },
-            ...input.images.map((img) => ({
-              type: 'image',
-              source: { type: 'base64', media_type: img.mediaType, data: img.data },
-            })),
-          ]
-        : input.userText
-
-      // 工具交给宿主：我们**不实现**工具循环，避免变成第二个 Agent 框架
-      const tools = input.tools?.map((t) => ({
-        name: t.name,
-        description: t.description,
-        inputSchema: t.inputSchema,
-        execute: t.handler,
-      }))
-
-      lastToolsPassed = Boolean(tools?.length)
-
-      if (hasFn(agents.prompt) && hasFn(agents.create)) {
-        const created = await agents.create!({
-          preset: 'douyin-social',
-          sessionKey: input.sessionKey,
-          systemPrompt: input.systemPrompt,
-          tools,
-          signal: input.signal,
-        })
-        const out = await agents.prompt!(String(created?.id ?? input.sessionKey), content)
-        return { text: String(out?.text ?? ''), sessionId: created?.id, toolsPassed: Boolean(tools?.length) }
+      input.signal?.throwIfAborted()
+      lastToolsPassed = false
+      const content: unknown[] = [{ type: 'text', text: input.userText }]
+      for (const img of input.images ?? []) {
+        if (!ctx?.attachments?.saveImage) throw new Error('E_MULTIMODAL_UNAVAILABLE: DSH attachments 服务未注入')
+        const attachment = await ctx.attachments.saveImage({ data: Buffer.from(img.data, 'base64'), mediaType: img.mediaType })
+        input.signal?.throwIfAborted()
+        content.push({ type: 'image', attachment })
       }
-
-      const out = await agents.run!({
-        sessionKey: input.sessionKey,
-        systemPrompt: input.systemPrompt,
-        content,
-        tools,
+      // A fresh owned scope per turn cannot inherit host shell/fs tools or another actor's history.
+      // Durable social context and long-term memory are injected from dybot's own store.
+      const handle = await agents!.create!({
+        sessionId: `dybot-${randomUUID()}`,
+        agentOptions: { provider, model: input.model || model },
         signal: input.signal,
+        setup(scope) {
+          scope.tools.restrict({ allow: [] })
+          scope.systemPrompt.suppressRuntimeContext()
+          scope.systemPrompt.section({ name: 'douyin-turn', order: 0, text: input.systemPrompt, complete: true })
+          for (const tool of input.tools ?? []) {
+            scope.tools.register({
+              name: tool.name, description: tool.description, parameters: tool.inputSchema,
+              output: { schema: {}, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
+              execute: async (args) => {
+                input.signal?.throwIfAborted()
+                // JSON drops optional undefined fields; DSH requires lossless JSON tool results.
+                return JSON.parse(JSON.stringify(await tool.handler(args as Record<string, unknown>)) ?? 'null')
+              },
+            })
+          }
+          lastToolsPassed = Boolean(input.tools?.length)
+        },
       })
-      return {
-        text: String(out?.text ?? out?.output ?? ''),
-        steps: out?.steps,
-        toolsPassed: Boolean(tools?.length),
+      const cancel = () => handle.agent.cancel({ kind: 'disposed' })
+      input.signal?.addEventListener('abort', cancel, { once: true })
+      try {
+        input.signal?.throwIfAborted()
+        handle.agent.followup({ id: randomUUID(), role: 'user', source: { kind: 'user' }, content })
+        await handle.agent.whenIdle()
+        input.signal?.throwIfAborted()
+        const events = handle.agent.session.readEvents
+          ? await handle.agent.session.readEvents()
+          : handle.agent.session.events ?? []
+        const end = events.findLast((event) => event.type === 'turn/end')
+        if ((end?.data.reason as { kind?: string } | undefined)?.kind !== 'completed') {
+          throw new Error('E_AGENT_TURN_INCOMPLETE')
+        }
+        const message = events.findLast((event) => event.type === 'assistant/message')?.data.message as
+          { content?: Array<{ type: string; text?: string }> } | undefined
+        return {
+          text: message?.content?.filter((block) => block.type === 'text').map((block) => block.text ?? '').join('') ?? '',
+          sessionId: handle.agent.id,
+          toolsPassed: Boolean(input.tools?.length),
+        }
+      } finally {
+        input.signal?.removeEventListener('abort', cancel)
+        await handle.dispose()
       }
     },
   }

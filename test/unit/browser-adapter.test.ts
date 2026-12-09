@@ -176,3 +176,40 @@ test('选择器自检：每个关键目标都有候选，不会出现空选择�
   assert.ok(report.length >= 8)
   for (const r of report) assert.ok(r.candidates >= 1, `${r.key} 没有候选选择器`)
 })
+
+
+test('真实聊天发送路径：Enter 只触发一次，以新服务端消息 ID 确认', async () => {
+  const f = fakePage({ responses: [
+    {ok:true,hit:true}, {ok:true}, {conversationId:'pair'}, {ok:true}, {ok:true,tag:'DIV'},
+    {ok:true,uid:'avatar',conversationId:'pair',ids:['old-id']}, {conversationId:'pair',renderedConversationId:'pair'}, {ok:false,reason:'submit_not_found'},
+    {ok:true,verified:true,messageId:'server-new'},
+  ] })
+  let enters = 0
+  f.page.pressEnter = async () => { enters++ }
+  const ch = createBrowserChannel({role:'avatar',page:f.page,api:noApi})
+  const result = await ch.send({target:{kind:'dm',conversationId:'pair'},content:'收到'},'op-live')
+  assert.equal(enters,1)
+  assert.equal(result.status,'confirmed')
+  assert.equal(result.messageId,'server-new')
+  assert.deepEqual(f.typed,['收到'])
+})
+
+
+test('同一浏览器通道的页面操作互斥，等待中的读取不会打断已开始的操作', async () => {
+  let release!: (value: unknown) => void
+  let entered!: () => void
+  const firstEntered = new Promise<void>(r=>{entered=r})
+  const hold = new Promise<unknown>(r=>{release=r})
+  let calls=0
+  const f=fakePage()
+  f.page.eval=async()=>{calls++;if(calls===1){entered();return hold}return {ok:true,captcha:false,hasLoginButton:false}}
+  const ch=createBrowserChannel({role:'avatar',page:f.page,api:noApi})
+  const first=ch.listConversations()
+  await firstEntered
+  const second=ch.status()
+  await new Promise(r=>setTimeout(r,5))
+  assert.equal(calls,1)
+  release({ok:true,items:[]})
+  await Promise.all([first,second])
+  assert.equal(calls,2)
+})

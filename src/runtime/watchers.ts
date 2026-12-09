@@ -1,5 +1,6 @@
 import type { AccountRole, ChannelEvent, EventType } from '../types.ts'
 import type { DouyinChannel } from '../channel/contract.ts'
+import type { CreatorWatchFeature } from '../config/schema.ts'
 import type { Pipeline } from './pipeline.ts'
 import { classifyMention, mentionTypeOf } from './mention.ts'
 import type { CursorStore } from '../store/repos.ts'
@@ -145,19 +146,40 @@ export class OwnerNotificationWatcher extends Watcher {
   }
 }
 
-/** 主人作品评论区增量（靠 listComments 差异，不靠通知） */
+/** 主人作品评论区增量（靠 listComments 差异，支持自动发现主人作品 + 手工配置合并） */
 export class OwnerCreatorWatcher extends Watcher {
   readonly id = 'OwnerCreatorWatcher'
   readonly account: AccountRole = 'owner'
   private readonly seen = new Set<string>()
+  private discoveredIds: string[] = []
+  private lastDiscoverAt = 0
 
   private readonly watchWorks: () => string[]
   private readonly cursors?: CursorStore
+  private readonly creatorConfig?: () => CreatorWatchFeature | undefined
+  private readonly now: () => number
+  private readonly discoverIntervalMs: number
+  private readonly onDiscoverError?: (error: unknown) => void
 
-  constructor(channel: DouyinChannel, ctx: WatcherContext, watchWorks: () => string[], cursors?: CursorStore) {
+  constructor(
+    channel: DouyinChannel,
+    ctx: WatcherContext,
+    watchWorks: () => string[],
+    cursors?: CursorStore,
+    opts: {
+      creatorConfig?: () => CreatorWatchFeature | undefined
+      now?: () => number
+      discoverIntervalMs?: number
+      onDiscoverError?: (error: unknown) => void
+    } = {},
+  ) {
     super(channel, ctx)
     this.watchWorks = watchWorks
     this.cursors = cursors
+    this.creatorConfig = opts.creatorConfig
+    this.now = opts.now ?? (() => Date.now())
+    this.discoverIntervalMs = opts.discoverIntervalMs ?? 10 * 60_000
+    this.onDiscoverError = opts.onDiscoverError
   }
 
   map(raw: RawObservation, now: number): ChannelEvent | null {
@@ -174,27 +196,86 @@ export class OwnerCreatorWatcher extends Watcher {
       threadId: raw.threadId ?? raw.commentId,
       commentId: raw.commentId,
       text: raw.text,
+      mentionedUserIds: raw.mentionedUserIds,
       confidence: raw.commentId ? 'high' : 'low',
       locator: raw.commentId ? 'page-query' : 'text-match',
       source: 'dom',
     }
   }
 
-  /** 真轮询：允许测试注入 work 列表；无 work 时返回空 */
+  /** 解析当前应监控的作品 ID 集合：自动发现（按 scope + 节流缓存）与手工配置合并，再过黑白名单 */
+  async resolveWorkIds(): Promise<string[]> {
+    const manual = this.watchWorks()
+    const cw = this.creatorConfig?.()
+    if (cw && !cw.enabled) return []
+
+    const combined = new Set<string>(manual)
+    if (cw) {
+      for (const id of cw.workIds ?? []) if (id) combined.add(id)
+      if (cw.scope !== 'ids' && typeof this.channel.listUserWorks === 'function') {
+        const now = this.now()
+        const needRefresh = !this.lastDiscoverAt || now - this.lastDiscoverAt >= this.discoverIntervalMs
+        if (needRefresh) {
+          try {
+            const limit = cw.scope === 'latest' ? Math.max(1, cw.latestCount) : 50
+            const works = await this.channel.listUserWorks({ uid: this.ctx.ownerUid, limit })
+            this.discoveredIds = works.map((w) => w.workId).filter(Boolean)
+            this.lastDiscoverAt = now
+          } catch (error) {
+            this.onDiscoverError?.(error)
+          }
+        }
+        const selected = cw.scope === 'latest'
+          ? this.discoveredIds.slice(0, Math.max(1, cw.latestCount))
+          : this.discoveredIds
+        for (const id of selected) combined.add(id)
+      }
+      const white = cw.workWhitelist?.length ? new Set(cw.workWhitelist) : undefined
+      const black = cw.workBlacklist?.length ? new Set(cw.workBlacklist) : undefined
+      return [...combined].filter((id) => (!white || white.has(id)) && (!black || !black.has(id)))
+    }
+    return [...combined]
+  }
+
+  /** 真轮询：自动发现 + 手工配置作品 → 增量读评论 */
   async poll(): Promise<RawObservation[]> {
     const out: RawObservation[] = []
-    for (const workId of this.watchWorks()) {
-      const page = await this.channel.listComments({ workId, limit: 50 })
+    const limit = Math.max(1, Math.min(100, this.creatorConfig?.()?.maxCommentsPerPoll ?? 50))
+    for (const workId of await this.resolveWorkIds()) {
+      const page = await this.channel.listComments({ workId, limit })
       // 游标只为「重启后不重放」服务；seen 负责本次进程内的去重
       const key = `creator:${workId}`
       const cursor = this.cursors?.get(key)
       if (cursor && page.items.every((c) => c.commentId <= cursor)) continue
       const maxId = page.items.reduce((m, c) => (c.commentId > m ? c.commentId : m), cursor ?? '')
+      const cw = this.creatorConfig?.()
       for (const c of page.items) {
-        const key = `${workId}:${c.commentId}`
-        if (this.seen.has(key)) continue
-        this.seen.add(key)
-        if (c.authorId === this.ctx.ownerUid) continue // 主人自己发的不触发
+        const seenKey = `${workId}:${c.commentId}`
+        if (this.seen.has(seenKey)) continue
+        this.seen.add(seenKey)
+        if (c.authorId === this.ctx.avatarUid) continue // 机器人自己发的不触发，防自问自答
+        if (c.authorId === this.ctx.ownerUid) {
+          if (cw?.blockOwnerComments === true) continue // 开启「屏蔽主账号评论」时含 @ 也全部拦截
+          const ownerMentionsAvatar = Boolean(this.ctx.avatarUid && c.mentionIds?.includes(this.ctx.avatarUid))
+          if (!ownerMentionsAvatar) continue // 主人普通自评不触发；主人显式 @ 机器人需放行
+        }
+        if (cw?.skipOwnerReplied || cw?.skipAvatarReplied) {
+          const repliedSet = new Set<string>(c.repliedAuthorIds ?? [])
+          for (const r of c.replies ?? []) if (r.authorId) repliedSet.add(r.authorId)
+          let ownerDone = Boolean(cw.skipOwnerReplied && this.ctx.ownerUid && repliedSet.has(this.ctx.ownerUid))
+          let avatarDone = Boolean(cw.skipAvatarReplied && this.ctx.avatarUid && repliedSet.has(this.ctx.avatarUid))
+          if (!ownerDone && !avatarDone && (c.replyCount ?? 0) > 0 && typeof this.channel.readThread === 'function') {
+            try {
+              const thread = await this.channel.readThread({ workId, commentId: c.commentId })
+              for (const r of thread) if (r.authorId) repliedSet.add(r.authorId)
+              ownerDone = Boolean(cw.skipOwnerReplied && this.ctx.ownerUid && repliedSet.has(this.ctx.ownerUid))
+              avatarDone = Boolean(cw.skipAvatarReplied && this.ctx.avatarUid && repliedSet.has(this.ctx.avatarUid))
+            } catch {
+              // 读楼失败不阻塞其他评论轮询
+            }
+          }
+          if (ownerDone || avatarDone) continue
+        }
         out.push({
           type: 'comment.created',
           actorId: c.authorId,
@@ -204,6 +285,7 @@ export class OwnerCreatorWatcher extends Watcher {
           threadId: c.commentId,
           commentId: c.commentId,
           text: c.text,
+          mentionedUserIds: c.mentionIds,
           confidence: 'high',
           locator: 'page-query',
           source: 'poll',
@@ -216,6 +298,8 @@ export class OwnerCreatorWatcher extends Watcher {
 
   reset(): void {
     this.seen.clear()
+    this.discoveredIds = []
+    this.lastDiscoverAt = 0
   }
 }
 
@@ -422,17 +506,22 @@ export interface BusOptions {
   avatar: DouyinChannel
   ctx: WatcherContext
   watchWorks?: () => string[]
+  creatorConfig?: () => CreatorWatchFeature | undefined
+  discoverIntervalMs?: number
   /** 游标持久化（缺省则不持久，仍能跑但不跨重启） */
   cursors?: CursorStore
   /** 群成员发现回调（写 group_members） */
   onGroupMembers?: (groupId: string, members: Array<{ uid: string; name?: string }>) => void
   now?: () => number
   pollIntervalMs?: number
+  onPollError?: (watcher: string, error: unknown) => void
 }
 
 /** 事件总线：所有 watcher 的观测统一进 pipeline（一个入口、一套去重） */
 export class WatcherBus {
   readonly watchers: Watcher[]
+  private generation = 0
+  private active = new Set<Promise<unknown>>()
   private timers: Array<ReturnType<typeof setInterval>> = []
   private readonly now: () => number
   private readonly opts: BusOptions
@@ -442,7 +531,12 @@ export class WatcherBus {
     this.now = opts.now ?? (() => Date.now())
     this.watchers = [
       new OwnerNotificationWatcher(opts.owner, opts.ctx),
-      new OwnerCreatorWatcher(opts.owner, opts.ctx, opts.watchWorks ?? (() => []), opts.cursors),
+      new OwnerCreatorWatcher(opts.owner, opts.ctx, opts.watchWorks ?? (() => []), opts.cursors, {
+        creatorConfig: opts.creatorConfig,
+        now: this.now,
+        discoverIntervalMs: opts.discoverIntervalMs,
+        onDiscoverError: (err) => opts.onPollError?.('OwnerCreatorWatcher:discover', err),
+      }),
       new AvatarNotificationWatcher(opts.avatar, opts.ctx),
       new AvatarDMWatcher(opts.avatar, opts.ctx, opts.cursors),
       new AvatarGroupWatcher(opts.avatar, opts.ctx, opts.cursors, opts.onGroupMembers),
@@ -462,21 +556,46 @@ export class WatcherBus {
 
   start(pollIntervalMs = this.opts.pollIntervalMs ?? 60_000): void {
     this.stop()
+    const generation = this.generation
+    const accountTails = new Map<AccountRole, Promise<void>>()
     for (const w of this.watchers) {
-      const timer = setInterval(() => {
-        void w
-          .poll()
-          .then(async (raws) => {
-            for (const raw of raws) await this.deliver({ ...raw, type: raw.type ?? 'comment.created' } as RawObservation)
-          })
-          .catch(() => undefined)
-      }, pollIntervalMs)
+      let polling = false
+      const tick = () => {
+        if (polling || generation !== this.generation) return
+        polling = true
+        // 同一浏览器的通知、私信、群聊会切换页面，必须按账号串行。
+        const previous = accountTails.get(w.account) ?? Promise.resolve()
+        const task = previous.then(async () => {
+          if (generation !== this.generation) return
+          const raws = await w.poll()
+          for (const raw of raws) {
+            if (generation !== this.generation) break
+            await this.deliver(raw)
+          }
+        }).catch((error) => {
+          try { this.opts.onPollError?.(w.id, error) } catch { /* 审计失败不影响后续轮询 */ }
+        }).finally(() => {
+          polling = false
+          this.active.delete(task)
+        })
+        accountTails.set(w.account, task)
+        this.active.add(task)
+      }
+      const timer = setInterval(tick, pollIntervalMs)
+      tick()
       timer.unref?.()
       this.timers.push(timer)
     }
   }
 
+  get busy(): boolean { return this.active.size > 0 }
+
+  async whenIdle(): Promise<void> {
+    while (this.active.size) await Promise.allSettled([...this.active])
+  }
+
   stop(): void {
+    this.generation += 1
     for (const t of this.timers) clearInterval(t)
     this.timers = []
   }

@@ -1,7 +1,8 @@
 import type { ChannelEvent } from '../types.ts'
 import type { DouyinChannel } from '../channel/contract.ts'
 import type { DouyinConfig } from '../config/schema.ts'
-import { readableScopes } from './memory.ts'
+import { readableScopes, writeScope } from './memory.ts'
+import type { PersonaDraft } from './persona.ts'
 
 /**
  * Agent 工具集：交给 DSH Agent Loop 自主调用。
@@ -28,6 +29,18 @@ export interface ToolDeps {
       halfLifeDays?: number
       bm25?: { k1: number; b: number }
     }) => Array<{ text: string; kind: string; importance: number }>
+    remember?: (entry: {
+      scope: string
+      kind: 'fact' | 'preference' | 'episode' | 'experience'
+      text: string
+      importance?: number
+      contactUid?: string
+      sourceRef?: string
+      now?: number
+    }) => string | { item: { id: string }; isNew?: boolean }
+  }
+  persona?: {
+    save: (draft: PersonaDraft, id?: string, now?: number) => { version: number; name: string }
   }
   getConfig: () => DouyinConfig
   /** 只读 ActorContext：由 Pipeline 在每次回合前设置，工具据此判权限 */
@@ -177,6 +190,101 @@ export function createAgentTools(deps: ToolDeps): AgentTool[] {
         return { items: items.map((m) => ({ text: m.text, kind: m.kind, importance: m.importance })) }
       },
     },
+    ...(deps.memory.remember
+      ? [
+          {
+            name: 'douyin_remember',
+            description:
+              '把聊天中值得记住的联系人事实、偏好或经历写入长期记忆（自动按当前会话作用域隔离，绝不跨会话串写）。',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                kind: { type: 'string', enum: ['fact', 'preference', 'episode', 'experience'], description: '记忆类型' },
+                text: { type: 'string', description: '简洁的记忆内容（不超过 200 字）' },
+                importance: { type: 'number', description: '重要性 0.1~1.0，默认 0.65' },
+              },
+              required: ['text'],
+            },
+            async handler(input: Record<string, unknown>) {
+              const c = cfg()
+              if (!c.memory.enabled || !c.memory.automaticExtraction) {
+                return { error: '聊天自动记忆已关闭' }
+              }
+              const text = String(input.text ?? '').trim().slice(0, 200)
+              if (!text) return { error: 'text 必填' }
+              const rawKind = String(input.kind ?? 'fact')
+              const kind = (['fact', 'preference', 'episode', 'experience'].includes(rawKind) ? rawKind : 'fact') as
+                | 'fact'
+                | 'preference'
+                | 'episode'
+                | 'experience'
+              const actor = deps.actor()
+              const scope = writeScope({
+                kind: actor.surface,
+                contactUid: actor.contactUid,
+                groupId: actor.groupId,
+              })
+              const importance = Math.min(1, Math.max(0.1, Number(input.importance ?? 0.65) || 0.65))
+              const res = deps.memory.remember!({
+                scope,
+                kind,
+                text,
+                importance,
+                contactUid: actor.contactUid,
+                sourceRef: 'agent_tool',
+                now: now(),
+              })
+              const id = typeof res === 'string' ? res : res.item.id
+              return { saved: true, id, scope, kind }
+            },
+          } satisfies AgentTool,
+        ]
+      : []),
+    ...(deps.persona &&
+    cfg().policy.allowOwnerChatPersona === true &&
+    deps.actor().surface === 'dm' &&
+    Boolean(cfg().accounts.owner.uid && deps.actor().contactUid === cfg().accounts.owner.uid)
+      ? [
+          {
+            name: 'douyin_save_persona',
+            description:
+              '仅限主人在私信聊天中明确要求生成或调整 AI 分身人格时调用。自动发布新版本并保留历史版本供回滚；AI 分身身份声明始终强制保留。',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                name: { type: 'string', description: '分身名称' },
+                identity: { type: 'string', description: '身份定位描述' },
+                traits: { type: 'array', items: { type: 'string' }, description: '性格关键词列表' },
+                style: { type: 'string', description: '说话风格与口吻' },
+                boundaries: { type: 'array', items: { type: 'string' }, description: '互动边界' },
+              },
+              required: ['name', 'identity'],
+            },
+            async handler(input: Record<string, unknown>) {
+              const c = cfg()
+              const actor = deps.actor()
+              if (
+                c.policy.allowOwnerChatPersona !== true ||
+                actor.surface !== 'dm' ||
+                !c.accounts.owner.uid ||
+                actor.contactUid !== c.accounts.owner.uid
+              ) {
+                return { error: 'owner_dm_only: 仅允许主人在私信中修改人格' }
+              }
+              const name = String(input.name ?? '').trim().slice(0, 60)
+              const identity = String(input.identity ?? '').trim().slice(0, 300)
+              if (!name || !identity) return { error: 'name 与 identity 必填' }
+              const traits = Array.isArray(input.traits) ? input.traits.map((x) => String(x).trim()).filter(Boolean).slice(0, 12) : []
+              const boundaries = Array.isArray(input.boundaries)
+                ? input.boundaries.map((x) => String(x).trim()).filter(Boolean).slice(0, 12)
+                : []
+              const style = String(input.style ?? '').trim().slice(0, 200)
+              const saved = deps.persona!.save({ name, identity, traits, style, boundaries }, 'main', now())
+              return { saved: true, version: saved.version, name: saved.name }
+            },
+          } satisfies AgentTool,
+        ]
+      : []),
   ]
 }
 

@@ -145,3 +145,40 @@ test('Avatar 通知 watcher 只接 @ 与评论回复两类', () => {
   assert.equal(w.map({ type: 'avatar.mention', actorId: '9009', commentId: 'c1', workId: 'w1' }, 1)!.type, 'avatar.mention')
   assert.equal(w.map({ type: 'dm.received' } as never, 1), null)
 })
+
+
+test('同账号感知器串行操作页面，两个账号仍可同时轮询', async () => {
+  const db = openDb(':memory:')
+  const owner = createMockChannel({ role: 'owner' })
+  const avatar = createMockChannel({ role: 'avatar' })
+  const pipeline = new Pipeline({ db, getConfig: () => DEFAULT_CONFIG, owner, avatar })
+  const bus = new WatcherBus({ pipeline, owner, avatar, ctx: ctxIds })
+  const active = { owner: 0, avatar: 0 }
+  let overlap = false
+  let bothAccounts = false
+  let completed = 0
+  let done!: () => void
+  const finished = new Promise<void>((resolve) => { done = resolve })
+  for (const watcher of bus.watchers) {
+    watcher.poll = async () => {
+      active[watcher.account]++
+      if (active[watcher.account] > 1) overlap = true
+      if (active.owner && active.avatar) bothAccounts = true
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      active[watcher.account]--
+      completed++
+      if (completed >= 5) done()
+      return []
+    }
+  }
+  const deadline = setTimeout(() => done(), 1000)
+  try {
+    bus.start(1)
+    await finished
+    bus.stop()
+    await bus.whenIdle()
+    assert.ok(completed >= 5)
+    assert.equal(overlap, false)
+    assert.equal(bothAccounts, true)
+  } finally { clearTimeout(deadline); bus.stop(); db.close() }
+})

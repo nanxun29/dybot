@@ -151,6 +151,8 @@ export interface TaskRow {
   updated_at: number
   reason?: string
   condition?: string
+  next_retry_at?: number
+  last_error?: string
 }
 
 export interface CreateTaskInput {
@@ -218,7 +220,42 @@ export function nextTask(db: Db): TaskRow | undefined {
 }
 
 export function setTaskStatus(db: Db, id: string, status: string, reason?: string, now = Date.now()): void {
-  db.prepare('UPDATE tasks SET status = ?, reason = ?, updated_at = ? WHERE id = ?').run(status, n(reason), now, id)
+  db.prepare('UPDATE tasks SET status = ?, reason = ?, next_retry_at = NULL, updated_at = ? WHERE id = ?').run(status, n(reason), now, id)
+}
+
+export function getTask(db: Db, id: string): TaskRow | undefined {
+  return db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) as unknown as TaskRow | undefined
+}
+
+/** 仅用于明确失败（failed）任务的退避排期；uncertain 禁止调用本函数 */
+export function scheduleTaskRetry(
+  db: Db,
+  id: string,
+  input: { attempts: number; nextRetryAt: number; error: string; now?: number },
+): void {
+  db.prepare(
+    `UPDATE tasks
+     SET status = 'retry_wait', attempts = ?, next_retry_at = ?, last_error = ?, reason = ?, updated_at = ?
+     WHERE id = ?`,
+  ).run(input.attempts, input.nextRetryAt, input.error, input.error, input.now ?? Date.now(), id)
+}
+
+export function listDueRetryTasks(db: Db, now = Date.now(), limit = 50): TaskRow[] {
+  return db
+    .prepare(
+      `SELECT * FROM tasks
+       WHERE status = 'retry_wait' AND next_retry_at IS NOT NULL AND next_retry_at <= ?
+       ORDER BY priority ASC, next_retry_at ASC LIMIT ?`,
+    )
+    .all(now, limit) as unknown as TaskRow[]
+}
+
+/** 只要该任务曾有任何 pending / confirmed / uncertain 发送记录，就严禁再次发送 */
+export function hasNonFailedSendForTask(db: Db, taskId: string): boolean {
+  const row = db
+    .prepare("SELECT 1 AS hit FROM sends WHERE task_id = ? AND status IN ('pending', 'confirmed', 'uncertain') LIMIT 1")
+    .get(taskId) as { hit: number } | undefined
+  return Boolean(row?.hit)
 }
 
 export function recoverTasks(db: Db, now = Date.now()): number {
@@ -392,7 +429,8 @@ export function beginSend(db: Db, input: { operationId: string; eventId?: string
   db.prepare(
     `INSERT INTO sends (operation_id, event_id, task_id, target_json, status, at)
      VALUES (?,?,?,?, 'pending', ?)
-     ON CONFLICT(operation_id) DO NOTHING`,
+     ON CONFLICT(operation_id) DO UPDATE SET status = 'pending', code = NULL, at = excluded.at
+     WHERE sends.status = 'failed' AND sends.code = 'E_INPUT_NOT_EMPTY'`,
   ).run(input.operationId, n(input.eventId), n(input.taskId), JSON.stringify(input.target ?? null), input.at)
 }
 
@@ -453,4 +491,83 @@ export function lastSendAtForTarget(db: Db, targetKey: string): number | undefin
     .prepare('SELECT MAX(at) AS t FROM sends WHERE target_json LIKE ?')
     .get(`%${targetKey}%`) as { t: number | null }
   return row.t == null ? undefined : Number(row.t)
+}
+
+export interface ConversationTurn {
+  role: 'user' | 'assistant'
+  speaker: string
+  text: string
+  at: number
+}
+
+/**
+ * 按会话物理隔离读取近期收发对话（仅限 dm 或 group，严禁跨会话混合）。
+ * 入站取自 events 表，出站取自已确认发送（status='sent'）的 drafts 表。
+ */
+export function listRecentConversationTurns(
+  db: Db,
+  input: { surface: 'dm' | 'group'; conversationId?: string; groupId?: string; excludeEventId?: string; limit?: number },
+): ConversationTurn[] {
+  const limit = Math.max(1, Math.min(30, input.limit ?? 10))
+  const turns: ConversationTurn[] = []
+
+  if (input.surface === 'dm' && input.conversationId) {
+    const incoming = db
+      .prepare(
+        `SELECT id, at, actor_id, actor_name, text FROM events
+         WHERE type = 'dm.received' AND conversation_id = ? AND text IS NOT NULL AND TRIM(text) != ''
+         ORDER BY at DESC LIMIT ?`,
+      )
+      .all(input.conversationId, limit + 1) as Array<Record<string, unknown>>
+    for (const r of incoming) {
+      if (input.excludeEventId && String(r.id) === input.excludeEventId) continue
+      turns.push({
+        role: 'user',
+        speaker: String(r.actor_name || r.actor_id || '对方'),
+        text: String(r.text),
+        at: Number(r.at),
+      })
+    }
+    const targetPattern = `%"kind":"dm","conversationId":"${input.conversationId}"%`
+    const outgoing = db
+      .prepare(
+        `SELECT content, updated_at FROM drafts
+         WHERE status = 'sent' AND target_json LIKE ? AND TRIM(content) != ''
+         ORDER BY updated_at DESC LIMIT ?`,
+      )
+      .all(targetPattern, limit) as Array<Record<string, unknown>>
+    for (const r of outgoing) {
+      turns.push({ role: 'assistant', speaker: '我(AI分身)', text: String(r.content), at: Number(r.updated_at) })
+    }
+  } else if (input.surface === 'group' && input.groupId) {
+    const incoming = db
+      .prepare(
+        `SELECT id, at, actor_id, actor_name, text FROM events
+         WHERE type IN ('group.received', 'group.mention') AND group_id = ? AND text IS NOT NULL AND TRIM(text) != ''
+         ORDER BY at DESC LIMIT ?`,
+      )
+      .all(input.groupId, limit + 1) as Array<Record<string, unknown>>
+    for (const r of incoming) {
+      if (input.excludeEventId && String(r.id) === input.excludeEventId) continue
+      turns.push({
+        role: 'user',
+        speaker: String(r.actor_name || r.actor_id || '群成员'),
+        text: String(r.text),
+        at: Number(r.at),
+      })
+    }
+    const targetPattern = `%"kind":"group","groupId":"${input.groupId}"%`
+    const outgoing = db
+      .prepare(
+        `SELECT content, updated_at FROM drafts
+         WHERE status = 'sent' AND target_json LIKE ? AND TRIM(content) != ''
+         ORDER BY updated_at DESC LIMIT ?`,
+      )
+      .all(targetPattern, limit) as Array<Record<string, unknown>>
+    for (const r of outgoing) {
+      turns.push({ role: 'assistant', speaker: '我(AI分身)', text: String(r.content), at: Number(r.updated_at) })
+    }
+  }
+
+  return turns.sort((a, b) => a.at - b.at).slice(-limit)
 }

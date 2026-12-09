@@ -29,6 +29,8 @@ export interface CommentNode {
   at?: number
   replyCount?: number
   replies?: CommentNode[]
+  /** 已知回复过该评论楼的作者 UID 列表（用于 skipOwnerReplied / skipAvatarReplied） */
+  repliedAuthorIds?: string[]
   mentionIds?: string[]
 }
 
@@ -83,7 +85,15 @@ export interface NotificationRow {
  * 通道契约：上层只依赖这里。
  * 推送 / DOM / 轮询三种来源对上层透明（决策 D1）。
  */
+export interface UpstreamChannelApi {
+  readonly methods: readonly string[]
+  readonly commands: readonly string[]
+  invoke(method: string, args?: Record<string, unknown>): Promise<unknown>
+}
+
 export interface DouyinChannel {
+  readonly backend?: 'upstream' | 'legacy'
+  readonly upstream?: UpstreamChannelApi
   readonly role: AccountRole
   readonly readOnly: boolean
 
@@ -93,6 +103,7 @@ export interface DouyinChannel {
   listComments(input: { workId: string; cursor?: string; limit?: number }): Promise<CommentPage>
   readThread(input: { workId: string; commentId: string }): Promise<CommentNode[]>
   getWork(input: { workId: string }): Promise<WorkMeta>
+  listUserWorks?(input?: { uid?: string; secUid?: string; limit?: number }): Promise<WorkMeta[]>
   fetchMedia(input: { workId: string }): Promise<MediaRef[]>
   extractFrames(input: { workId: string; seconds?: number[]; fps?: number; maxEdge?: number }): Promise<Frame[]>
 

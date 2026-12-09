@@ -1,0 +1,5 @@
+梗百科词库来源说明
+
+功能移植来源：thawline/dsh-memewiki（MIT，https://github.com/thawline/dsh-memewiki）。本模块对其 DSH 插件功能做 Aurabot 模块适配。
+
+数据文件 memes.db：6668 条词条，数据由 cnmeme.wiki 整理，源文件注明构建于 2026-10-26。词库数据版权归原作者与 cnmeme.wiki；本项目仅做格式适配与读取，不主张其版权。

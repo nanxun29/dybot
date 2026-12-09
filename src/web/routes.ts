@@ -1,4 +1,6 @@
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Db } from '../store/db.ts'
+import type { DouyinChannel } from '../channel/contract.ts'
 import type { DouyinConfig } from '../config/schema.ts'
 import { validateConfig } from '../config/validate.ts'
 import { createMemoryStore } from '../agent/memory.ts'
@@ -15,6 +17,8 @@ export interface WebRequest {
   query?: Record<string, string | undefined>
   body?: unknown
   headers?: Record<string, string | undefined>
+  /** 仅由 DSH webServer 注入真实 Peer 时置 true，绝不从 HTTP 请求头信任 */
+  dshAuthenticated?: boolean
 }
 
 export interface WebResponse {
@@ -33,6 +37,7 @@ export interface Route {
 export interface WebDeps {
   db: Db
   getConfig: () => DouyinConfig
+  getChannels?: () => { owner: DouyinChannel; avatar: DouyinChannel }
   setConfig?: (next: DouyinConfig) => { ok: boolean; errors: Array<{ path: string; message: string }> }
   capabilities?: Array<{ id: string; support: string; reason?: string }>
   /** 动态能力清单（优先于静态数组） */
@@ -45,6 +50,7 @@ export interface WebDeps {
   /** 急停开关（真实生效：改配置里的 emergencyStop） */
   setEmergencyStop?: (on: boolean) => { ok: boolean; errors: Array<{ path: string; message: string }> }
   /** 批准草稿后的真实发送（重新过闸门，不信任草稿生成时的判断） */
+  draftEvent?: (id: string) => Promise<{ status: string; reason: string }>
   sendDraft?: (id: string) => Promise<{ status: string; reason: string }>
   now?: () => number
 }
@@ -58,6 +64,7 @@ export function createRoutes(deps: WebDeps): Route[] {
   const persona = createPersonaStore(deps.db)
 
   const guard = (req: WebRequest): WebResponse | undefined => {
+    if (req.dshAuthenticated === true) return undefined // 已通过 DSH 宿主认证的 Peer，免输第二遍令牌
     const token = deps.adminToken?.()
     if (!token) return undefined // 未配置：允许（能力清单会标注未受保护）
     const got = req.headers?.['x-dybo-token'] ?? req.query?.token
@@ -66,6 +73,37 @@ export function createRoutes(deps: WebDeps): Route[] {
   }
 
   const raw: Route[] = [
+    {
+      method: 'GET', path: '/api/douyin/upstream',
+      handler: () => {
+        const channels = deps.getChannels?.()
+        return ok({ items: channels ? Object.entries(channels).map(([role, channel]) => ({
+          role, backend: channel.backend ?? (channel.upstream ? 'upstream' : 'legacy'),
+          methods: channel.upstream?.methods ?? [], commands: channel.upstream?.commands ?? [],
+        })) : [] })
+      },
+    },
+    {
+      method: 'POST', path: '/api/douyin/upstream',
+      handler: async req => {
+        const body = req.body as { role?: string; method?: string; args?: Record<string, unknown> } | undefined
+        if (!body || !['owner', 'avatar'].includes(body.role ?? '') || typeof body.method !== 'string') return bad('需要 role 与 method')
+        const channel = deps.getChannels?.()[body.role as 'owner' | 'avatar']
+        if (!channel?.upstream) return { status: 503, body: { error: '完整上游通道未连接' } }
+        if (!channel.upstream.methods.includes(body.method)) return bad('未知的上游方法')
+        if (body.args && (typeof body.args !== 'object' || Array.isArray(body.args))) return bad('args 必须是对象')
+        const args = body.args ?? {}
+        const writeMethods = new Set(['like','favorite','comment','commentReply','commentDelete','dmSend','notifyReply','smsCode'])
+        const preview = (['like','favorite'].includes(body.method) && args.dryRun === true) || (body.method === 'comment' && args.draftOnly !== false)
+        if (writeMethods.has(body.method)) {
+          if (channel.readOnly) return { status: 403, body: { error: 'owner_readonly' } }
+          const cfg = deps.getConfig()
+          if (!preview && (!cfg.runtime.enabled || cfg.runtime.emergencyStop || !['auto','approval'].includes(cfg.runtime.mode))) return bad('当前模式不允许真实写入；预览和草稿入口仍可使用')
+          if (!preview && args.confirm !== true) return bad('真实写入需要 confirm:true')
+        }
+        return ok(await channel.upstream.invoke(body.method, args))
+      },
+    },
     {
       method: 'GET',
       path: '/api/douyin/dashboard',
@@ -109,6 +147,20 @@ export function createRoutes(deps: WebDeps): Route[] {
       },
     },
     {
+      method: 'POST',
+      path: '/api/douyin/inbox/draft',
+      handler: async (req) => {
+        const id = (req.body as { eventId?: unknown } | undefined)?.eventId
+        if (typeof id !== 'string' || !id) return bad('需要 eventId')
+        if (deps.getConfig().runtime.mode !== 'draft') return bad('仅在全局 draft 模式下可为观察事件生成草稿')
+        const event = deps.db.prepare('SELECT status FROM events WHERE id = ?').get(id) as { status: string } | undefined
+        if (!event) return { status: 404, body: { error: '事件不存在' } }
+        if (event.status !== 'recorded') return bad('只允许处理已观察记录的事件')
+        if (!deps.draftEvent) return { status: 501, body: { error: '草稿生成未接线' } }
+        return ok(await deps.draftEvent(id))
+      },
+    },
+    {
       method: 'GET',
       path: '/api/douyin/config',
       handler: () => ok(deps.getConfig()),
@@ -141,7 +193,14 @@ export function createRoutes(deps: WebDeps): Route[] {
       method: 'POST',
       path: '/api/douyin/persona',
       handler: (req) => {
-        const body = req.body as { name?: string; identity?: string; traits?: string[]; style?: string } | undefined
+        const body = req.body as
+          | { rollbackVersion?: number; name?: string; identity?: string; traits?: string[]; style?: string; boundaries?: string[] }
+          | undefined
+        if (typeof body?.rollbackVersion === 'number' && Number.isInteger(body.rollbackVersion) && body.rollbackVersion > 0) {
+          const rolled = persona.rollback('main', body.rollbackVersion)
+          if (!rolled) return { status: 404, body: { error: `人格版本 v${body.rollbackVersion} 不存在` } }
+          return ok({ saved: true, rollback: true, version: rolled.version })
+        }
         if (!body?.name || !body.identity) return bad('name 与 identity 必填')
         const saved = persona.save(
           {
@@ -149,6 +208,7 @@ export function createRoutes(deps: WebDeps): Route[] {
             identity: body.identity,
             traits: body.traits ?? [],
             style: body.style ?? '',
+            boundaries: body.boundaries ?? [],
           },
           'main',
           now(),
@@ -200,7 +260,8 @@ export function createRoutes(deps: WebDeps): Route[] {
         if (!body?.id || !body.action) return bad('需要 id 与 action')
         const draft = getDraft(deps.db, body.id)
         if (!draft) return { status: 404, body: { error: '草稿不存在' } }
-        if (draft.status !== 'pending') return bad(`草稿状态为 ${draft.status}，不能再次处理`)
+        const retryBeforeInput = body.action === 'approve' && draft.status === 'send_failed' && draft.reason === 'E_INPUT_NOT_EMPTY'
+        if (draft.status !== 'pending' && !retryBeforeInput) return bad(`草稿状态为 ${draft.status}，不能再次处理`)
 
         if (body.action === 'edit') {
           if (typeof body.content !== 'string' || !body.content.trim()) return bad('编辑需要 content')
@@ -426,11 +487,79 @@ export function createRoutes(deps: WebDeps): Route[] {
   }))
 }
 
-/** 把路由适配成 ctx.webServer.register 需要的形状 */
+type AuthRequestLike = {
+  headers?: Headers | Readonly<Record<string, string | readonly string[] | undefined>>
+  url?: URL
+}
+
+function hasExplicitAdminToken(request: AuthRequestLike | undefined): boolean {
+  if (!request) return false
+  const h = request.headers
+  if (h) {
+    if (typeof (h as Headers).get === 'function') {
+      if ((h as Headers).get('x-dybo-token')) return true
+    } else {
+      const rec = h as Readonly<Record<string, string | readonly string[] | undefined>>
+      for (const [k, v] of Object.entries(rec)) {
+        if (k.toLowerCase() === 'x-dybo-token' && (Array.isArray(v) ? v.some(Boolean) : Boolean(v))) return true
+      }
+    }
+  }
+  return Boolean(request.url?.searchParams?.get('token'))
+}
+
+/** DSH WebServer registers one Node HTTP handler per path, not per method. */
 export function toServerRoutes(routes: Route[]) {
-  return routes.map((r) => ({
-    method: r.method,
-    path: r.path,
-    handler: async (req: { query?: Record<string, string>; body?: unknown }) => r.handler(req),
+  return [...new Set(routes.map((r) => r.path))].map((path) => ({
+    kind: 'exact' as const,
+    // 混合鉴权：/console 供容器健康检查与兜底页访问保持 anonymous；
+    // /api/* 若携带显式 x-dybo-token/?token= 则放给业务 guard 核验 DYBO_ADMIN_TOKEN，
+    // 否则走 DSH required 鉴权（DSH 内登录态免输第二遍密码，未登录外部请求由 DSH 直接 401 拦下）。
+    auth: path.startsWith('/api/')
+      ? ((request: AuthRequestLike) => (hasExplicitAdminToken(request) ? 'anonymous' : 'required'))
+      : ('anonymous' as const),
+    path,
+    handler: async (req: IncomingMessage, res: ServerResponse, peer?: unknown): Promise<void> => {
+      const matches = routes.filter((r) => r.path === path)
+      const route = matches.find((r) => r.method === req.method)
+      const respond = (response: WebResponse) => {
+        res.writeHead(response.status, { 'Content-Type': response.contentType ?? 'application/json; charset=utf-8' })
+        res.end(response.contentType?.startsWith('text/html') ? String(response.body) : JSON.stringify(response.body))
+      }
+      if (!route) {
+        req.resume()
+        res.setHeader('Allow', matches.map((r) => r.method).join(', '))
+        respond({ status: 405, body: { error: 'method_not_allowed' } })
+        return
+      }
+      try {
+        const url = new URL(req.url ?? path, 'http://localhost')
+        const headers = Object.fromEntries(Object.entries(req.headers).map(([key, value]) => [key, Array.isArray(value) ? value.join(',') : value]))
+        let body: unknown
+        if (req.method !== 'GET') {
+          const chunks: Buffer[] = []
+          let bytes = 0
+          for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+            bytes += buf.length
+            if (bytes > 1024 * 1024) { req.resume(); respond({ status: 413, body: { error: 'body_too_large' } }); return }
+            chunks.push(buf)
+          }
+          const raw = Buffer.concat(chunks).toString('utf8')
+          if (raw.trim()) {
+            try { body = JSON.parse(raw) } catch { respond({ status: 400, body: { error: 'invalid_json' } }); return }
+          }
+        }
+        respond(await route.handler({
+          query: Object.fromEntries(url.searchParams),
+          headers,
+          body,
+          dshAuthenticated: peer !== undefined && peer !== null,
+        }))
+      } catch {
+        if (!res.headersSent) respond({ status: 500, body: { error: 'internal_error' } })
+        else res.end()
+      }
+    },
   }))
 }

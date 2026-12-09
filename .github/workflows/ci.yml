@@ -10,10 +10,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Preserve exact vendored Git blobs (override nested .gitattributes)
+        run: |
+          printf '\nvendor/** -text\n' >> .git/info/attributes
+          rm -rf vendor
+          git checkout -- vendor
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
-      - run: npm install --no-audit --no-fund
+          node-version: '24'
+      - run: npm ci --no-audit --no-fund
+      - name: Verify complete pinned upstream snapshots
+        run: npm run verify:upstreams
+      - name: Original upstream regression suite
+        run: npm run test:upstream
       - name: TypeScript
         run: npx tsc --noEmit
       - name: Tests
@@ -21,3 +30,27 @@ jobs:
       - name: Env probe (informational)
         run: node --experimental-strip-types probes/env-probe.ts
         continue-on-error: true
+
+  host-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Preserve exact vendored Git blobs (override nested .gitattributes)
+        run: |
+          printf '\nvendor/** -text\n' >> .git/info/attributes
+          rm -rf vendor
+          git checkout -- vendor
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install pinned DSH services for keyless integration
+        run: >-
+          npm install --prefix "$RUNNER_TEMP/dybot-dsh" --no-audit --no-fund --ignore-scripts
+          @deepseek-ai/dsh-agent-loop@0.2.3-alpha.4
+          @deepseek-ai/dsh-host-webserver@0.2.3-alpha.4
+          @deepseek-ai/dsh-system-prompt@0.2.3-alpha.4
+          @deepseek-ai/dsh-tools@0.2.3-alpha.4
+          @deepseek-ai/dsh-tool-registry-native@0.2.3-alpha.4
+          @deepseek-ai/dsh-session-data-persisted@0.2.3-alpha.4
+      - name: Real DSH load, tool loop, HTTP and unload (no model API)
+        run: node probes/dsh-smoke.mjs --modules "$RUNNER_TEMP/dybot-dsh"

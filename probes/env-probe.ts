@@ -48,6 +48,7 @@ try {
   const db = new DatabaseSync(':memory:')
   db.exec('CREATE TABLE t(a)')
   db.exec('CREATE VIRTUAL TABLE fts USING fts5(x)')
+  db.close()
   results.push({ name: 'node:sqlite', status: 'ok', detail: 'DatabaseSync + FTS5 可用（本项目只用普通表 + 自研 BM25）' })
 } catch (e) {
   results.push({ name: 'node:sqlite', status: 'error', detail: String((e as Error).message) })
@@ -74,13 +75,15 @@ if (docker) {
   try {
     const v = execFileSync('docker', ['version', '--format', '{{.Server.Version}}'], {
       encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
+      stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 8000,
     }).trim()
     dockerDetail = `client ✓ / daemon ${v}`
     results.push({ name: 'docker', status: 'ok', detail: dockerDetail })
-  } catch {
-    results.push({ name: 'docker', status: 'error', detail: 'client 存在但 daemon 未运行 → 容器方案无法在本机验证' })
+  } catch (error) {
+    const e = error as Error & { stderr?: Buffer | string }
+    const detail = String(e.stderr ?? e.message).slice(0, 500)
+    results.push({ name: 'docker', status: 'error', detail: `client 存在但无法访问 daemon（可能未启动或 IPC 权限受限）：${detail}` })
   }
 } else {
   results.push({ name: 'docker', status: 'missing', detail: dockerDetail })

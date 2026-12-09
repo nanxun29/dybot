@@ -1,5 +1,7 @@
 # 探针记录（真实结果，不是计划）
 
+> **2026-12-08 本轮更新**：生命周期/恢复/并发隔离修复、198 项回归、真实 FFmpeg 与 DSH keyless 集成结果见 [readiness.md](./readiness.md)。下方保留历史阶段记录；抖音账号与 Linux 长跑仍未验收。
+
 > 每条记录都注明：**在哪台机器、什么时间、跑的命令、原始输出要点、结论**。
 > 状态词只有六种，不允许含糊：
 > **已实现**（代码在仓库里）· **Mock 验证**（单测用假通道跑通）· **真实环境验证**（真浏览器/真容器跑通）·
@@ -284,3 +286,18 @@ node --experimental-strip-types probes/ws-coverage.ts --endpoint http://127.0.0.
 | DSH 多模态调用 | **尚未验证**（无 DSH 运行时，V13） |
 | 抖音私信/群聊/评论/@ 真实事件 | **尚未验证**（无登录态） |
 | Owner 通知字段完整性 | **尚未验证**（工具已就绪） |
+
+---
+
+## 2026-12-09 真机容器探针补采（V9 / V11 / V12&V16 / V13 / V14）
+
+环境：Linux 容器 `dsh-aurabot-douyin/app:local`（Node `v24.23.0` + FFmpeg），连接已登录的 `browser-owner` 与 `browser-avatar` sidecar。
+
+| 项 | 结论（六态） | 实测要点 |
+|---|---|---|
+| **V13** DSH 多模态图片入参 + `deepseek-flash` 视觉 | **真实环境验证** ✅ | 新增 `probes/dsh-vision-smoke.mjs`（FFmpeg 合成 320×180 蓝底红块 PNG → DSH `attachments.saveImage` → `deepseek-official` / `deepseek-flash`）。实测 `attachmentsInjected=true`，模型准确回复「背景蓝色，中间矩形红色。」（`passed=true`）。 |
+| **V14** 作品评论列表与 `text_extra` | **真实环境验证** ✅（React Fiber 路径） | 直接页内 `fetch('/aweme/v1/web/comment/list/')` 返回 HTTP 200 / `status_code=0` 但 `comments=[]`（无签名参数被服务端静默过滤）；页面 DOM `[data-e2e="comment-item"]` 渲染 12 条评论，其 React Fiber `commentInfo` 包含完整 `cid`、`user.uid`、`user.nickname`、`text`、`textExtra`（`@` 解析）、`replyId`、`replyTotal`、`createTime`。`readCommentsScript` 已接入该路径。 |
+| **V11** 群聊结构与 `@` 闭环 | **真实环境验证** ✅ | 测试群 `7717004447167070757`（仅 Owner `82166024912` 与 Avatar `7497125513350530106` 两成员）：`readMessagesScript` 通过 React Fiber 成功提取群消息 `mentionedUsers` / `ext['s:mentioned_users']` / `parsedContent.richTextInfos`（`infoType===1`）与 `quoteSeq`；Owner 在群内原生 `@西街长安` 后，`AvatarGroupWatcher` 自动识别为 `group.mention` 并路由到独立会话 `dy:7497125513350530106:group:7717004447167070757`，`deepseek-flash` 生成待审草稿，人工编辑 `@南浔 收到` 并批准后正式发送到群内且回读命中（`status=sent, reason=confirmed`），测毕恢复 `observe`。 |
+| **V12 / V16** 抖音真实 WS 覆盖 | **部分支持**（业务走 DOM + 轮询） | 对已打开的 Avatar `/chat` 跑 20s `probes/ws-coverage.ts --target-url /chat` 观测到 `0` 明文帧（既有 WS 在 `Network.enable` 前建立，且 IM 推送非明文 JSON）。坐实业务以 DOM/轮询（`source=poll`）为主，不宣称实时推送。 |
+| **V9** Owner 通知面板字段 | **尚未验证 / 旧选择器失效** | Owner 主页 header 存在 `[data-e2e="something-button"]`（文本“通知”），但上游 `notifyList` 返回 `E_SELECTOR_MISS`，点击/悬停未打开 `[data-e2e="listDlgTest-container"]`。因此 CreatorWatch 主路径采用「Owner 主页 `[data-e2e="user-post-list"]` 自动发现作品（实测 72 项）+ 评论轮询」，不将通知面板作为唯一触发源。 |
+| **作品评论定向回复与范围锁**（`workId=7705836040930126457`） | **真实环境验证** ✅ | 1. 读与隔离：`/video/7705836040930126457` 重定向至 `/note/7705836040930126457`，`listComments` 准确读出全部评论含 Avatar 自身评论 `cid=7717004960487473977`（`1111`）；三层范围锁（`workWhitelist` + `ownerMentionsAvatar` + `allowedUsers=[Owner]`）对作品下其余 6 条他人评论 100% 拒绝（`allowedCount=0`）。<br>2. 首次风控对照与根因：初次用测试味文案（`@南浔 评论闭环测试：小号定向回复验收`）+ JS 合成 `el.click()` + 0ms `insertText` 提交时，触发 `passport/safe/query_decision/`（`verify_scene="comment"`）。<br>3. 真实交互修复后实测通过：将评论展开/回复/提交改为真实鼠标点击（`page.mouse.move` + `page.mouse.click`）与自然逐字输入节奏，并补齐 `detectChallengeScript`（命中拦截弹窗直接返回不可重试 `E_CHALLENGE_REQUIRED`）。以自然短句「哈哈收到啦」对小号自身评论 `cid=7717004960487473977` 复测：`/aweme/v1/web/comment/publish` 返回 HTTP 200 完整 JSON，`BrowserChannel.send(comment)` 直接返回 **`status="confirmed"`, `messageId="7717098086065521471"`**，响应 `reply_comment` 精确指向 `cid=7717004960487473977`，未触发验证弹窗，作品下其余所有他人评论零变动。 |

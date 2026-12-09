@@ -82,6 +82,10 @@ export function createMockChannel(opts: MockOptions): MockChannel {
       return meta
     },
 
+    async listUserWorks({ limit = 20 } = {}): Promise<WorkMeta[]> {
+      return Object.values(opts.works ?? {}).slice(0, limit)
+    },
+
     async fetchMedia({ workId }): Promise<MediaRef[]> {
       if (!opts.works?.[workId]) throw new NotSupportedError(`作品 ${workId} 不存在于 mock 数据`)
       return [{ kind: 'video', url: `mock://work/${workId}.mp4`, durationSeconds: opts.works?.[workId]?.durationSeconds }]

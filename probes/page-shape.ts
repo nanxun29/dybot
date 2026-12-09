@@ -31,10 +31,16 @@ const PRESETS: Record<string, string> = {
     });
   })()`,
   notify: `(() => {
-    // 评论区/通知面板结构：多级兜底，拿不到就如实说
-    const nodes = [...document.querySelectorAll('[data-e2e*=notice] li, [class*=notice] [class*=item], [class*=notification] li')].slice(0, 5);
+    // 评论区/通知面板结构：覆盖新版主站浮层与个人主页通知页
+    const panel = document.querySelector('[data-e2e="listDlgTest-container"]');
+    const nodes = [
+      ...(panel ? [...panel.querySelectorAll(':scope > div:nth-child(2) > div')] : []),
+      ...document.querySelectorAll('[data-e2e*=notice] li, [class*=notice] [class*=item], [class*=notification] li'),
+    ].slice(0, 8);
     return JSON.stringify({
       found: nodes.length > 0,
+      url: location.href,
+      hasListDlgPanel: Boolean(panel),
       count: nodes.length,
       reason: nodes.length ? '' : '未匹配到通知节点：需要人工确认面板是否已打开',
       items: nodes.map((n) => ({
@@ -42,7 +48,7 @@ const PRESETS: Record<string, string> = {
         attrs: [...n.attributes].reduce((a, x) => (a[x.name] = x.value.slice(0, 60), a), {}),
         links: [...n.querySelectorAll('a')].map((a) => a.getAttribute('href')).slice(0, 3),
         hasCommentId: /comment[_-]?id|commentId/i.test(n.innerHTML),
-        hasAwemeId: /aweme|video\\/\\d{6,}/i.test(n.innerHTML)
+        hasAwemeId: /aweme|video\\/\\d{6,}|modal_id=\\d{6,}/i.test(n.innerHTML)
       }))
     });
   })()`,
@@ -62,16 +68,36 @@ const PRESETS: Record<string, string> = {
     });
   })()`,
   groups: `(() => {
-    const rows = [...document.querySelectorAll('[class*=conversation] li, [data-e2e*=conversation], [class*=session-item]')].slice(0, 8);
+    const rows = [...document.querySelectorAll('[data-e2e="conversation-item"], [class*=conversation] li, [class*=session-item]')].slice(0, 15);
+    const items = rows.map((n) => {
+      const fKey = Object.keys(n).find((k) => k.startsWith('__reactFiber$'));
+      let fiber = fKey ? n[fKey] : null;
+      let conv = null;
+      for (let d = 0; fiber && d < 8; d++, fiber = fiber.return) {
+        if (fiber.memoizedProps && fiber.memoizedProps.conversation && fiber.memoizedProps.conversation.id) {
+          conv = fiber.memoizedProps.conversation;
+          break;
+        }
+      }
+      return {
+        nativeId: conv ? conv.id : (n.getAttribute('data-conversation-id') || ''),
+        conversationType: conv ? conv.type : null,
+        isGroup: conv ? conv.type === 2 : /群|group/i.test(n.innerHTML),
+        memberCount: conv && typeof conv.memberCount === 'number' ? conv.memberCount : null,
+        text: (n.innerText || '').replace(/\\s+/g, ' ').slice(0, 100),
+      };
+    });
+    const store = window.conversationStore;
     return JSON.stringify({
-      found: rows.length > 0,
+      found: items.length > 0,
       url: location.href,
-      reason: rows.length ? '' : '未匹配到会话列表：需要先打开 /chat',
-      items: rows.map((n) => ({
-        text: (n.innerText || '').replace(/\\s+/g, ' ').slice(0, 120),
-        attrs: [...n.attributes].reduce((a, x) => (a[x.name] = x.value.slice(0, 60), a), {}),
-        hasGroupHint: /群|group/i.test(n.innerHTML)
-      }))
+      totalRows: items.length,
+      groupCount: items.filter((x) => x.isGroup).length,
+      hasFetchParticipants: Boolean(store && typeof store.fetchParticipants === 'function'),
+      hasGroupNumberMap: Boolean(store && store.groupNumberMap),
+      reason: items.length ? '' : '未匹配到会话列表：需要先打开 /chat',
+      groups: items.filter((x) => x.isGroup).slice(0, 5),
+      sample: items.slice(0, 5)
     });
   })()`,
 }
@@ -79,10 +105,11 @@ const PRESETS: Record<string, string> = {
 async function main(): Promise<void> {
   const endpoint = arg('endpoint', 'http://127.0.0.1:9222')!
   const preset = arg('preset', 'login')!
+  const targetUrl = arg('target-url') ?? (preset === 'groups' ? '/chat' : undefined)
   const expression = PRESETS[preset]
   if (!expression) throw new Error(`未知 preset：${preset}（可选：${Object.keys(PRESETS).join(', ')}）`)
 
-  const { client } = await CdpClient.connect(endpoint)
+  const { client, target } = await CdpClient.connect(endpoint, { targetUrlIncludes: targetUrl })
   try {
     const res = (await client.send('Runtime.evaluate', {
       expression,
@@ -91,12 +118,12 @@ async function main(): Promise<void> {
     })) as { result?: { value?: string }; exceptionDetails?: { text?: string } }
 
     if (res.exceptionDetails) {
-      console.log(JSON.stringify({ preset, verdict: 'eval_error', detail: res.exceptionDetails.text }, null, 2))
+      console.log(JSON.stringify({ preset, targetUrl: target.url, verdict: 'eval_error', detail: res.exceptionDetails.text }, null, 2))
       process.exitCode = 1
       return
     }
     const value = res.result?.value
-    console.log(JSON.stringify({ preset, verdict: 'ok', data: value ? JSON.parse(value) : null }, null, 2))
+    console.log(JSON.stringify({ preset, targetUrl: target.url, verdict: 'ok', data: value ? JSON.parse(value) : null }, null, 2))
   } finally {
     client.close()
   }

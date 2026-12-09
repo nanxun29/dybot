@@ -1,0 +1,3 @@
+- insert:
+    - id: dybot-vision-smoke
+      name: file:///work/probes/dsh-vision-smoke.mjs

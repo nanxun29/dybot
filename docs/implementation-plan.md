@@ -1,5 +1,7 @@
 # 实施计划 v0.2
 
+> **2026-12-08 本轮更新**：生命周期/恢复/并发隔离修复、198 项回归、真实 FFmpeg 与 DSH keyless 集成结果见 [readiness.md](./readiness.md)。下方保留历史阶段记录；抖音账号与 Linux 长跑仍未验收。
+
 > 前置：[decisions.md](./decisions.md)（权威）· [architecture.md](./architecture.md) · [capability-matrix.md](./capability-matrix.md) · [configuration.md](./configuration.md)
 > **阶段 = 交付顺序，不是范围裁剪。** 14 项本期范围全部落在 P1–P6 内，无「下一期再说」。
 

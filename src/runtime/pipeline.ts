@@ -17,8 +17,12 @@ import {
   countSendsForTargetSince,
   countSendsSince,
   getDraft,
+  getTask,
+  hasNonFailedSendForTask,
   lastSendAtForTarget,
+  listDueRetryTasks,
   listQueuedTasks,
+  scheduleTaskRetry,
   updateDraft,
   createTask,
   getEvent,
@@ -66,6 +70,7 @@ export interface PipelineDeps {
   owner?: DouyinChannel
   scheduler?: Scheduler
   now?: () => number
+  signal?: AbortSignal
   /**
    * 生成回复正文。返回 undefined / 空串 → 任务停在 awaiting_agent。
    * 返回 `{reason}` 表示明确没生成（未接 Agent、Agent 跳过），会写进审计。
@@ -83,7 +88,25 @@ const startOfDay = (now: number): number => {
   return d.getTime()
 }
 
+/** 业务/安全拒绝类失败码：属于确定性拒绝，不应自动重试 */
+const NON_RETRYABLE_SEND_CODES = new Set([
+  'E_OWNER_READONLY',
+  'E_TARGET_UNVERIFIED',
+  'E_BAD_ARG',
+  'E_CONFIRM_REQUIRED',
+  'E_NOT_FOUND',
+  'E_AMBIGUOUS',
+  'E_STALE',
+  'E_QUOTA',
+  'E_DISABLED',
+  'E_INPUT_NOT_EMPTY',
+  'E_CHALLENGE_REQUIRED',
+])
+
 export class Pipeline {
+  private stopped = false
+  private active = new Set<Promise<unknown>>()
+  private recovery?: Promise<{ requeued: number; executed: number }>
   private readonly db: Db
   private readonly deps: PipelineDeps
   private readonly scheduler: Scheduler
@@ -96,6 +119,28 @@ export class Pipeline {
     this.now = deps.now ?? (() => Date.now())
   }
 
+  get busy(): boolean { return this.active.size > 0 }
+
+  stop(): void { this.stopped = true }
+
+  async whenIdle(): Promise<void> {
+    while (this.active.size) await Promise.allSettled([...this.active])
+  }
+
+  private track<T>(run: () => Promise<T>): Promise<T> {
+    const task = Promise.resolve().then(run)
+    this.active.add(task)
+    void task.then(() => this.active.delete(task), () => this.active.delete(task))
+    return task
+  }
+
+  private get stopping(): boolean { return this.stopped || Boolean(this.deps.signal?.aborted) }
+
+  useChannels(next: { owner?: DouyinChannel; avatar?: DouyinChannel }): void {
+    if (next.owner) this.deps.owner = next.owner
+    if (next.avatar) this.deps.avatar = next.avatar
+  }
+
   /** 装配真实 Agent 后替换 composer（bootstrap 成功后调用） */
   setCompose(fn: PipelineDeps['compose']): void {
     this.deps.compose = fn
@@ -105,11 +150,28 @@ export class Pipeline {
    * 进程启动时调用：把中断的任务重新排队**并执行**。
    * 只 requeue 不执行等于没恢复——重启后任务会永远躺在 queued 里。
    */
-  async resumeAndRun(): Promise<{ requeued: number; executed: number }> {
+  resumeAndRun(): Promise<{ requeued: number; executed: number }> {
+    if (this.stopping) return Promise.resolve({ requeued: 0, executed: 0 })
+    if (this.recovery) return this.recovery
+    const task = this.track(() => this.runRecovery())
+    this.recovery = task
+    void task.then(() => { this.recovery = undefined }, () => { this.recovery = undefined })
+    return task
+  }
+
+  private async runRecovery(): Promise<{ requeued: number; executed: number }> {
+    if (this.stopping) return { requeued: 0, executed: 0 }
     const requeued = this.resume()
+    // No composer: keep queued tasks recoverable instead of consuming them.
+    if (!this.deps.compose) {
+      this.audit({ stage: 'recovery', decision: 'awaiting_agent', reason: 'composer_not_ready', at: this.now() })
+      return { requeued, executed: 0 }
+    }
+    this.db.prepare("UPDATE tasks SET status = 'queued', updated_at = ? WHERE status = 'awaiting_agent' AND reason = 'composer_not_ready'").run(this.now())
     const pending = listQueuedTasks(this.db)
     let executed = 0
     for (const t of pending) {
+      if (this.stopping) break
       // 幂等由 op:<taskId> 的发送记录兜底：重复执行会在闸门处被 duplicate_operation 拦下
       const res = await this.scheduler.run(t.session_key, () =>
         this.execute(t.id, t.event_id, t.session_key, t.condition as TriggerCondition | undefined),
@@ -125,6 +187,37 @@ export class Pipeline {
       })
     }
     return { requeued, executed }
+  }
+
+  /** 执行已到期的明确失败重试任务（uncertain 绝不会进入 retry_wait） */
+  processDueRetries(): Promise<number> {
+    if (this.stopping || !this.deps.compose) return Promise.resolve(0)
+    return this.track(async () => {
+      const due = listDueRetryTasks(this.db, this.now())
+      let executed = 0
+      for (const t of due) {
+        if (this.stopping) break
+        if (hasNonFailedSendForTask(this.db, t.id)) {
+          setTaskStatus(this.db, t.id, 'blocked', 'non_failed_send_exists', this.now())
+          this.audit({ stage: 'retry', eventId: t.event_id, taskId: t.id, decision: 'blocked', reason: 'non_failed_send_exists', at: this.now() })
+          continue
+        }
+        const res = await this.scheduler.run(t.session_key, () =>
+          this.execute(t.id, t.event_id, t.session_key, t.condition as TriggerCondition | undefined),
+        )
+        executed += 1
+        this.audit({
+          stage: 'retry',
+          eventId: t.event_id,
+          taskId: t.id,
+          decision: 'retried',
+          reason: res.reason,
+          detail: { attempts: t.attempts },
+          at: this.now(),
+        })
+      }
+      return executed
+    })
   }
 
   /** 进程启动时调用：把中断的任务重新排队 */
@@ -145,7 +238,13 @@ export class Pipeline {
   }
 
   /** 事件入口。返回结果便于测试断言；生产可 fire-and-forget。 */
-  async ingest(input: Partial<ChannelEvent> & Pick<ChannelEvent, 'type'>): Promise<PipelineResult> {
+  ingest(input: Partial<ChannelEvent> & Pick<ChannelEvent, 'type'>): Promise<PipelineResult> {
+    if (this.stopping) return Promise.resolve({ status: 'blocked', reason: 'runtime_disposed' })
+    return this.track(() => this.ingestActive(input))
+  }
+
+  private async ingestActive(input: Partial<ChannelEvent> & Pick<ChannelEvent, 'type'>): Promise<PipelineResult> {
+    if (this.stopping) return { status: 'blocked', reason: 'runtime_disposed' }
     const cfg = this.deps.getConfig()
     const at = input.at ?? this.now()
     const actorId = input.actorId
@@ -251,10 +350,12 @@ export class Pipeline {
 
   /** 执行一个任务：回复决策 → 闸门 → 发送 */
   private async execute(taskId: string, eventId: string, sessionKey: string, condition?: TriggerCondition): Promise<PipelineResult> {
+    if (this.stopping) return { status: 'blocked', reason: 'runtime_disposed', eventId, taskId }
     const cfg = this.deps.getConfig()
     const stored = this.requireEvent(eventId)
 
     const composed = await this.deps.compose?.(stored, cfg)
+    if (this.stopping) return { status: 'blocked', reason: 'runtime_disposed', eventId, taskId }
     const text = typeof composed === 'string' ? composed : composed?.text
     if (!text) {
       const reason =
@@ -318,8 +419,11 @@ export class Pipeline {
       return { status: 'no_target', reason: 'no_target', eventId, taskId }
     }
 
-    const operationId = `op:${taskId}`
+    const taskRow = getTask(this.db, taskId)
+    const attemptIndex = taskRow?.attempts ?? 0
+    const operationId = attemptIndex > 0 ? `op:${taskId}:r${attemptIndex}` : `op:${taskId}`
     const existing = getSend(this.db, operationId)
+    const nonFailedExists = hasNonFailedSendForTask(this.db, taskId)
     const now = this.now()
     const targetKey = target.kind === 'comment' ? `${target.workId}:${target.commentId}` : target.kind === 'dm' ? target.conversationId : target.groupId
     const gate = gateDelivery({
@@ -335,7 +439,7 @@ export class Pipeline {
       stats: {
         sendsToday: countSendsSince(this.db, startOfDay(now)),
         lastSendAt: lastSendAt(this.db),
-        duplicateOperation: Boolean(existing),
+        duplicateOperation: Boolean(existing) || nonFailedExists,
         sendsToTargetLastHour: countSendsForTargetSince(this.db, targetKey, now - 3_600_000),
         lastSendToTargetAt: lastSendAtForTarget(this.db, targetKey),
       },
@@ -377,9 +481,34 @@ export class Pipeline {
       return { status: 'sent', reason: 'confirmed', eventId, taskId, receipt }
     }
 
-    const status: IngestStatus = receipt.status === 'uncertain' ? 'send_uncertain' : 'send_failed'
-    setTaskStatus(this.db, taskId, receipt.status, receipt.code, this.now())
-    return { status, reason: receipt.code ?? receipt.status, eventId, taskId, receipt }
+    const doneAt = this.now()
+    if (receipt.status === 'failed') {
+      const code = receipt.code ?? 'E_SEND'
+      const maxRetries = cfg.runtime.limits.maxTaskRetries ?? 3
+      const nextAttempts = attemptIndex + 1
+      if (maxRetries > 0 && nextAttempts <= maxRetries && !NON_RETRYABLE_SEND_CODES.has(code)) {
+        const baseMs = cfg.runtime.limits.retryBaseMs ?? 30_000
+        const maxMs = cfg.runtime.limits.retryMaxMs ?? 600_000
+        const delay = Math.min(maxMs, baseMs * 2 ** attemptIndex)
+        scheduleTaskRetry(this.db, taskId, { attempts: nextAttempts, nextRetryAt: doneAt + delay, error: code, now: doneAt })
+        this.audit({
+          stage: 'retry',
+          eventId,
+          taskId,
+          decision: 'scheduled',
+          reason: `${code} (attempt ${nextAttempts}/${maxRetries}, delay=${delay}ms)`,
+          detail: { attempts: nextAttempts, nextRetryAt: doneAt + delay },
+          at: doneAt,
+        })
+        return { status: 'send_failed', reason: code, eventId, taskId, receipt }
+      }
+      setTaskStatus(this.db, taskId, 'failed', code, doneAt)
+      return { status: 'send_failed', reason: code, eventId, taskId, receipt }
+    }
+
+    // uncertain 严禁自动重试，直接落终态等待人工确认
+    setTaskStatus(this.db, taskId, 'uncertain', receipt.code, doneAt)
+    return { status: 'send_uncertain', reason: receipt.code ?? receipt.status, eventId, taskId, receipt }
   }
 
   /**
@@ -388,7 +517,13 @@ export class Pipeline {
    * 关键点：**重新走一遍闸门**（不信任草稿生成时的判断），
    * 且用独立的 operationId（`draft:<id>`），与原任务的 `op:<taskId>` 互不覆盖。
    */
-  async sendDraft(draftId: string): Promise<PipelineResult> {
+  sendDraft(draftId: string): Promise<PipelineResult> {
+    if (this.stopping) return Promise.resolve({ status: 'blocked', reason: 'runtime_disposed' })
+    return this.track(() => this.sendDraftActive(draftId))
+  }
+
+  private async sendDraftActive(draftId: string): Promise<PipelineResult> {
+    if (this.stopping) return { status: 'blocked', reason: 'runtime_disposed' }
     const cfg = this.deps.getConfig()
     const draft = getDraft(this.db, draftId)
     if (!draft) return { status: 'blocked', reason: 'draft_not_found' }
@@ -421,7 +556,7 @@ export class Pipeline {
       stats: {
         sendsToday: countSendsSince(this.db, startOfDay(now)),
         lastSendAt: lastSendAt(this.db),
-        duplicateOperation: Boolean(existing),
+        duplicateOperation: Boolean(existing && !(existing.status === 'failed' && existing.code === 'E_INPUT_NOT_EMPTY')),
         sendsToTargetLastHour: countSendsForTargetSince(this.db, targetKey, now - 3_600_000),
         lastSendToTargetAt: lastSendAtForTarget(this.db, targetKey),
       },

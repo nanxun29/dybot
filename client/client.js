@@ -1,0 +1,1422 @@
+// 抖音分身 · DSH 网页侧边栏嵌入面板（零构建，直接复用 DSH 的 react 与 slots）
+// 视觉跟随 DSH 主题变量（--dsw-alias-* / --dsh-*），自动适配亮/暗色；
+// 鉴权：在 DSH 内通过同源登录态直接免输密码；未登录或外部环境按需使用管理员令牌（sessionStorage）。
+
+window.__ModuleLoader__.load({
+  id: 'dsh-aurabot-douyin',
+  factory: (require) => {
+    var module = { exports: {} }
+    var exports = module.exports
+    const React = require('react')
+    const { useState, useEffect, useCallback, useMemo, useRef, Fragment } = React
+    const h = React.createElement
+    const inject = ['slots']
+    const PANEL_ID = 'douyin'
+    const API = '/api/douyin'
+    const TOKEN_KEY = 'dybo_token'
+
+    // ---------------- 工具 ----------------
+    const cx = (...xs) => xs.filter(Boolean).join(' ')
+    const clone = (v) => JSON.parse(JSON.stringify(v))
+    const getPath = (obj, path) => path.split('.').reduce((o, k) => (o == null ? undefined : o[k]), obj)
+    const setPath = (obj, path, val) => {
+      const next = clone(obj)
+      let cur = next
+      const ks = path.split('.')
+      for (let i = 0; i < ks.length - 1; i++) {
+        if (cur[ks[i]] == null || typeof cur[ks[i]] !== 'object') cur[ks[i]] = {}
+        cur = cur[ks[i]]
+      }
+      cur[ks[ks.length - 1]] = val
+      return next
+    }
+    const fmtTime = (t) => {
+      if (!t) return '—'
+      const d = new Date(t)
+      return Number.isNaN(d.getTime()) ? String(t) : d.toLocaleString('zh-CN', { hour12: false })
+    }
+    const splitList = (s) =>
+      String(s || '')
+        .split(/[\n,，\s]+/)
+        .map((x) => x.trim())
+        .filter(Boolean)
+    const joinList = (arr) => (Array.isArray(arr) ? arr.join(', ') : '')
+
+    const getSavedToken = () => {
+      try { return sessionStorage.getItem(TOKEN_KEY) || '' } catch { return '' }
+    }
+    const saveToken = (v) => {
+      try {
+        if (v) sessionStorage.setItem(TOKEN_KEY, v)
+        else sessionStorage.removeItem(TOKEN_KEY)
+      } catch {}
+    }
+
+    async function api(path, opt) {
+      const opts = opt || {}
+      const headers = Object.assign({}, opts.headers || {})
+      const tok = getSavedToken()
+      if (tok) headers['x-dybo-token'] = tok
+      const res = await fetch(API + path, Object.assign({ cache: 'no-store', credentials: 'same-origin' }, opts, { headers }))
+      const text = await res.text()
+      let body = null
+      try { body = text ? JSON.parse(text) : null } catch { body = text }
+      if (!res.ok) {
+        const msg =
+          (body && typeof body === 'object' && (body.error || (Array.isArray(body.errors) && body.errors[0] && body.errors[0].message))) ||
+          'HTTP ' + res.status
+        const err = new Error(String(msg))
+        err.status = res.status
+        throw err
+      }
+      return body
+    }
+
+    // ---------------- 作用域样式（只注入一次） ----------------
+    const CSS = `
+.dy-root{--dy-accent:#3d7fd6;--dy-accent-2:#1d3b6f;--dy-tint:rgba(61,127,214,.10);--dy-tint-2:rgba(61,127,214,.18);
+  --dy-text:var(--dsw-alias-label-primary,#1f2328);--dy-sub:var(--dsw-alias-label-secondary,#57606a);--dy-dim:var(--dsw-alias-label-tertiary,#8b949e);
+  --dy-bg:var(--dsw-alias-bg-base,#fff);--dy-card:var(--dsw-alias-bg-layer-1,var(--dsw-alias-card-fill,#fff));--dy-card-2:var(--dsw-alias-bg-layer-2,#f6f8fa);
+  --dy-line:var(--dsw-alias-border-l1,rgba(0,0,0,.09));--dy-line-2:var(--dsw-alias-border-l2,rgba(0,0,0,.15));
+  --dy-ok:var(--dsw-alias-state-done-primary,var(--dsw-alias-state-success-primary,#1a7f37));
+  --dy-warn:var(--dsw-alias-state-warn-primary,#bf8700);
+  --dy-err:var(--dsw-alias-state-error-primary,#cf222e);
+  --dy-hover:var(--dsw-alias-interactive-bg-hover,rgba(0,0,0,.04));
+  height:100%;overflow:auto;background:var(--dy-bg);color:var(--dy-text);font-size:13px;line-height:1.6;
+  padding:var(--dsh-frame-top-clearance,20px) 0 56px;box-sizing:border-box;font-family:var(--dsh-font-family-text,system-ui,-apple-system,sans-serif)}
+body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy-tint:rgba(106,166,239,.12);--dy-tint-2:rgba(106,166,239,.22);--dy-card-2:rgba(255,255,255,.04);--dy-line:rgba(255,255,255,.10);--dy-line-2:rgba(255,255,255,.18)}
+.dy-wrap{max-width:1080px;margin:0 auto;padding:0 24px}
+.dy-hero{display:flex;align-items:center;gap:16px;padding:18px 20px;border-radius:16px;border:1px solid var(--dy-line);
+  background:linear-gradient(125deg,var(--dy-tint-2),var(--dy-tint) 45%,transparent 80%),var(--dy-card);flex-wrap:wrap}
+.dy-badge{width:52px;height:52px;border-radius:14px;display:flex;align-items:center;justify-content:center;
+  background:var(--dy-accent);color:#fff;flex:none;box-shadow:0 4px 14px rgba(61,127,214,.28)}
+.dy-hero-main{flex:1;min-width:220px}
+.dy-hero h1{margin:0;font-size:19px;font-weight:650;color:var(--dy-text)}
+.dy-sub{color:var(--dy-sub);font-size:12.5px;margin-top:2px}
+.dy-pills{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.dy-pill{display:inline-flex;align-items:center;gap:6px;padding:2px 10px;border-radius:999px;font-size:12px;background:var(--dy-card-2);border:1px solid var(--dy-line);color:var(--dy-sub)}
+.dy-pill.ok{color:var(--dy-ok);border-color:rgba(26,127,55,.35)}
+.dy-pill.warn{color:var(--dy-warn);border-color:rgba(191,135,0,.35)}
+.dy-pill.err{color:var(--dy-err);border-color:rgba(207,34,46,.35)}
+.dy-dot{width:7px;height:7px;border-radius:50%;background:var(--dy-dim)}
+.dy-dot.ok{background:var(--dy-ok)}.dy-dot.warn{background:var(--dy-warn)}.dy-dot.err{background:var(--dy-err)}
+.dy-hero-side{display:flex;flex-direction:column;gap:8px;align-items:flex-end}
+.dy-seg{display:inline-flex;border:1px solid var(--dy-line-2);border-radius:9px;overflow:hidden;background:var(--dy-card)}
+.dy-seg button{border:0;background:transparent;padding:5px 11px;font:inherit;font-size:12.5px;color:var(--dy-sub);cursor:pointer;border-left:1px solid var(--dy-line)}
+.dy-seg button:first-child{border-left:0}
+.dy-seg button.on{background:var(--dy-tint-2);color:var(--dy-accent-2);font-weight:600}
+.dy-tabs{display:flex;gap:3px;margin:16px 0;padding:4px;border-radius:12px;background:var(--dy-card-2);border:1px solid var(--dy-line);overflow-x:auto;position:sticky;top:0;z-index:5}
+.dy-tab{flex:none;border:0;background:transparent;color:var(--dy-sub);padding:6px 12px;border-radius:8px;font-size:13px;cursor:pointer;white-space:nowrap;display:inline-flex;align-items:center;gap:6px}
+.dy-tab:hover{background:var(--dy-hover);color:var(--dy-text)}
+.dy-tab.on{background:var(--dy-card);color:var(--dy-accent-2);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.08),0 0 0 1px var(--dy-line)}
+.dy-count{font-size:11px;padding:0 6px;border-radius:999px;background:var(--dy-tint-2);color:var(--dy-accent-2);font-weight:600}
+.dy-grid{display:grid;gap:12px}
+.dy-g4{grid-template-columns:repeat(auto-fit,minmax(160px,1fr))}
+.dy-g2{grid-template-columns:repeat(auto-fit,minmax(320px,1fr))}
+.dy-card{background:var(--dy-card);border:1px solid var(--dy-line);border-radius:14px;padding:15px 17px}
+.dy-card h3{margin:0 0 6px;font-size:14px;font-weight:620;display:flex;align-items:center;gap:8px;justify-content:space-between}
+.dy-stat .n{font-size:24px;font-weight:650;color:var(--dy-accent-2);font-variant-numeric:tabular-nums;margin-top:2px}
+.dy-stat .l{color:var(--dy-sub);font-size:12px}
+.dy-row{display:flex;align-items:flex-start;gap:14px;padding:10px 0;border-top:1px solid var(--dy-line)}
+.dy-row:first-of-type{border-top:0}
+.dy-label{flex:0 0 185px;padding-top:4px}
+.dy-label b{display:block;font-weight:560}
+.dy-label small{display:block;color:var(--dy-dim);font-size:11.5px;margin-top:2px}
+.dy-ctl{flex:1;min-width:0;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.dy-flex{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.dy-input,.dy-select,.dy-textarea{border:1px solid var(--dy-line-2);border-radius:8px;padding:6px 10px;background:var(--dy-card);color:var(--dy-text);font:inherit;outline:none;box-sizing:border-box}
+.dy-input:focus,.dy-select:focus,.dy-textarea:focus{border-color:var(--dy-accent);box-shadow:0 0 0 3px var(--dy-tint-2)}
+.dy-input{width:230px;max-width:100%}.dy-input.sm{width:96px}.dy-input.wide{width:100%}
+.dy-textarea{width:100%;min-height:84px;resize:vertical;font-family:var(--dsh-font-family-code,ui-monospace,monospace);font-size:12.5px}
+.dy-btn{border:1px solid var(--dy-line-2);background:var(--dy-card);color:var(--dy-text);padding:5px 12px;border-radius:8px;font:inherit;font-size:12.5px;cursor:pointer;display:inline-flex;align-items:center;gap:5px;white-space:nowrap;text-decoration:none}
+.dy-btn:hover{background:var(--dy-hover)}
+.dy-btn:disabled{opacity:.5;cursor:default}
+.dy-btn.primary{background:var(--dy-accent);border-color:var(--dy-accent);color:#fff}
+.dy-btn.danger{color:var(--dy-err);border-color:rgba(207,34,46,.35)}
+.dy-btn.danger.solid{background:var(--dy-err);border-color:var(--dy-err);color:#fff}
+.dy-btn.sm{padding:3px 9px;font-size:12px}
+.dy-switch{position:relative;width:38px;height:22px;border-radius:999px;background:var(--dy-line-2);border:0;cursor:pointer;flex:none;transition:background .15s}
+.dy-switch:after{content:"";position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 2px rgba(0,0,0,.22);transition:left .15s}
+.dy-switch.on{background:var(--dy-accent)}.dy-switch.on:after{left:19px}
+.dy-table{width:100%;border-collapse:collapse;font-size:12.5px}
+.dy-table th,.dy-table td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--dy-line);vertical-align:top}
+.dy-table th{color:var(--dy-sub);font-weight:560}
+.dy-code{font-family:var(--dsh-font-family-code,ui-monospace,monospace);font-size:12px;background:var(--dy-card-2);padding:1px 5px;border-radius:4px;border:1px solid var(--dy-line)}
+.dy-note{padding:10px 12px;border-radius:10px;background:var(--dy-tint);border:1px solid var(--dy-tint-2);font-size:12.5px}
+.dy-note.err{background:rgba(207,34,46,.08);border-color:rgba(207,34,46,.28);color:var(--dy-err)}
+.dy-note.warn{background:rgba(191,135,0,.08);border-color:rgba(191,135,0,.28)}
+.dy-savebar{position:sticky;bottom:14px;margin-top:16px;padding:10px 16px;border-radius:12px;background:var(--dy-card);
+  border:1px solid var(--dy-accent);box-shadow:0 8px 24px rgba(0,0,0,.16);display:flex;align-items:center;gap:10px;z-index:10}
+.dy-savebar .msg{flex:1;font-weight:560}
+.dy-toast{position:fixed;right:22px;bottom:22px;padding:9px 14px;border-radius:10px;background:var(--dy-text);color:var(--dy-bg);font-size:12.5px;z-index:99;box-shadow:0 6px 20px rgba(0,0,0,.22)}
+.dy-toast.err{background:var(--dy-err);color:#fff}
+.dy-toast.ok{background:var(--dy-ok);color:#fff}
+@media (max-width:680px){.dy-row{flex-direction:column;gap:6px}.dy-label{flex:none}.dy-wrap{padding:0 12px}.dy-hero-side{align-items:flex-start}}
+`
+    function ensureStyle() {
+      if (typeof document === 'undefined') return
+      if (document.getElementById('dy-panel-style')) return
+      const s = document.createElement('style')
+      s.id = 'dy-panel-style'
+      s.textContent = CSS
+      document.head.appendChild(s)
+    }
+
+    // ---------------- 基础组件 ----------------
+    function DouyinIcon(props) {
+      const size = (props && props.size) || 18
+      return h(
+        'svg',
+        {
+          width: size,
+          height: size,
+          viewBox: '0 0 24 24',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 1.9,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': 'true',
+        },
+        h('path', { d: 'M14 4v10.5a4 4 0 1 1-3-3.87' }),
+        h('path', { d: 'M14 4c.9 2.3 2.7 3.7 5 4' }),
+      )
+    }
+
+    function Switch({ on, onChange, disabled, title }) {
+      return h('button', {
+        type: 'button',
+        role: 'switch',
+        'aria-checked': Boolean(on),
+        disabled: Boolean(disabled),
+        title,
+        className: cx('dy-switch', on && 'on'),
+        onClick: () => !disabled && onChange && onChange(!on),
+      })
+    }
+
+    function Row({ title, desc, children }) {
+      return h(
+        'div',
+        { className: 'dy-row' },
+        h('div', { className: 'dy-label' }, h('b', null, title), desc ? h('small', null, desc) : null),
+        h('div', { className: 'dy-ctl' }, children),
+      )
+    }
+
+    const MODE_META = {
+      observe: { label: '观察', cls: '', desc: '只记录与审计，绝不生成回复或发送' },
+      draft: { label: '草稿', cls: 'warn', desc: '仅生成待审草稿，不自动发送' },
+      approval: { label: '审批', cls: 'warn', desc: '生成草稿，人工批准后才真实发送' },
+      auto: { label: '自动', cls: 'ok', desc: '命中规则后自动生成并发送（仍受频控与急停保护）' },
+      disabled: { label: '停用', cls: 'err', desc: '全部停止' },
+    }
+
+    const TABS = [
+      { id: 'overview', label: '总览' },
+      { id: 'drafts', label: '待审核草稿' },
+      { id: 'automation', label: '自动化设置' },
+      { id: 'inbox', label: '收件箱' },
+      { id: 'spaces', label: '群聊与作品' },
+      { id: 'contacts', label: '联系人' },
+      { id: 'persona', label: '人格与记忆' },
+      { id: 'system', label: '系统与能力' },
+    ]
+
+    // ---------------- 各页签 ----------------
+    function OverviewTab({ dash, sys, recent, onDraftEvent, onRefresh }) {
+      const cards = [
+        ['24h 入站事件', dash.events24h],
+        ['24h 已忽略', dash.ignored24h],
+        ['待处理任务', dash.tasksQueued],
+        ['24h 发送 / 失败', String(dash.sends24h) + ' / ' + String(dash.failedSends24h)],
+      ]
+      return h(
+        'div',
+        { className: 'dy-grid' },
+        h(
+          'div',
+          { className: 'dy-grid dy-g4' },
+          cards.map(([k, v]) =>
+            h('div', { key: k, className: 'dy-card dy-stat' }, h('div', { className: 'l' }, k), h('div', { className: 'n' }, v)),
+          ),
+        ),
+        sys
+          ? h(
+              'div',
+              { className: 'dy-card' },
+              h('h3', null, '双账号与通道状态', h('button', { type: 'button', className: 'dy-btn sm', onClick: onRefresh }, '刷新')),
+              h(
+                'div',
+                { className: 'dy-flex' },
+                h('span', { className: 'dy-pill' }, '大号（只读） ', h('code', { className: 'dy-code' }, sys.accounts.owner.uid || '未配置')),
+                h('span', { className: 'dy-pill ok' }, '小号（读写） ', h('code', { className: 'dy-code' }, sys.accounts.avatar.uid || '未配置')),
+                h('span', { className: 'dy-pill' }, '部署 ', sys.channel.deployMode),
+                h('span', { className: cx('dy-pill', sys.channel.unofficialApi && sys.channel.unofficialApi.enabled ? 'err' : 'ok') },
+                  '非公开接口：', sys.channel.unofficialApi && sys.channel.unofficialApi.enabled ? '开启' : '关闭'),
+                h('span', { className: cx('dy-pill', sys.adminProtected ? 'ok' : 'warn') },
+                  sys.adminProtected ? '管理接口受保护（DSH 登录态 + 令牌）' : '仅 DSH 登录态保护'),
+              ),
+            )
+          : null,
+        h(
+          'div',
+          { className: 'dy-card' },
+          h('h3', null, '最近入站事件', h('span', { className: 'dy-sub' }, '最近 10 条')),
+          h(
+            'table',
+            { className: 'dy-table' },
+            h('thead', null, h('tr', null, h('th', null, '时间'), h('th', null, '类型'), h('th', null, '接收方'), h('th', null, '状态'), h('th', null, '最近审计'), h('th', null, '操作'))),
+            h(
+              'tbody',
+              null,
+              recent.length
+                ? recent.map((e) => {
+                    const last = (e.audit && e.audit[e.audit.length - 1]) || {}
+                    return h(
+                      'tr',
+                      { key: e.id },
+                      h('td', null, fmtTime(e.at)),
+                      h('td', null, h('code', { className: 'dy-code' }, e.type)),
+                      h('td', null, e.received_by || '—'),
+                      h('td', null, e.status || '—'),
+                      h('td', null, h('code', { className: 'dy-code' }, last.reason || last.decision || '—')),
+                      h(
+                        'td',
+                        null,
+                        e.status === 'recorded' && dash.mode === 'draft'
+                          ? h('button', { type: 'button', className: 'dy-btn sm', onClick: () => onDraftEvent(e.id) }, '生成草稿')
+                          : '—',
+                      ),
+                    )
+                  })
+                : h('tr', null, h('td', { colSpan: 6, className: 'dy-sub' }, '暂无入站事件')),
+            ),
+          ),
+        ),
+      )
+    }
+
+    function DraftsTab({ toast, onChanged }) {
+      const [status, setStatus] = useState('pending')
+      const [items, setItems] = useState([])
+      const [edits, setEdits] = useState({})
+      const [busyId, setBusyId] = useState('')
+      const [err, setErr] = useState('')
+
+      const load = useCallback(async () => {
+        try {
+          setErr('')
+          const r = await api('/drafts?status=' + encodeURIComponent(status))
+          const list = (r && r.items) || []
+          setItems(list)
+          const map = {}
+          for (const x of list) map[x.id] = x.content || ''
+          setEdits(map)
+        } catch (e) {
+          setErr(e.message)
+        }
+      }, [status])
+
+      useEffect(() => { load() }, [load])
+
+      const act = async (id, action) => {
+        if (action === 'approve' && typeof window !== 'undefined' && !window.confirm('确认批准并真实发送这条回复到抖音？')) return
+        setBusyId(id)
+        try {
+          const payload = action === 'edit' ? { id, action: 'edit', content: edits[id] || '' } : { id, action }
+          const r = await api('/drafts', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) })
+          toast(
+            action === 'edit'
+              ? '草稿已保存'
+              : action === 'reject'
+                ? '草稿已拒绝'
+                : r && r.sent
+                  ? '已发送（' + (r.reason || 'confirmed') + '）'
+                  : '批准完成：' + ((r && (r.reason || r.status)) || '请检查状态'),
+            action === 'approve' && r && !r.sent ? 'err' : 'ok',
+          )
+          await load()
+          onChanged && onChanged()
+        } catch (e) {
+          toast('操作失败：' + e.message, 'err')
+        } finally {
+          setBusyId('')
+        }
+      }
+
+      return h(
+        'div',
+        { className: 'dy-grid' },
+        h(
+          'div',
+          { className: 'dy-flex' },
+          h(
+            'select',
+            { className: 'dy-select', value: status, onChange: (e) => setStatus(e.target.value) },
+            h('option', { value: 'pending' }, '待审核'),
+            h('option', { value: 'approved' }, '已批准'),
+            h('option', { value: 'rejected' }, '已拒绝'),
+          ),
+          h('button', { type: 'button', className: 'dy-btn', onClick: load }, '刷新'),
+        ),
+        err ? h('div', { className: 'dy-note err' }, err) : null,
+        items.length
+          ? items.map((x) => {
+              let target = {}
+              try { target = JSON.parse(x.target_json || '{}') } catch {}
+              const targetDesc = target.conversationId || target.groupId || (target.workId ? target.workId + '/' + (target.commentId || '') : '')
+              const isBusy = busyId === x.id
+              return h(
+                'div',
+                { key: x.id, className: 'dy-card' },
+                h(
+                  'div',
+                  { className: 'dy-flex', style: { marginBottom: 8 } },
+                  h('span', { className: 'dy-pill' }, '目标 ', h('code', { className: 'dy-code' }, target.kind || '?'), ' ', targetDesc),
+                  h('span', { className: 'dy-sub' }, fmtTime(x.created_at), x.edited ? ' · 已人工编辑' : ''),
+                ),
+                h('textarea', {
+                  className: 'dy-textarea',
+                  rows: 3,
+                  value: edits[x.id] ?? x.content ?? '',
+                  disabled: status !== 'pending' || isBusy,
+                  onChange: (e) => setEdits((m) => Object.assign({}, m, { [x.id]: e.target.value })),
+                }),
+                status === 'pending'
+                  ? h(
+                      'div',
+                      { className: 'dy-flex', style: { marginTop: 10 } },
+                      h('button', { type: 'button', className: 'dy-btn', disabled: isBusy, onClick: () => act(x.id, 'edit') }, '保存编辑'),
+                      h('button', { type: 'button', className: 'dy-btn primary', disabled: isBusy, onClick: () => act(x.id, 'approve') }, isBusy ? '发送中…' : '批准并发送'),
+                      h('button', { type: 'button', className: 'dy-btn danger', disabled: isBusy, onClick: () => act(x.id, 'reject') }, '拒绝'),
+                    )
+                  : null,
+              )
+            })
+          : h('div', { className: 'dy-card dy-sub' }, '当前状态下没有草稿'),
+      )
+    }
+
+    function AutomationTab({ draftCfg, setDraftCfg, toast }) {
+      const [showJson, setShowJson] = useState(false)
+      const [jsonText, setJsonText] = useState('')
+      const [jsonErr, setJsonErr] = useState('')
+      const [triggerScope, setTriggerScope] = useState('ownerWorks')
+
+      useEffect(() => {
+        if (showJson && draftCfg) setJsonText(JSON.stringify(draftCfg, null, 2))
+      }, [showJson, draftCfg])
+
+      if (!draftCfg) return h('div', { className: 'dy-card dy-sub' }, '配置加载中…')
+      const set = (p, v) => setDraftCfg((cur) => setPath(cur, p, v))
+      const modeOpts = ['inherit', 'observe', 'draft', 'approval', 'auto', 'disabled']
+
+      const effectiveListMode = (feat) => {
+        const m = feat && feat.listMode
+        if (m && m !== 'auto') return m
+        if (feat && Array.isArray(feat.whitelist) && feat.whitelist.length > 0) return 'whitelist'
+        if (feat && Array.isArray(feat.blacklist) && feat.blacklist.length > 0) return 'blacklist'
+        return 'all'
+      }
+
+      const pm = getPath(draftCfg, 'features.privateMessage') || {}
+      const grp = getPath(draftCfg, 'features.group') || {}
+      const pmListMode = effectiveListMode(pm)
+      const grpListMode = effectiveListMode(grp)
+      const matrix = getPath(draftCfg, 'features.triggers.' + triggerScope) || {}
+      const setRule = (cond, key, val) => set('features.triggers.' + triggerScope + '.' + cond + '.' + key, val)
+      const isDirectAll = Boolean(matrix.newComment && matrix.newComment.enabled)
+      const isDirectQuestion = !isDirectAll && Boolean(matrix.questionComment && matrix.questionComment.enabled)
+      const isMentionOnly = !isDirectAll && !isDirectQuestion
+
+      const applyCommentPreset = (preset) => {
+        setDraftCfg((cur) => {
+          let next = clone(cur)
+          const base = 'features.triggers.' + triggerScope + '.'
+          if (preset === 'mention_only') {
+            next = setPath(next, base + 'newComment.enabled', false)
+            next = setPath(next, base + 'questionComment.enabled', false)
+            const anyMentionOn =
+              Boolean(getPath(next, base + 'ownerMentionsAvatar.enabled')) ||
+              Boolean(getPath(next, base + 'anyoneMentionsAvatar.enabled')) ||
+              Boolean(getPath(next, base + 'anyoneMentionsOwner.enabled'))
+            if (!anyMentionOn) next = setPath(next, base + 'ownerMentionsAvatar.enabled', true)
+          } else if (preset === 'question') {
+            next = setPath(next, base + 'newComment.enabled', false)
+            next = setPath(next, base + 'questionComment.enabled', true)
+          } else if (preset === 'all_new') {
+            next = setPath(next, base + 'newComment.enabled', true)
+          }
+          return next
+        })
+      }
+
+      const listModeLabels = [
+        ['all', '全部允许'],
+        ['whitelist', '仅白名单可用'],
+        ['blacklist', '仅黑名单不可用'],
+      ]
+
+      return h(
+        'div',
+        { className: 'dy-grid' },
+        h(
+          'div',
+          { className: 'dy-card' },
+          h('h3', null, '全局运行与频控'),
+          h(Row, { title: '启用总开关', desc: '关闭后所有感知与发送全部暂停' },
+            h(Switch, { on: Boolean(getPath(draftCfg, 'runtime.enabled')), onChange: (v) => set('runtime.enabled', v) })),
+          h(Row, { title: '每日最大发送数', desc: '全局硬上限，防止高频风控' },
+            h('input', { className: 'dy-input sm', type: 'number', value: getPath(draftCfg, 'runtime.limits.maxSendsPerDay') ?? 20, onChange: (e) => set('runtime.limits.maxSendsPerDay', Number(e.target.value || 0)) }),
+            h('span', { className: 'dy-sub' }, '条/日 · 最小间隔'),
+            h('input', { className: 'dy-input sm', type: 'number', value: getPath(draftCfg, 'runtime.limits.minIntervalMs') ?? 15000, onChange: (e) => set('runtime.limits.minIntervalMs', Number(e.target.value || 0)) }),
+            h('span', { className: 'dy-sub' }, 'ms'),
+          ),
+          h(Row, { title: '明确失败自动重试', desc: '仅重试可恢复 failed，绝不重发 uncertain 或验证拦截' },
+            h('input', { className: 'dy-input sm', type: 'number', value: getPath(draftCfg, 'runtime.limits.maxTaskRetries') ?? 3, onChange: (e) => set('runtime.limits.maxTaskRetries', Number(e.target.value || 0)) }),
+            h('span', { className: 'dy-sub' }, '次（0 = 关闭）'),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'dy-grid dy-g2' },
+          h(
+            'div',
+            { className: 'dy-card' },
+            h('h3', null, '私信（Avatar）'),
+            h(Row, { title: '开启私信监听' }, h(Switch, { on: Boolean(pm.enabled), onChange: (v) => set('features.privateMessage.enabled', v) })),
+            h(Row, { title: '私信模式' },
+              h('select', { className: 'dy-select', value: pm.mode || 'inherit', onChange: (e) => set('features.privateMessage.mode', e.target.value) },
+                modeOpts.map((m) => h('option', { key: m, value: m }, m)))),
+            h(Row, { title: '允许回复对象' },
+              h('label', { className: 'dy-flex' }, h(Switch, { on: Boolean(pm.allowOwner), onChange: (v) => set('features.privateMessage.allowOwner', v) }), '主人'),
+              h('label', { className: 'dy-flex' }, h(Switch, { on: Boolean(pm.allowStrangers), onChange: (v) => set('features.privateMessage.allowStrangers', v) }), '陌生人'),
+            ),
+            h(Row, { title: '私信名单模式', desc: '切换模式不会清空已填名单' },
+              h(
+                'div',
+                { className: 'dy-seg', role: 'group', 'aria-label': '私信名单模式' },
+                listModeLabels.map(([k, lbl]) =>
+                  h('button', { key: k, type: 'button', className: cx(pmListMode === k && 'on'), onClick: () => set('features.privateMessage.listMode', k) }, lbl),
+                ),
+              ),
+            ),
+            h(Row, { title: '私信白名单 UID', desc: '逗号或空格分隔（仅白名单模式生效）' },
+              h('input', { className: 'dy-input wide', value: joinList(pm.whitelist), placeholder: '例如 82166024912', onChange: (e) => set('features.privateMessage.whitelist', splitList(e.target.value)) })),
+            h(Row, { title: '私信黑名单 UID', desc: '仅黑名单模式拦截这些用户' },
+              h('input', { className: 'dy-input wide', value: joinList(pm.blacklist), onChange: (e) => set('features.privateMessage.blacklist', splitList(e.target.value)) })),
+            h(Row, { title: '单人每小时上限' },
+              h('input', { className: 'dy-input sm', type: 'number', value: pm.maxRepliesPerContactPerHour ?? 6, onChange: (e) => set('features.privateMessage.maxRepliesPerContactPerHour', Number(e.target.value || 0)) })),
+          ),
+          h(
+            'div',
+            { className: 'dy-card' },
+            h('h3', null, '群聊（Avatar）'),
+            h(Row, { title: '开启群聊监听' }, h(Switch, { on: Boolean(grp.enabled), onChange: (v) => set('features.group.enabled', v) })),
+            h(Row, { title: '群聊触发方式', desc: '在“仅被 @ 才回”和“无需 @ 全部回”间切换' },
+              h(
+                'div',
+                { className: 'dy-seg', role: 'group', 'aria-label': '群聊触发方式' },
+                h('button', { type: 'button', className: cx(grp.mentionOnly !== false && 'on'), onClick: () => set('features.group.mentionOnly', true) }, '仅被 @ 时回复'),
+                h('button', { type: 'button', className: cx(grp.mentionOnly === false && 'on'), onClick: () => set('features.group.mentionOnly', false) }, '无需 @ 全部回复'),
+              ),
+            ),
+            h(Row, { title: '群聊模式' },
+              h('select', { className: 'dy-select', value: grp.mode || 'inherit', onChange: (e) => set('features.group.mode', e.target.value) },
+                modeOpts.map((m) => h('option', { key: m, value: m }, m)))),
+            h(Row, { title: '群聊名单模式', desc: '切换模式不会清空已填名单' },
+              h(
+                'div',
+                { className: 'dy-seg', role: 'group', 'aria-label': '群聊名单模式' },
+                listModeLabels.map(([k, lbl]) =>
+                  h('button', { key: k, type: 'button', className: cx(grpListMode === k && 'on'), onClick: () => set('features.group.listMode', k) }, lbl),
+                ),
+              ),
+            ),
+            h(Row, { title: '群白名单 ID', desc: '逗号或空格分隔（仅白名单模式生效）' },
+              h('input', { className: 'dy-input wide', value: joinList(grp.whitelist), placeholder: '例如 7717004447167070757', onChange: (e) => set('features.group.whitelist', splitList(e.target.value)) })),
+            h(Row, { title: '群黑名单 ID', desc: '仅黑名单模式拦截这些群' },
+              h('input', { className: 'dy-input wide', value: joinList(grp.blacklist), onChange: (e) => set('features.group.blacklist', splitList(e.target.value)) })),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'dy-card' },
+          h(
+            'h3',
+            null,
+            '评论触发策略（可视化开关）',
+            h(
+              'div',
+              { className: 'dy-seg', role: 'group', 'aria-label': '评论规则范围' },
+              h('button', { type: 'button', className: cx(triggerScope === 'ownerWorks' && 'on'), onClick: () => setTriggerScope('ownerWorks') }, '主账号作品'),
+              h('button', { type: 'button', className: cx(triggerScope === 'otherWorks' && 'on'), onClick: () => setTriggerScope('otherWorks') }, '他人作品'),
+            ),
+          ),
+          h(Row, {
+            title: triggerScope === 'ownerWorks' ? '启用「主账号作品」评论触发' : '启用「他人作品」评论触发',
+            desc: triggerScope === 'otherWorks' ? '注意：他人作品下别人 @ 主账号受限于 V9 新版通知面板未适配，主账号自己作品下完整可用' : '关闭后该范围下的所有评论规则均不触发',
+          }, h(Switch, { on: Boolean(getPath(draftCfg, 'features.triggers.scopes.' + triggerScope)), onChange: (v) => set('features.triggers.scopes.' + triggerScope, v) })),
+          h(Row, { title: '回复方式快捷切换', desc: '一键在“仅被 @ 才回”和“直接回复别人评论”之间切换' },
+            h(
+              'div',
+              { className: 'dy-seg', role: 'group', 'aria-label': '评论回复方式' },
+              h('button', { type: 'button', className: cx(isMentionOnly && 'on'), onClick: () => applyCommentPreset('mention_only') }, '仅被 @ 时回复'),
+              h('button', { type: 'button', className: cx(isDirectQuestion && 'on'), onClick: () => applyCommentPreset('question') }, '直接回复提问评论'),
+              h('button', { type: 'button', className: cx(isDirectAll && 'on'), onClick: () => applyCommentPreset('all_new') }, '直接回复全部新评论'),
+            ),
+          ),
+          h(
+            'div',
+            { className: 'dy-grid dy-g2' },
+            h(
+              'div',
+              null,
+              h(Row, { title: '有人 @ 主账号时，机器人主动回复', desc: '开启后别人 @ 大号，小号直接代回（anyoneMentionsOwner）' },
+                h(Switch, { on: Boolean(matrix.anyoneMentionsOwner && matrix.anyoneMentionsOwner.enabled), onChange: (v) => setRule('anyoneMentionsOwner', 'enabled', v) })),
+              h(Row, { title: '主账号 @ 机器人时触发回复', desc: '大号主动 @ 小号召唤回复（ownerMentionsAvatar）' },
+                h(Switch, { on: Boolean(matrix.ownerMentionsAvatar && matrix.ownerMentionsAvatar.enabled), onChange: (v) => setRule('ownerMentionsAvatar', 'enabled', v) })),
+              h(Row, { title: '网友 @ 机器人时回复', desc: '任何人 @ 小号触发（anyoneMentionsAvatar）' },
+                h(Switch, { on: Boolean(matrix.anyoneMentionsAvatar && matrix.anyoneMentionsAvatar.enabled), onChange: (v) => setRule('anyoneMentionsAvatar', 'enabled', v) })),
+            ),
+            h(
+              'div',
+              null,
+              h(Row, { title: '直接回复全部新评论', desc: '无需 @，直接回复作品下新评论（newComment）' },
+                h(Switch, { on: Boolean(matrix.newComment && matrix.newComment.enabled), onChange: (v) => setRule('newComment', 'enabled', v) })),
+              h(Row, { title: '直接回复提问类评论', desc: '无需 @，仅回复疑问/提问评论（questionComment）' },
+                h(Switch, { on: Boolean(matrix.questionComment && matrix.questionComment.enabled), onChange: (v) => setRule('questionComment', 'enabled', v) })),
+              h(Row, { title: '回复了主号 / 机器人评论时触发' },
+                h('label', { className: 'dy-flex' }, h(Switch, { on: Boolean(matrix.replyToOwnerComment && matrix.replyToOwnerComment.enabled), onChange: (v) => setRule('replyToOwnerComment', 'enabled', v) }), '回大号'),
+                h('label', { className: 'dy-flex' }, h(Switch, { on: Boolean(matrix.replyToAvatarComment && matrix.replyToAvatarComment.enabled), onChange: (v) => setRule('replyToAvatarComment', 'enabled', v) }), '回小号'),
+              ),
+            ),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'dy-grid dy-g2' },
+          h(
+            'div',
+            { className: 'dy-card' },
+            h('h3', null, '主人作品监控与主号屏蔽（CreatorWatch）'),
+            h(Row, { title: '开启作品评论监听' }, h(Switch, { on: Boolean(getPath(draftCfg, 'features.creatorWatch.enabled')), onChange: (v) => set('features.creatorWatch.enabled', v) })),
+            h(Row, { title: '作品发现范围' },
+              h('select', { className: 'dy-select', value: getPath(draftCfg, 'features.creatorWatch.scope') || 'ids', onChange: (e) => set('features.creatorWatch.scope', e.target.value) },
+                ['ids', 'latest', 'window', 'all'].map((s) => h('option', { key: s, value: s }, s))),
+              h('span', { className: 'dy-sub' }, '最新条数'),
+              h('input', { className: 'dy-input sm', type: 'number', value: getPath(draftCfg, 'features.creatorWatch.latestCount') ?? 5, onChange: (e) => set('features.creatorWatch.latestCount', Number(e.target.value || 1)) }),
+            ),
+            h(Row, { title: '作品白名单', desc: '逗号分隔作品 ID' },
+              h('input', { className: 'dy-input wide', value: joinList(getPath(draftCfg, 'features.creatorWatch.workWhitelist')), placeholder: '例如 7705836040930126457', onChange: (e) => set('features.creatorWatch.workWhitelist', splitList(e.target.value)) })),
+            h(Row, { title: '屏蔽主账号本人评论（含 @）', desc: '开启后主账号自己发的评论（即便 @ 小号）也一律不触发回复' },
+              h(Switch, { on: Boolean(getPath(draftCfg, 'features.creatorWatch.blockOwnerComments')), onChange: (v) => set('features.creatorWatch.blockOwnerComments', v) })),
+            h(Row, { title: '跳过已回复过的评论楼', desc: '避免大号回复后机器人再插嘴，或小号重复回同一楼' },
+              h('label', { className: 'dy-flex' }, h(Switch, { on: Boolean(getPath(draftCfg, 'features.creatorWatch.skipOwnerReplied')), onChange: (v) => set('features.creatorWatch.skipOwnerReplied', v) }), '跳过大号已回'),
+              h('label', { className: 'dy-flex' }, h(Switch, { on: Boolean(getPath(draftCfg, 'features.creatorWatch.skipAvatarReplied')), onChange: (v) => set('features.creatorWatch.skipAvatarReplied', v) }), '跳过小号已回'),
+            ),
+          ),
+          h(
+            'div',
+            { className: 'dy-card' },
+            h('h3', null, '记忆、人格生成与视频理解'),
+            h(Row, { title: '长期记忆（BM25）' }, h(Switch, { on: Boolean(getPath(draftCfg, 'memory.enabled')), onChange: (v) => set('memory.enabled', v) })),
+            h(Row, { title: '聊天中自动生成记忆', desc: '每轮对话规则抽取 + 模型主动调用 douyin_remember（按会话隔离）' },
+              h(Switch, { on: Boolean(getPath(draftCfg, 'memory.automaticExtraction')), onChange: (v) => set('memory.automaticExtraction', v) })),
+            h(Row, { title: '允许主人在聊天中生成/修改人格', desc: '仅限主账号私信生效，绝不对陌生人/群聊/评论开放，可随时回滚' },
+              h(Switch, { on: Boolean(getPath(draftCfg, 'policy.allowOwnerChatPersona')), onChange: (v) => set('policy.allowOwnerChatPersona', v) })),
+            h(Row, { title: '关系与情绪模块' },
+              h('label', { className: 'dy-flex' }, h(Switch, { on: Boolean(getPath(draftCfg, 'relationship.enabled')), onChange: (v) => set('relationship.enabled', v) }), '关系'),
+              h('label', { className: 'dy-flex' }, h(Switch, { on: Boolean(getPath(draftCfg, 'mood.enabled')), onChange: (v) => set('mood.enabled', v) }), '情绪'),
+            ),
+            h(Row, { title: '媒体与视觉理解（V13）' },
+              h('label', { className: 'dy-flex' }, h(Switch, { on: Boolean(getPath(draftCfg, 'media.enabled')), onChange: (v) => set('media.enabled', v) }), '启用媒体'),
+              h('label', { className: 'dy-flex' }, h(Switch, { on: Boolean(getPath(draftCfg, 'media.visualUnderstanding')), onChange: (v) => set('media.visualUnderstanding', v) }), '视觉看图'),
+            ),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'dy-card' },
+          h(
+            'h3',
+            null,
+            '高级完整 JSON 编辑器',
+            h('button', { type: 'button', className: 'dy-btn sm', onClick: () => setShowJson((x) => !x) }, showJson ? '收起' : '展开编辑完整 JSON'),
+          ),
+          showJson
+            ? h(
+                Fragment,
+                null,
+                h('textarea', { className: 'dy-textarea', rows: 16, value: jsonText, onChange: (e) => setJsonText(e.target.value) }),
+                jsonErr ? h('div', { className: 'dy-note err', style: { marginTop: 8 } }, jsonErr) : null,
+                h(
+                  'div',
+                  { className: 'dy-flex', style: { marginTop: 8 } },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'dy-btn',
+                      onClick: () => {
+                        try {
+                          const parsed = JSON.parse(jsonText)
+                          setJsonErr('')
+                          setDraftCfg(parsed)
+                          toast('已应用 JSON 到当前草稿，点击底部「保存设置」提交', 'ok')
+                        } catch (e) {
+                          setJsonErr('JSON 语法错误：' + e.message)
+                        }
+                      },
+                    },
+                    '应用到表单草稿',
+                  ),
+                ),
+              )
+            : h('div', { className: 'dy-sub' }, '所有常用开关均已在上方可视化；单条规则的冷却、模型或作品级微调仍可在此编辑完整 JSON。'),
+        ),
+      )
+    }
+
+    function InboxTab({ mode, onDraftEvent }) {
+      const [limit, setLimit] = useState(25)
+      const [items, setItems] = useState([])
+      const [err, setErr] = useState('')
+      const load = useCallback(async () => {
+        try {
+          setErr('')
+          const r = await api('/inbox?limit=' + Number(limit || 25))
+          setItems((r && r.items) || [])
+        } catch (e) { setErr(e.message) }
+      }, [limit])
+      useEffect(() => { load() }, [load])
+
+      return h(
+        'div',
+        { className: 'dy-grid' },
+        h(
+          'div',
+          { className: 'dy-flex' },
+          h('span', { className: 'dy-sub' }, '显示条数'),
+          h('select', { className: 'dy-select', value: limit, onChange: (e) => setLimit(Number(e.target.value)) },
+            [20, 50, 100].map((n) => h('option', { key: n, value: n }, n + ' 条'))),
+          h('button', { type: 'button', className: 'dy-btn', onClick: load }, '刷新'),
+        ),
+        err ? h('div', { className: 'dy-note err' }, err) : null,
+        items.length
+          ? items.map((e) =>
+              h(
+                'div',
+                { key: e.id, className: 'dy-card' },
+                h(
+                  'div',
+                  { className: 'dy-flex', style: { justifyContent: 'space-between' } },
+                  h('div', { className: 'dy-flex' },
+                    h('code', { className: 'dy-code' }, e.type),
+                    h('span', { className: 'dy-sub' }, fmtTime(e.at), ' · 接收=', e.received_by, ' · 状态=', e.status, ' · 可信度=', e.confidence),
+                  ),
+                  e.status === 'recorded' && mode === 'draft'
+                    ? h('button', { type: 'button', className: 'dy-btn sm', onClick: () => onDraftEvent(e.id) }, '生成草稿')
+                    : null,
+                ),
+                e.work_id ? h('div', { className: 'dy-sub', style: { marginTop: 4 } }, '作品 ', h('code', { className: 'dy-code' }, e.work_id), e.comment_id ? [' · 评论 ', h('code', { key: 'c', className: 'dy-code' }, e.comment_id)] : null) : null,
+                h(
+                  'div',
+                  { className: 'dy-flex', style: { marginTop: 8 } },
+                  ((e.audit) || []).map((a, idx) =>
+                    h('span', { key: idx, className: 'dy-pill' }, a.stage, ' · ', a.decision, a.reason ? ' · ' + a.reason : ''),
+                  ),
+                ),
+              ),
+            )
+          : h('div', { className: 'dy-card dy-sub' }, '暂无记录'),
+      )
+    }
+
+    function SpacesTab({ toast, onAddGroupWhitelist }) {
+      const [groups, setGroups] = useState([])
+      const [members, setMembers] = useState(null)
+      const [works, setWorks] = useState({ items: [], trigger: '', scope: '' })
+      const [err, setErr] = useState('')
+
+      const load = useCallback(async () => {
+        try {
+          setErr('')
+          const [g, w] = await Promise.all([api('/groups'), api('/works')])
+          setGroups((g && g.items) || [])
+          setWorks(w || { items: [], trigger: '', scope: '' })
+        } catch (e) { setErr(e.message) }
+      }, [])
+      useEffect(() => { load() }, [load])
+
+      const viewMembers = async (gid) => {
+        try {
+          const r = await api('/groups/members?groupId=' + encodeURIComponent(gid))
+          setMembers({ groupId: gid, items: (r && r.items) || [] })
+        } catch (e) { toast('读取群成员失败：' + e.message, 'err') }
+      }
+
+      const clearCache = async (workId) => {
+        try {
+          await api('/videos?workId=' + encodeURIComponent(workId), { method: 'DELETE' })
+          toast('已清除作品 ' + workId + ' 缓存', 'ok')
+          load()
+        } catch (e) { toast(e.message, 'err') }
+      }
+
+      return h(
+        'div',
+        { className: 'dy-grid' },
+        err ? h('div', { className: 'dy-note err' }, err) : null,
+        h(
+          'div',
+          { className: 'dy-card' },
+          h('h3', null, '群聊列表', h('button', { type: 'button', className: 'dy-btn sm', onClick: load }, '刷新')),
+          h(
+            'table',
+            { className: 'dy-table' },
+            h('thead', null, h('tr', null, h('th', null, '群 ID'), h('th', null, '成员数'), h('th', null, '更新时间'), h('th', null, '策略'), h('th', null, '操作'))),
+            h(
+              'tbody',
+              null,
+              groups.length
+                ? groups.map((g) =>
+                    h(
+                      'tr',
+                      { key: g.groupId },
+                      h('td', null, h('code', { className: 'dy-code' }, g.groupId)),
+                      h('td', null, g.members),
+                      h('td', null, fmtTime(g.updatedAt)),
+                      h('td', null, g.configured ? '独立配置' : '继承全局'),
+                      h(
+                        'td',
+                        { className: 'dy-flex' },
+                        h('button', { type: 'button', className: 'dy-btn sm', onClick: () => viewMembers(g.groupId) }, '成员'),
+                        h('button', { type: 'button', className: 'dy-btn sm', onClick: () => onAddGroupWhitelist(g.groupId) }, '加白名单'),
+                      ),
+                    ),
+                  )
+                : h('tr', null, h('td', { colSpan: 5, className: 'dy-sub' }, '暂无群数据（收到群消息后自动入库）')),
+            ),
+          ),
+          members
+            ? h(
+                'div',
+                { style: { marginTop: 12 } },
+                h('div', { className: 'dy-sub', style: { marginBottom: 6 } }, '群成员 · ', h('code', { className: 'dy-code' }, members.groupId)),
+                h(
+                  'div',
+                  { className: 'dy-flex' },
+                  members.items.map((m) => h('span', { key: m.uid, className: 'dy-pill' }, m.name || m.uid, ' (', m.role || 'member', ')')),
+                ),
+              )
+            : null,
+        ),
+        h(
+          'div',
+          { className: 'dy-card' },
+          h('h3', null, '主人作品监控', h('span', { className: 'dy-sub' }, '范围=', works.scope || '—', ' · 触发=', works.trigger || '—')),
+          h(
+            'table',
+            { className: 'dy-table' },
+            h('thead', null, h('tr', null, h('th', null, '作品 ID'), h('th', null, '状态'), h('th', null, '评论事件'), h('th', null, '视觉缓存'), h('th', null, '操作'))),
+            h(
+              'tbody',
+              null,
+              (works.items || []).length
+                ? works.items.map((w) =>
+                    h(
+                      'tr',
+                      { key: w.workId },
+                      h('td', null, h('code', { className: 'dy-code' }, w.workId)),
+                      h('td', null, w.monitorEnabled ? h('span', { className: 'dy-pill ok' }, '监控中') : h('span', { className: 'dy-pill' }, '已暂停')),
+                      h('td', null, w.comments),
+                      h('td', null, w.cachedAt ? fmtTime(w.cachedAt) + ' (' + w.cacheVersions + '版)' : '—'),
+                      h('td', null, h('button', { type: 'button', className: 'dy-btn sm danger', onClick: () => clearCache(w.workId) }, '清缓存')),
+                    ),
+                  )
+                : h('tr', null, h('td', { colSpan: 5, className: 'dy-sub' }, '尚未配置指定作品 ID（可在「自动化设置」中配置白名单或自动发现）')),
+            ),
+          ),
+        ),
+      )
+    }
+
+    function ContactsTab({ toast }) {
+      const [items, setItems] = useState([])
+      const [err, setErr] = useState('')
+      const load = useCallback(async () => {
+        try {
+          setErr('')
+          const r = await api('/contacts')
+          setItems((r && r.items) || [])
+        } catch (e) { setErr(e.message) }
+      }, [])
+      useEffect(() => { load() }, [load])
+
+      const setOverride = async (uid, autoReply) => {
+        try {
+          await api('/contacts', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ uid, autoReply }) })
+          toast('已更新联系人 ' + uid + ' 自动回复=' + (autoReply ? '允许' : '禁止'), 'ok')
+          load()
+        } catch (e) { toast(e.message, 'err') }
+      }
+
+      return h(
+        'div',
+        { className: 'dy-card' },
+        h('h3', null, '联系人与隔离档案', h('button', { type: 'button', className: 'dy-btn sm', onClick: load }, '刷新')),
+        err ? h('div', { className: 'dy-note err', style: { marginBottom: 10 } }, err) : null,
+        h(
+          'table',
+          { className: 'dy-table' },
+          h('thead', null, h('tr', null, h('th', null, 'UID'), h('th', null, '关系'), h('th', null, '事件 / 记忆'), h('th', null, '摘要'), h('th', null, '最后出现'), h('th', null, '快捷策略'))),
+          h(
+            'tbody',
+            null,
+            items.length
+              ? items.map((c) =>
+                  h(
+                    'tr',
+                    { key: c.uid },
+                    h('td', null, h('code', { className: 'dy-code' }, c.uid)),
+                    h('td', null, c.relation || '—'),
+                    h('td', null, String(c.events || 0) + ' / ' + String(c.memories || 0)),
+                    h('td', null, c.summary || (c.facts && c.facts.join('；')) || '—'),
+                    h('td', null, fmtTime(c.last_seen)),
+                    h(
+                      'td',
+                      { className: 'dy-flex' },
+                      h('button', { type: 'button', className: 'dy-btn sm', onClick: () => setOverride(c.uid, true) }, '允许自动'),
+                      h('button', { type: 'button', className: 'dy-btn sm danger', onClick: () => setOverride(c.uid, false) }, '禁自动'),
+                    ),
+                  ),
+                )
+              : h('tr', null, h('td', { colSpan: 6, className: 'dy-sub' }, '暂无联系人记录')),
+          ),
+        ),
+      )
+    }
+
+    function PersonaMemoryTab({ toast, onChanged, draftCfg, setDraftCfg }) {
+      const [name, setName] = useState('')
+      const [identity, setIdentity] = useState('')
+      const [traits, setTraits] = useState('')
+      const [style, setStyle] = useState('')
+      const [prompt, setPrompt] = useState('')
+      const [version, setVersion] = useState(0)
+      const [versions, setVersions] = useState([])
+
+      const [scope, setScope] = useState('')
+      const [q, setQ] = useState('')
+      const [mems, setMems] = useState([])
+
+      const loadPersona = useCallback(async () => {
+        try {
+          const r = await api('/persona')
+          setPrompt((r && r.prompt) || '（尚未配置人格）')
+          setVersions((r && r.versions) || [])
+          if (r && r.active) {
+            setVersion(r.active.version || 0)
+            setName(r.active.name || '')
+            setIdentity(r.active.identity || '')
+            setTraits((r.active.traits || []).join(', '))
+            setStyle(r.active.style || '')
+          }
+        } catch (e) { toast('读取人格失败：' + e.message, 'err') }
+      }, [toast])
+
+      const loadMems = useCallback(async () => {
+        try {
+          const qs = new URLSearchParams()
+          if (scope.trim()) qs.set('scope', scope.trim())
+          if (q.trim()) qs.set('q', q.trim())
+          const r = await api('/memory?' + qs.toString())
+          setMems((r && r.items) || [])
+        } catch (e) { toast('查询记忆失败：' + e.message, 'err') }
+      }, [scope, q, toast])
+
+      useEffect(() => { loadPersona(); loadMems() }, [loadPersona, loadMems])
+
+      const savePersona = async () => {
+        try {
+          const r = await api('/persona', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ name: name.trim(), identity: identity.trim(), style: style.trim(), traits: splitList(traits) }),
+          })
+          toast('人格已发布为 v' + r.version, 'ok')
+          loadPersona()
+          onChanged && onChanged()
+        } catch (e) { toast('保存失败：' + e.message, 'err') }
+      }
+
+      const rollbackPersona = async (v) => {
+        try {
+          await api('/persona', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ rollbackVersion: v }),
+          })
+          toast('已回滚到人格 v' + v, 'ok')
+          loadPersona()
+          onChanged && onChanged()
+        } catch (e) { toast('回滚失败：' + e.message, 'err') }
+      }
+
+      const delMem = async (id) => {
+        try {
+          await api('/memory?id=' + encodeURIComponent(id), { method: 'DELETE' })
+          toast('记忆已删除', 'ok')
+          loadMems()
+        } catch (e) { toast(e.message, 'err') }
+      }
+
+      return h(
+        'div',
+        { className: 'dy-grid' },
+        h(
+          'div',
+          { className: 'dy-card' },
+          h('h3', null, 'AI 分身人格配置', h('span', { className: 'dy-pill' }, '当前 v', version)),
+          draftCfg
+            ? h(Row, { title: '允许主人在聊天中生成/修改人格', desc: '开启后主账号在私信里直接说出人设要求即可自动生成新版本（需点底部保存设置生效）' },
+                h(Switch, { on: Boolean(getPath(draftCfg, 'policy.allowOwnerChatPersona')), onChange: (v) => setDraftCfg((cur) => setPath(cur, 'policy.allowOwnerChatPersona', v)) }))
+            : null,
+          h(Row, { title: '名称' }, h('input', { className: 'dy-input', value: name, placeholder: '例如 西街长安', onChange: (e) => setName(e.target.value) })),
+          h(Row, { title: '身份说明', desc: '系统会自动附加 AI 分身透明声明' }, h('input', { className: 'dy-input wide', value: identity, placeholder: '例如 抖音上的 AI 分身助手', onChange: (e) => setIdentity(e.target.value) })),
+          h(Row, { title: '性格标签', desc: '逗号分隔' }, h('input', { className: 'dy-input wide', value: traits, placeholder: '自然, 简洁, 友善', onChange: (e) => setTraits(e.target.value) })),
+          h(Row, { title: '表达风格' }, h('input', { className: 'dy-input wide', value: style, placeholder: '短句口语，不堆官话', onChange: (e) => setStyle(e.target.value) })),
+          h(
+            'div',
+            { className: 'dy-flex', style: { marginTop: 10 } },
+            h('button', { type: 'button', className: 'dy-btn primary', onClick: savePersona }, '保存为新版本'),
+            versions.length > 1
+              ? versions
+                  .filter((v) => v !== version)
+                  .slice(0, 6)
+                  .map((v) =>
+                    h('button', { key: v, type: 'button', className: 'dy-btn sm', onClick: () => rollbackPersona(v) }, '回滚到 v' + v),
+                  )
+              : null,
+          ),
+          h('div', { className: 'dy-sub', style: { marginTop: 12 } }, '当前生效 Prompt 预览：'),
+          h('pre', { className: 'dy-code', style: { display: 'block', padding: 10, whiteSpace: 'pre-wrap', marginTop: 4 } }, prompt),
+        ),
+        h(
+          'div',
+          { className: 'dy-card' },
+          h('h3', null, '长期记忆检索与管理（私信 / 群 / 公开严格隔离）'),
+          h(
+            'div',
+            { className: 'dy-flex', style: { marginBottom: 10 } },
+            h('input', { className: 'dy-input', value: scope, placeholder: 'scope（如 dm:82166024912，留空查全部）', onChange: (e) => setScope(e.target.value) }),
+            h('input', { className: 'dy-input', value: q, placeholder: 'BM25 关键词（留空=列表）', onChange: (e) => setQ(e.target.value) }),
+            h('button', { type: 'button', className: 'dy-btn primary', onClick: loadMems }, '查询'),
+          ),
+          h(
+            'table',
+            { className: 'dy-table' },
+            h('thead', null, h('tr', null, h('th', null, 'Scope'), h('th', null, '类型'), h('th', null, '内容'), h('th', null, '权重'), h('th', null, '操作'))),
+            h(
+              'tbody',
+              null,
+              mems.length
+                ? mems.map((m) =>
+                    h(
+                      'tr',
+                      { key: m.id },
+                      h('td', null, h('code', { className: 'dy-code' }, m.scope)),
+                      h('td', null, m.kind),
+                      h('td', null, m.text),
+                      h('td', null, Number(m.importance || 0).toFixed(2)),
+                      h('td', null, h('button', { type: 'button', className: 'dy-btn sm danger', onClick: () => delMem(m.id) }, '删除')),
+                    ),
+                  )
+                : h('tr', null, h('td', { colSpan: 5, className: 'dy-sub' }, '暂无记忆条目')),
+            ),
+          ),
+        ),
+      )
+    }
+
+    function SystemTab({ toast }) {
+      const [caps, setCaps] = useState([])
+      const [upstream, setUpstream] = useState([])
+      const [videos, setVideos] = useState([])
+      const [err, setErr] = useState('')
+
+      const load = useCallback(async () => {
+        try {
+          setErr('')
+          const [c, u, v] = await Promise.all([api('/capabilities'), api('/upstream'), api('/videos')])
+          setCaps((c && c.items) || [])
+          setUpstream((u && u.items) || [])
+          setVideos((v && v.items) || [])
+        } catch (e) { setErr(e.message) }
+      }, [])
+      useEffect(() => { load() }, [load])
+
+      const delVideo = async (workId) => {
+        try {
+          await api('/videos?workId=' + encodeURIComponent(workId), { method: 'DELETE' })
+          toast('已清除视频缓存', 'ok')
+          load()
+        } catch (e) { toast(e.message, 'err') }
+      }
+
+      return h(
+        'div',
+        { className: 'dy-grid' },
+        err ? h('div', { className: 'dy-note err' }, err) : null,
+        h(
+          'div',
+          { className: 'dy-card' },
+          h('h3', null, '上游底层通道状态', h('button', { type: 'button', className: 'dy-btn sm', onClick: load }, '刷新')),
+          h(
+            'div',
+            { className: 'dy-flex' },
+            upstream.length
+              ? upstream.map((u) =>
+                  h('span', { key: u.role, className: 'dy-pill ok' }, u.role, ' · backend=', u.backend, ' · ', (u.methods || []).length, ' 方法 / ', (u.commands || []).length, ' 命令'),
+                )
+              : h('span', { className: 'dy-sub' }, '未检测到通道'),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'dy-card' },
+          h('h3', null, '实时能力清单（基于真机探测）'),
+          h(
+            'table',
+            { className: 'dy-table' },
+            h('thead', null, h('tr', null, h('th', null, '能力 ID'), h('th', null, '状态'), h('th', null, '说明'))),
+            h(
+              'tbody',
+              null,
+              caps.map((c) =>
+                h(
+                  'tr',
+                  { key: c.id },
+                  h('td', null, h('code', { className: 'dy-code' }, c.id)),
+                  h('td', null, h('span', {
+                    className: cx(
+                      'dy-pill',
+                      c.support === 'full' || c.support === '真实环境验证' || c.support === '已实现'
+                        ? 'ok'
+                        : c.support === 'partial' || c.support === '部分支持' || c.support === 'Mock 验证'
+                          ? 'warn'
+                          : 'err',
+                    ),
+                  }, c.support)),
+                  h('td', { className: 'dy-sub' }, c.reason || '—'),
+                ),
+              ),
+            ),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'dy-card' },
+          h('h3', null, '视频理解缓存库'),
+          h(
+            'table',
+            { className: 'dy-table' },
+            h('thead', null, h('tr', null, h('th', null, '作品 ID'), h('th', null, '模型'), h('th', null, '摘要'), h('th', null, '帧数'), h('th', null, '操作'))),
+            h(
+              'tbody',
+              null,
+              videos.length
+                ? videos.map((v) =>
+                    h(
+                      'tr',
+                      { key: v.workId + ':' + v.modelVersion },
+                      h('td', null, h('code', { className: 'dy-code' }, v.workId)),
+                      h('td', null, v.modelVersion),
+                      h('td', null, (v.summary || '').slice(0, 90) || '—'),
+                      h('td', null, (v.frames || []).length),
+                      h('td', null, h('button', { type: 'button', className: 'dy-btn sm danger', onClick: () => delVideo(v.workId) }, '清除')),
+                    ),
+                  )
+                : h('tr', null, h('td', { colSpan: 5, className: 'dy-sub' }, '暂无视频理解缓存')),
+            ),
+          ),
+        ),
+      )
+    }
+
+    // ---------------- 主页面 ----------------
+    function DouyinPage() {
+      ensureStyle()
+      const [tab, setTab] = useState(() => {
+        try { return localStorage.getItem('dybot.tab') || 'overview' } catch { return 'overview' }
+      })
+      const [dash, setDash] = useState(null)
+      const [sys, setSys] = useState(null)
+      const [recent, setRecent] = useState([])
+      const [pendingCount, setPendingCount] = useState(0)
+      const [cfg, setCfg] = useState(null)
+      const [draftCfg, setDraftCfg] = useState(null)
+      const [needToken, setNeedToken] = useState(false)
+      const [tokenDraft, setTokenDraft] = useState(getSavedToken)
+      const [loadErr, setLoadErr] = useState('')
+      const [toastMsg, setToastMsg] = useState(null)
+      const dirtyRef = useRef(false)
+      const toastTimer = useRef(null)
+
+      const toast = useCallback((text, kind) => {
+        setToastMsg({ text, kind: kind || '' })
+        if (toastTimer.current) clearTimeout(toastTimer.current)
+        toastTimer.current = setTimeout(() => setToastMsg(null), 3200)
+      }, [])
+
+      const reload = useCallback(async () => {
+        try {
+          const [d, s, inb, dr, c] = await Promise.all([
+            api('/dashboard'),
+            api('/system'),
+            api('/inbox?limit=10'),
+            api('/drafts?status=pending'),
+            api('/config'),
+          ])
+          setNeedToken(false)
+          setLoadErr('')
+          setDash(d)
+          setSys(s)
+          setRecent((inb && inb.items) || [])
+          setPendingCount(((dr && dr.items) || []).length)
+          setCfg(c)
+          if (!dirtyRef.current) setDraftCfg(clone(c))
+        } catch (e) {
+          if (e && e.status === 401) setNeedToken(true)
+          setLoadErr(e.message || '加载失败')
+        }
+      }, [])
+
+      useEffect(() => {
+        reload()
+        const t = setInterval(reload, 8000)
+        return () => clearInterval(t)
+      }, [reload])
+
+      const dirty = useMemo(() => Boolean(cfg && draftCfg) && JSON.stringify(cfg) !== JSON.stringify(draftCfg), [cfg, draftCfg])
+      dirtyRef.current = dirty
+
+      const saveConfig = useCallback(async (override) => {
+        const body = override || draftCfg
+        if (!body) return false
+        try {
+          const r = await api('/config', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+          dirtyRef.current = false
+          setCfg(clone(body))
+          setDraftCfg(clone(body))
+          toast('配置已保存并即时生效' + (r && r.warnings && r.warnings.length ? '（' + r.warnings.length + ' 条提醒）' : ''), 'ok')
+          reload()
+          return true
+        } catch (e) {
+          toast('保存失败：' + e.message, 'err')
+          return false
+        }
+      }, [draftCfg, reload, toast])
+
+      useEffect(() => {
+        const onKey = (e) => {
+          if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && dirtyRef.current) {
+            e.preventDefault()
+            saveConfig()
+          }
+        }
+        window.addEventListener('keydown', onKey)
+        return () => window.removeEventListener('keydown', onKey)
+      }, [saveConfig])
+
+      const switchMode = async (nextMode) => {
+        if (!cfg || cfg.runtime.mode === nextMode) return
+        if ((nextMode === 'approval' || nextMode === 'auto') && typeof window !== 'undefined') {
+          if (!window.confirm('确认切换到「' + MODE_META[nextMode].label + '」模式？' + MODE_META[nextMode].desc)) return
+        }
+        const base = dirtyRef.current ? draftCfg : clone(cfg)
+        await saveConfig(setPath(base, 'runtime.mode', nextMode))
+      }
+
+      const toggleStop = async () => {
+        if (!dash) return
+        const nextOn = !dash.emergencyStop
+        if (typeof window !== 'undefined' && !window.confirm(nextOn ? '确认启用急停？将立刻阻止一切未发出的回复。' : '确认解除急停？')) return
+        try {
+          await api('/emergency-stop', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ on: nextOn }) })
+          toast(nextOn ? '已开启急停' : '已解除急停', nextOn ? 'err' : 'ok')
+          reload()
+        } catch (e) { toast(e.message, 'err') }
+      }
+
+      const triggerDraftEvent = async (id) => {
+        try {
+          const r = await api('/inbox/draft', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id }) })
+          toast('草稿结果：' + ((r && (r.reason || r.status)) || 'ok'), 'ok')
+          reload()
+        } catch (e) { toast(e.message, 'err') }
+      }
+
+      const addGroupWhitelist = (gid) => {
+        const base = draftCfg || cfg
+        if (!base) return
+        const cur = getPath(base, 'features.group.whitelist') || []
+        if (cur.includes(gid)) { toast('该群已在白名单中', ''); return }
+        setDraftCfg(setPath(base, 'features.group.whitelist', [...cur, gid]))
+        setTab('automation')
+        toast('已将群 ' + gid + ' 加入白名单草稿，点击底部「保存设置」生效', 'ok')
+      }
+
+      const go = (id) => {
+        setTab(id)
+        try { localStorage.setItem('dybot.tab', id) } catch {}
+      }
+
+      if (needToken) {
+        return h(
+          'div',
+          { className: 'dy-root' },
+          h(
+            'div',
+            { className: 'dy-wrap' },
+            h(
+              'div',
+              { className: 'dy-card', style: { maxWidth: 480, margin: '48px auto' } },
+              h('h3', null, '输入管理员令牌以解锁抖音分身控制台'),
+              h('p', { className: 'dy-sub' }, '未检测到当前会话的 DSH 登录态，请输入 DYBO_ADMIN_TOKEN（仅保存在当前标签页 sessionStorage）。'),
+              h(
+                'div',
+                { className: 'dy-flex', style: { marginTop: 12 } },
+                h('input', {
+                  className: 'dy-input',
+                  type: 'password',
+                  placeholder: 'DYBO_ADMIN_TOKEN',
+                  value: tokenDraft,
+                  onChange: (e) => setTokenDraft(e.target.value),
+                }),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dy-btn primary',
+                    onClick: () => {
+                      saveToken(tokenDraft.trim())
+                      reload()
+                    },
+                  },
+                  '解锁',
+                ),
+                h('a', { className: 'dy-btn', href: '/console', target: '_blank', rel: 'noreferrer' }, '打开独立 /console'),
+              ),
+            ),
+          ),
+        )
+      }
+
+      if (!dash || !cfg) {
+        return h(
+          'div',
+          { className: 'dy-root' },
+          h(
+            'div',
+            { className: 'dy-wrap' },
+            loadErr
+              ? h('div', { className: 'dy-note err' }, '无法连接抖音分身接口：', loadErr, ' ', h('button', { type: 'button', className: 'dy-btn sm', onClick: reload }, '重试'))
+              : h('div', { className: 'dy-card dy-sub' }, '正在加载抖音分身控制台…'),
+          ),
+        )
+      }
+
+      const modeInfo = MODE_META[dash.mode] || { label: dash.mode, cls: '', desc: '' }
+
+      return h(
+        'div',
+        { className: 'dy-root' },
+        h(
+          'div',
+          { className: 'dy-wrap' },
+          h(
+            'div',
+            { className: 'dy-hero' },
+            h('div', { className: 'dy-badge' }, h(DouyinIcon, { size: 26 })),
+            h(
+              'div',
+              { className: 'dy-hero-main' },
+              h('h1', null, '抖音分身控制台'),
+              h('div', { className: 'dy-sub' }, '大号（只读） ', dash.accounts.owner.uid || '未配置', ' · 小号（读写） ', dash.accounts.avatar.uid || '未配置', ' · 人格 v', dash.personaVersion),
+              h(
+                'div',
+                { className: 'dy-pills' },
+                h('span', { className: cx('dy-pill', modeInfo.cls) }, h('i', { className: cx('dy-dot', modeInfo.cls) }), '模式：', modeInfo.label),
+                dash.emergencyStop ? h('span', { className: 'dy-pill err' }, h('i', { className: 'dy-dot err' }), '已急停') : null,
+                pendingCount > 0 ? h('span', { className: 'dy-pill warn' }, '待审草稿：', pendingCount) : null,
+              ),
+            ),
+            h(
+              'div',
+              { className: 'dy-hero-side' },
+              h(
+                'div',
+                { className: 'dy-seg', role: 'group', 'aria-label': '运行模式' },
+                ['observe', 'draft', 'approval', 'auto'].map((m) =>
+                  h('button', { key: m, type: 'button', className: cx(dash.mode === m && 'on'), onClick: () => switchMode(m) }, MODE_META[m].label),
+                ),
+              ),
+              h(
+                'div',
+                { className: 'dy-flex' },
+                h('button', { type: 'button', className: cx('dy-btn danger', dash.emergencyStop && 'solid'), onClick: toggleStop }, dash.emergencyStop ? '解除急停' : '一键急停'),
+                h('a', { className: 'dy-btn', href: '/console', target: '_blank', rel: 'noreferrer' }, '独立 /console'),
+              ),
+            ),
+          ),
+          h(
+            'div',
+            { className: 'dy-tabs', role: 'tablist' },
+            TABS.map((t) =>
+              h(
+                'button',
+                { key: t.id, type: 'button', role: 'tab', 'aria-selected': tab === t.id, className: cx('dy-tab', tab === t.id && 'on'), onClick: () => go(t.id) },
+                t.label,
+                t.id === 'drafts' && pendingCount > 0 ? h('span', { className: 'dy-count' }, pendingCount) : null,
+              ),
+            ),
+          ),
+          tab === 'overview' ? h(OverviewTab, { dash, sys, recent, onDraftEvent: triggerDraftEvent, onRefresh: reload }) : null,
+          tab === 'drafts' ? h(DraftsTab, { toast, onChanged: reload }) : null,
+          tab === 'automation' ? h(AutomationTab, { draftCfg, setDraftCfg, toast }) : null,
+          tab === 'inbox' ? h(InboxTab, { mode: dash.mode, onDraftEvent: triggerDraftEvent }) : null,
+          tab === 'spaces' ? h(SpacesTab, { toast, onAddGroupWhitelist: addGroupWhitelist }) : null,
+          tab === 'contacts' ? h(ContactsTab, { toast }) : null,
+          tab === 'persona' ? h(PersonaMemoryTab, { toast, onChanged: reload, draftCfg, setDraftCfg }) : null,
+          tab === 'system' ? h(SystemTab, { toast }) : null,
+          dirty
+            ? h(
+                'div',
+                { className: 'dy-savebar' },
+                h('span', { className: 'msg' }, '有未保存的配置改动'),
+                h('button', { type: 'button', className: 'dy-btn', onClick: () => setDraftCfg(clone(cfg)) }, '撤销'),
+                h('button', { type: 'button', className: 'dy-btn primary', onClick: () => saveConfig() }, '保存设置 (Ctrl+S)'),
+              )
+            : null,
+        ),
+        toastMsg ? h('div', { className: cx('dy-toast', toastMsg.kind), role: 'status' }, toastMsg.text) : null,
+      )
+    }
+
+    function apply(ctx) {
+      const slots = ctx.get('slots')
+      if (slots === undefined) return
+      slots.inject('main', () => slots.register({ name: 'main', key: PANEL_ID }, DouyinPage))
+      slots.inject('sidebar.panellist', () => slots.register({ name: 'sidebar.panellist', id: PANEL_ID, order: 25, label: () => '抖音分身' }, DouyinIcon))
+    }
+
+    exports.apply = apply
+    exports.inject = inject
+    exports.DouyinPage = DouyinPage
+    exports.DouyinIcon = DouyinIcon
+    return module.exports
+  },
+})
