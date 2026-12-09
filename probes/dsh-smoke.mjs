@@ -102,8 +102,13 @@ try {
   const base = `http://127.0.0.1:${ctx.webServer.port}`
   const consoleResponse = await fetch(`${base}/console`)
   assert.equal(consoleResponse.status, 200); assert.match(await consoleResponse.text(), /html/)
-  const capabilities = await fetch(`${base}/api/douyin/capabilities`)
-  assert.equal(capabilities.status, process.env.DYBO_ADMIN_TOKEN ? 401 : 200); await capabilities.text()
+  const capabilitiesNoAuth = await fetch(`${base}/api/douyin/capabilities`)
+  assert.ok([401, 503].includes(capabilitiesNoAuth.status), `expected unauthenticated deny, got ${capabilitiesNoAuth.status}`)
+  await capabilitiesNoAuth.text()
+  const capabilities = await fetch(`${base}/api/douyin/capabilities`, {
+    headers: { 'x-dybo-token': process.env.DYBO_ADMIN_TOKEN || 'smoke-probe-token' },
+  })
+  assert.equal(capabilities.status, 200); await capabilities.text()
   await fiber.dispose()
   const removed = await fetch(`${base}/api/douyin/capabilities`)
   assert.equal(removed.status, 404); await removed.text()
