@@ -144,3 +144,92 @@ test('createUpstreamChannel：归顶虚拟列表、唯一名称映射、E_UNVERI
   assert.equal(failed.status, 'failed')
   assert.equal(failed.code, 'E_NOT_FOUND')
 })
+
+test('createUpstreamChannel：listConversations 5s 短缓存防并发重复抓取，listNotifications 自动切轻量页并触发 hover 展开', async () => {
+  let clock = 10_000
+  let dmListCalls = 0
+  let notifyListCalls = 0
+  let notifyHoverCalls = 0
+  const notifyGotos: string[] = []
+  let notifyUrl = 'https://www.douyin.com/?recommend=1'
+
+  const makePage = (role: string): Page => ({
+    url: () => (role === 'dm' ? 'https://www.douyin.com/chat' : role === 'notify' ? notifyUrl : 'https://www.douyin.com/user/self'),
+    goto: async (url: string) => {
+      if (role === 'notify') {
+        notifyGotos.push(url)
+        notifyUrl = url
+      }
+      return null
+    },
+    keyboard: { insertText: async () => {}, press: async () => {} },
+    mouse: { click: async () => {} },
+    evaluate: async (expr: string) => {
+      if (expr.includes('onMouseEnter')) {
+        notifyHoverCalls += 1
+        return JSON.stringify({ ok: true, triggered: 2, open: true })
+      }
+      if (expr.includes('conversationConversationListwrapper')) {
+        return JSON.stringify({ ok: true, scrolled: false, prevScrollTop: 0 })
+      }
+      if (expr.includes('conversations_loading')) {
+        return JSON.stringify({ ok: true, items: [{ conversationId: '0:1:82166024912:7497', name: '南浔', isGroup: false }] })
+      }
+      if (expr.includes('nativeId')) {
+        return JSON.stringify({ ok: true, items: [{ nativeId: '0:1:82166024912:7497', name: '南浔', isGroup: false }] })
+      }
+      return JSON.stringify({ ok: true })
+    },
+  } as unknown as Page)
+
+  const pages = { main: makePage('main'), notify: makePage('notify'), dm: makePage('dm') }
+  const fakeUpstream: FullUpstreamRuntime = {
+    bridge: { request: async () => ({ ok: true }), page: async (r) => pages[r], methods: [], commands: ['list'], close: async () => {} },
+    original: {},
+    methods: ['dmList', 'notifyList'],
+    async invoke(method) {
+      if (method === 'dmList') {
+        dmListCalls += 1
+        return { ok: true, items: [{ id: 'dmc_owner', name: '南浔' }] }
+      }
+      if (method === 'notifyList') {
+        notifyListCalls += 1
+        // 首次模拟页面失活返回 E_SELECTOR_MISS，验证重载恢复后二次成功
+        if (notifyListCalls === 1) return { ok: false, code: 'E_SELECTOR_MISS' }
+        return { ok: true, items: [{ type: 'mention', actor: '南浔', text: '@西街长安 你好' }] }
+      }
+      return { ok: true }
+    },
+    page: async (r) => pages[r],
+    libraries: { browser: async () => ({}), comments: async () => ({}), media: async () => ({}), bot: async () => ({}) },
+    close: async () => {},
+  }
+
+  const { channel } = await createUpstreamChannel({
+    role: 'avatar',
+    endpoint: 'http://unused',
+    directory: tmpdir(),
+    upstream: fakeUpstream,
+    now: () => clock,
+  })
+
+  // 连续两次 listConversations（DM + 群聊 watcher 同 tick）命中 5s 缓存，只调 1 次上游 dmList
+  const first = await channel.listConversations({ limit: 30 })
+  const second = await channel.listConversations({ limit: 20 })
+  assert.equal(first.length, 1)
+  assert.equal(second.length, 1)
+  assert.equal(dmListCalls, 1)
+
+  // 超过 5s TTL 后重新抓取
+  clock += 5_100
+  await channel.listConversations({ limit: 30 })
+  assert.equal(dmListCalls, 2)
+
+  // listNotifications：从 /?recommend=1 切到 /user/self、触发 React hover、并在 E_SELECTOR_MISS 后重载恢复
+  const notices = await channel.listNotifications({ limit: 10 })
+  assert.equal(notices.length, 1)
+  assert.equal(notices[0].kind, 'mention')
+  assert.equal(notifyListCalls, 2)
+  assert.equal(notifyHoverCalls, 2)
+  assert.deepEqual(notifyGotos, ['https://www.douyin.com/user/self', 'https://www.douyin.com/user/self'])
+})

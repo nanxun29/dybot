@@ -7,7 +7,7 @@
 set -eu
 
 PROFILE_DIR="${PROFILE_DIR:-/profile}"
-START_URL="${START_URL:-https://www.douyin.com/}"
+START_URL="${START_URL:-https://www.douyin.com/user/self}"
 CHROME_BIN="$(command -v chromium || command -v chromium-browser || command -v google-chrome || command -v chrome)"
 
 if [ -z "${CHROME_BIN:-}" ]; then
@@ -38,6 +38,7 @@ exec "$CHROME_BIN" \
   --no-first-run \
   --no-default-browser-check \
   --disable-dev-shm-usage \
+  --disable-gpu \
   --disable-features=Translate,MediaRouter \
   --window-size=1440,900 \
   --start-maximized \

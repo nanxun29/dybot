@@ -58,6 +58,46 @@ const nativeReferences = String.raw`(() => {
 })()`
 
 const normalizeName = (value: unknown): string => String(value ?? '').replace(/\s+/g, ' ').trim()
+const IDLE_NOTIFY_URL = 'https://www.douyin.com/user/self'
+const HEAVY_OR_MODAL_URL_RE = /(?:[?&]modal_id=|[?&]recommend=1|\/video\/|\/note\/|\/root\/live\/|^https:\/\/(?:www\.)?douyin\.com\/?$)/
+const LIST_CACHE_TTL_MS = 5_000
+
+/**
+ * 抖音顶栏「通知」弹窗靠 React onMouseEnter 展开；无头 Xvfb 下单纯 click 往往无法触发 hover。
+ * 在调用上游 notifyList 前先主动触发一次 React hover，让 [data-e2e="listDlgTest-container"] 挂载，
+ * 随后上游 notifyList 检测到面板已开会直接复用并解析条目，无需修改任何上游代码。
+ */
+const openNotifyPopoverScript = String.raw`(() => {
+  for (const v of document.querySelectorAll('video')) {
+    try { if (!v.paused) v.pause(); } catch {}
+  }
+  if (document.querySelector('[data-e2e="listDlgTest-container"]')) {
+    return JSON.stringify({ ok: true, alreadyOpen: true, open: true });
+  }
+  const buttons = [...document.querySelectorAll('header [data-e2e="something-button"]')];
+  const btn = buttons.find(el => /^(通知|互动消息)$/.test((el.innerText || '').trim())) ?? buttons[2];
+  if (!btn) return JSON.stringify({ ok: false, reason: 'notify_button_missing', open: false });
+  let triggered = 0;
+  let cur = btn;
+  for (let i = 0; i < 6 && cur; i++, cur = cur.parentElement) {
+    const propKey = Object.keys(cur).find(k => k.startsWith('__reactProps$'));
+    const props = propKey ? cur[propKey] : null;
+    if (!props) continue;
+    for (const h of ['onMouseEnter', 'onMouseOver']) {
+      if (typeof props[h] === 'function') {
+        try {
+          props[h]({ type: h.slice(2).toLowerCase(), target: cur, currentTarget: cur, stopPropagation() {}, preventDefault() {} });
+          triggered += 1;
+        } catch {}
+      }
+    }
+  }
+  const open = Boolean(document.querySelector('[data-e2e="listDlgTest-container"]'));
+  return JSON.stringify({ ok: triggered > 0 || open, triggered, open });
+})()`
+
+const checkNotifyPanelOpenScript = String.raw`(() => JSON.stringify({ open: Boolean(document.querySelector('[data-e2e="listDlgTest-container"]')) }))()`
+
 const PRE_SEND_FAILED_CODES = new Set([
   'E_BAD_ARG',
   'E_CONFIRM_REQUIRED',
@@ -112,7 +152,12 @@ export async function createUpstreamChannel(options: Omit<BrowserChannelOptions,
       }
       if (current.conversationId !== id || current.renderedConversationId !== id) throw new NotSupportedError('完整上游打开后的真实会话身份不匹配')
     }
-    const list = async (limit = 30): Promise<ConversationRow[]> => {
+    const now = options.now ?? (() => Date.now())
+    let lastListCache: { at: number; limit: number } | undefined
+    const list = async (limit = 30, force = false): Promise<ConversationRow[]> => {
+      if (!force && lastListCache && now() - lastListCache.at < LIST_CACHE_TTL_MS && lastListCache.limit >= limit && references.size > 0) {
+        return [...references.values()].slice(0, limit).map(row => ({ conversationId: row.nativeId, name: row.name, isGroup: row.isGroup }))
+      }
       await ensureDmTop()
       const result = check(await upstream.invoke('dmList', { limit }), 'upstream.dmList')
       const native = await pages.get('dm')!.eval(nativeReferences) as JsonObject
@@ -133,13 +178,39 @@ export async function createUpstreamChannel(options: Omit<BrowserChannelOptions,
         const item = matches[0]
         references.set(item.nativeId, { opaqueId: row.id ?? row.conversationId, nativeId: item.nativeId, name: row.normalizedName, isGroup: item.isGroup })
       }
+      lastListCache = { at: now(), limit }
       return [...references.values()].slice(0, limit).map(row => ({ conversationId: row.nativeId, name: row.name, isGroup: row.isGroup }))
     }
-    const reference = async (id: string) => {
-      await list(100)
+    const reference = async (id: string, force = false) => {
+      if (!force && lastListCache && now() - lastListCache.at < LIST_CACHE_TTL_MS) {
+        const cached = references.get(id)
+        if (cached) return cached
+      }
+      await list(100, true)
       const result = references.get(id)
       if (!result) throw new NotSupportedError('指定稳定会话 ID 未在完整上游列表中唯一匹配')
       return result
+    }
+    const ensureNotifyPopoverOpen = async (forceReload = false): Promise<void> => {
+      const notifyPage = pages.get('notify')!
+      const url = await notifyPage.currentUrl().catch(() => '')
+      const needNavigate = forceReload || !/^https:\/\/(?:www\.)?douyin\.com\//.test(url) || HEAVY_OR_MODAL_URL_RE.test(url)
+      if (needNavigate) {
+        if (forceReload) {
+          const rawNotify = await upstream.page('notify')
+          await rawNotify.goto(IDLE_NOTIFY_URL, { waitUntil: 'domcontentloaded', timeout: 20_000 }).catch(() => {})
+        } else {
+          await notifyPage.navigate(IDLE_NOTIFY_URL).catch(() => {})
+        }
+        await new Promise(resolve => setTimeout(resolve, 1500))
+      }
+      const trigger = await notifyPage.eval(openNotifyPopoverScript).catch(() => ({ ok: false })) as JsonObject
+      if (trigger?.open === true || trigger?.ok !== true) return
+      for (let attempt = 0; attempt < 10; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 250))
+        const state = await notifyPage.eval(checkNotifyPanelOpenScript).catch(() => ({ open: false })) as JsonObject
+        if (state?.open === true) return
+      }
     }
     const facade = Object.assign(Object.create(null), main, {
       role: options.role,
@@ -163,7 +234,13 @@ export async function createUpstreamChannel(options: Omit<BrowserChannelOptions,
         return dm.readMessages({ conversationId, limit })
       },
       async listNotifications({ limit = 20 } = {}) {
-        const result = check(await upstream.invoke('notifyList', { limit }), 'upstream.notifyList')
+        await ensureNotifyPopoverOpen(false)
+        let raw = await upstream.invoke('notifyList', { limit })
+        if (raw?.ok !== true && raw?.code === 'E_SELECTOR_MISS') {
+          await ensureNotifyPopoverOpen(true)
+          raw = await upstream.invoke('notifyList', { limit })
+        }
+        const result = check(raw, 'upstream.notifyList')
         return (result.items ?? []).map((row: JsonObject) => ({
           kind: row.type === 'comment_reply' ? 'comment_reply' : row.type === 'mention' ? 'mention' : row.type === 'follow' ? 'follow' : 'like',
           actorId: row.actorId || undefined, actorName: row.actor || row.actorName || undefined,
@@ -209,7 +286,8 @@ export async function createUpstreamChannel(options: Omit<BrowserChannelOptions,
           return main.send(out, operationId)
         }
         const id = out.target.kind === 'dm' ? out.target.conversationId : out.target.groupId
-        const ref = await reference(id)
+        const ref = await reference(id, true)
+        lastListCache = undefined
         await ensureDmTop()
         await verifyOpenConversation(id)
         const focus = await pages.get('dm')!.eval(SCRIPTS.focusInputScript('chat')) as JsonObject
@@ -248,6 +326,7 @@ export async function createUpstreamChannel(options: Omit<BrowserChannelOptions,
       commands: upstream.bridge.commands,
       invoke: (method, args) => serial(async () => {
         if (dmListMethods.has(method)) await ensureDmTop()
+        if (method === 'notifyList') await ensureNotifyPopoverOpen(false)
         return upstream.invoke(method, args)
       }),
     }

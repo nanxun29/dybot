@@ -73,6 +73,8 @@ export async function createFullUpstreamRuntime(options: {
       dmInputSelector: '[data-slate-editor="true"],[contenteditable="true"][data-placeholder="发送消息"]',
       dmOwnerAliases: options.ownerName ? [options.ownerName] : [], dmOwnerDisplayName: options.ownerName || '',
       homeCwd: options.directory, channelCwds: [options.directory], ownerPrivateDirs: [options.directory],
+      // 默认落点改用无自动播视频流的个人主页，降低无头浏览器 CPU/内存开销；仍支持通过 DYBO_UPSTREAM_CONFIG 覆写。
+      homeUrl: 'https://www.douyin.com/user/self',
       notifyWatchEnabled: false, dmWatchEnabled: false, riskNotifyEnabled: false, dmKeepPanelOpen: true,
       // dybot 策略层统一管控限流、时段与发送门禁；此处放开上游内置默认限制，仍可通过 DYBO_UPSTREAM_CONFIG 覆写。
       minIntervalMs: 0,

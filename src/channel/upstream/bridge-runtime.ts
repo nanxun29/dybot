@@ -87,6 +87,10 @@ export async function createFullBridge(options: { endpoint: string; role: 'owner
         if (!page) { page = await context.newPage(); created.add(page) }
         pageMap.set(role, page)
       }
+      // 闲置的 main/notify 页若停在自动播放视频流/直播间，启动接管时先停靠到轻量的 /user/self
+      if ((role === 'main' || role === 'notify') && /(?:[?&]recommend=1|\/root\/live\/|^https:\/\/(?:www\.)?douyin\.com\/?$)/.test(page.url())) {
+        await page.goto('https://www.douyin.com/user/self', { waitUntil: 'domcontentloaded', timeout: 20_000 }).catch(() => {})
+      }
       await page.evaluate(value => { (globalThis as unknown as { name: string }).name = value }, label(role))
     }
     let pageNumber = 0
