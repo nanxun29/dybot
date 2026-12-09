@@ -1,8 +1,11 @@
-import type { ChannelEvent } from '../types.ts'
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { resolve, sep } from 'node:path'
+import type { ChannelEvent, SendTarget } from '../types.ts'
 import type { DouyinChannel } from '../channel/contract.ts'
 import type { DouyinConfig } from '../config/schema.ts'
 import { readableScopes, writeScope } from './memory.ts'
 import type { PersonaDraft } from './persona.ts'
+import { detectImageMime, type StickerStore } from './stickers.ts'
 
 /**
  * Agent 工具集：交给 DSH Agent Loop 自主调用。
@@ -42,6 +45,11 @@ export interface ToolDeps {
   persona?: {
     save: (draft: PersonaDraft, id?: string, now?: number) => { version: number; name: string }
   }
+  stickers?: StickerStore
+  /** 当前会话发送目标（仅 dm / group 时暴露显式发图与分享作品卡片工具） */
+  target?: () => SendTarget | undefined
+  /** 允许发图工具读取的本地目录白名单（防路径穿越） */
+  allowedMediaRoots?: () => string[]
   getConfig: () => DouyinConfig
   /** 只读 ActorContext：由 Pipeline 在每次回合前设置，工具据此判权限 */
   actor: () => { surface: 'dm' | 'group' | 'comment'; contactUid?: string; groupId?: string }
@@ -281,6 +289,110 @@ export function createAgentTools(deps: ToolDeps): AgentTool[] {
               const style = String(input.style ?? '').trim().slice(0, 200)
               const saved = deps.persona!.save({ name, identity, traits, style, boundaries }, 'main', now())
               return { saved: true, version: saved.version, name: saved.name }
+            },
+          } satisfies AgentTool,
+        ]
+      : []),
+    ...(deps.stickers && (deps.actor().surface === 'dm' || deps.actor().surface === 'group')
+      ? [
+          {
+            name: 'douyin_list_stickers',
+            description: '查看当前已收藏的抖音表情包标签列表，方便在回复中写入 <sticker:标签> 自主配图。',
+            inputSchema: { type: 'object', properties: {} },
+            async handler() {
+              const items = deps.stickers!.list()
+              const tags = [...new Set(items.flatMap((i) => i.tags).filter(Boolean))]
+              return {
+                count: items.length,
+                tags,
+                samples: items.slice(0, 20).map((i) => ({ name: i.name, tags: i.tags, uses: i.uses })),
+              }
+            },
+          } satisfies AgentTool,
+        ]
+      : []),
+    ...(deps.target && (deps.actor().surface === 'dm' || deps.actor().surface === 'group')
+      ? [
+          {
+            name: 'douyin_send_image',
+            description:
+              '向当前私信或群聊发送一张本地图片。严格规则：仅当对方明确要求发送某张图片/截图/资料时才允许调用，绝不可像表情包一样自主触发，严禁用于公开评论。',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                localPath: { type: 'string', description: '允许目录内的本地图片绝对路径（<=8MB，png/jpg/webp/gif）' },
+                reason: { type: 'string', description: '简述对方为什么明确要求这张图' },
+              },
+              required: ['localPath'],
+            },
+            async handler(input: Record<string, unknown>) {
+              const c = cfg()
+              const target = deps.target?.()
+              if (!target || target.kind === 'comment') return { error: '仅限私信或群聊会话调用发图' }
+              if (deps.channel.readOnly) return { error: 'E_OWNER_READONLY: 当前通道只读' }
+              if (!c.runtime.enabled || c.runtime.emergencyStop || c.runtime.mode !== 'auto') {
+                return { error: '当前运行模式不允许直接发图（仅 auto 且未急停时可用）' }
+              }
+              const rawPath = String(input.localPath ?? '').trim()
+              if (!rawPath) return { error: 'localPath 必填' }
+              const abs = resolve(rawPath)
+              const roots = (deps.allowedMediaRoots?.() ?? []).map((r) => resolve(r))
+              if (
+                !roots.length ||
+                !roots.some((root) => abs === root || abs.startsWith(root.endsWith(sep) ? root : `${root}${sep}`))
+              ) {
+                return { error: '路径不在允许的媒体目录范围内' }
+              }
+              if (!existsSync(abs)) return { error: '文件不存在' }
+              const stat = statSync(abs)
+              if (!stat.isFile() || stat.size <= 0 || stat.size > 8 * 1024 * 1024) {
+                return { error: '图片体积无效或超过 8MB 限制' }
+              }
+              const buf = readFileSync(abs)
+              const mime = detectImageMime(buf)
+              if (!mime.startsWith('image/')) return { error: '文件不是有效图片格式' }
+              const receipt = await deps.channel.send(
+                {
+                  target,
+                  content: '',
+                  media: {
+                    kind: 'image',
+                    base64: buf.toString('base64'),
+                    mime,
+                    filePath: abs,
+                    gif: mime === 'image/gif',
+                  },
+                },
+                `tool-img:${now()}`,
+              )
+              return { sent: receipt.status === 'confirmed', status: receipt.status, code: receipt.code }
+            },
+          } satisfies AgentTool,
+          {
+            name: 'douyin_send_work_card',
+            description: '向当前私信或群聊分享一个抖音作品卡片（仅当对话中需要推荐或转发具体作品 ID 时调用）。',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                workId: { type: 'string', description: '抖音作品 aweme_id' },
+              },
+              required: ['workId'],
+            },
+            async handler(input: Record<string, unknown>) {
+              const c = cfg()
+              const target = deps.target?.()
+              if (!target || target.kind === 'comment') return { error: '仅限私信或群聊分享作品卡片' }
+              if (deps.channel.readOnly) return { error: 'E_OWNER_READONLY: 当前通道只读' }
+              if (!c.runtime.enabled || c.runtime.emergencyStop || c.runtime.mode !== 'auto') {
+                return { error: '当前运行模式不允许直接分享卡片（仅 auto 且未急停时可用）' }
+              }
+              const workId = String(input.workId ?? '').trim()
+              if (!workId) return { error: 'workId 必填' }
+              const receipt = await deps.channel.send(
+                { target, content: '', media: { kind: 'share_aweme', workId } },
+                `tool-work:${workId}:${now()}`,
+              )
+              return { sent: receipt.status === 'confirmed', status: receipt.status, code: receipt.code }
             },
           } satisfies AgentTool,
         ]

@@ -7,7 +7,7 @@ import { createProcessRunner } from '../media/runner.ts'
 import { createMockChannel } from '../channel/mock-adapter.ts'
 import { attachBrowser } from './attach.ts'
 import { computeCapabilities, type CapabilityEntry } from '../capability/registry.ts'
-import { createDshAgentRunner, type AgentHostCtx, type AgentRunner } from '../agent/dsh-agent.ts'
+import { createDshAgentRunner, type AgentHostCtx, type AgentRunner, type DshSessionStore } from '../agent/dsh-agent.ts'
 
 export type ChannelState =
   | { kind: 'real'; channel: DouyinChannel; frames: () => number; close: () => void | Promise<void> }
@@ -20,6 +20,8 @@ export interface BootstrapInput {
   mode: 'production' | 'development' | 'test'
   endpoints?: { owner?: string; avatar?: string }
   framesDir?: string
+  workspaceDir?: string
+  sessionStore?: DshSessionStore
   host?: AgentHostCtx
 }
 
@@ -95,7 +97,12 @@ export async function bootstrapChannels(input: BootstrapInput): Promise<Bootstra
     if (avatar.kind !== 'real') avatar = { kind: 'mock', channel: createMockChannel({ role: 'avatar' }) }
   }
 
-  const agent = createDshAgentRunner(input.host, { provider: process.env.DYBO_AGENT_PROVIDER, model: process.env.DYBO_AGENT_MODEL })
+  const agent = createDshAgentRunner(input.host, {
+    provider: process.env.DYBO_AGENT_PROVIDER,
+    model: process.env.DYBO_AGENT_MODEL,
+    workspaceDir: input.workspaceDir,
+    sessionStore: input.sessionStore,
+  })
 
   try {
     const realStatuses = await Promise.all(

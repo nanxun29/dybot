@@ -2,6 +2,8 @@ import type { Db } from '../store/db.ts'
 import type { ChannelEvent, Outbound, SendReceipt, SendTarget } from '../types.ts'
 import type { DouyinConfig, TriggerCondition } from '../config/schema.ts'
 import type { DouyinChannel } from '../channel/contract.ts'
+import type { StickerStore } from '../agent/stickers.ts'
+import { bubbleDelayMs, parseReply } from '../agent/reply.ts'
 import { primaryKey } from '../core/dedupe.ts'
 import { relationOf } from '../config/merge.ts'
 import { decideTrigger, resolveRule } from '../policy/trigger.ts'
@@ -80,6 +82,10 @@ export interface PipelineDeps {
   isSensitive?: (event: ChannelEvent) => boolean
   /** 一轮处理结束后的钩子：记忆提取、档案/关系/情绪更新都挂这里 */
   onTurnComplete?: (input: { event: ChannelEvent; text: string; replied: boolean }) => void | Promise<void>
+  /** 表情包库（可选：支持在私信/群聊中自主触发 <sticker:标签> 发送） */
+  stickers?: StickerStore
+  /** 多气泡间隔等待函数（单测可注入零延迟） */
+  sleep?: (ms: number) => Promise<void>
 }
 
 const startOfDay = (now: number): number => {
@@ -278,6 +284,7 @@ export class Pipeline {
       text: input.text,
       mentionedUserIds: input.mentionedUserIds,
       media: input.media,
+      attachments: input.attachments,
       source: input.source ?? 'ws',
       // 公开评论类默认低可信，除非上游给了定位依据
       confidence: input.confidence ?? (isCommentLike ? 'low' : 'high'),
@@ -451,16 +458,99 @@ export class Pipeline {
       return { status: 'blocked', reason: gate.reason, eventId, taskId }
     }
 
+    const parsed = parseReply(text, target.kind)
+    if (parsed.silent || !parsed.items.length) {
+      setTaskStatus(this.db, taskId, 'dropped', 'agent_silent', now)
+      this.audit({ stage: 'reply', eventId, taskId, decision: 'dropped', reason: 'agent_silent', at: now })
+      return { status: 'dropped', reason: 'agent_silent', eventId, taskId }
+    }
+
+    const sendSteps: Array<{ outbound: Outbound; stickerMd5?: string; summaryText?: string }> = []
+    for (const item of parsed.items) {
+      if (item.kind === 'text') {
+        sendSteps.push({ outbound: { target, content: item.value }, summaryText: item.value })
+      } else if (item.kind === 'sticker' && target.kind !== 'comment' && this.deps.stickers) {
+        const hit = this.deps.stickers.match(item.value)
+        if (!hit) continue
+        const dataBase64 = this.deps.stickers.readBase64(hit)
+        if (!hit.stickerMeta && !dataBase64) continue
+        sendSteps.push({
+          outbound: {
+            target,
+            content: '',
+            media: {
+              kind: 'sticker',
+              mime: hit.mime,
+              filename: hit.name,
+              gif: hit.mime === 'image/gif',
+              ...(dataBase64 ? { base64: dataBase64 } : {}),
+              ...(hit.stickerMeta ? { stickerMeta: hit.stickerMeta } : {}),
+            },
+          },
+          stickerMd5: hit.md5,
+          summaryText: `[表情:${hit.name}]`,
+        })
+      }
+    }
+    if (!sendSteps.length) {
+      setTaskStatus(this.db, taskId, 'dropped', 'no_sendable_items', now)
+      this.audit({ stage: 'reply', eventId, taskId, decision: 'dropped', reason: 'no_sendable_items', at: now })
+      return { status: 'dropped', reason: 'no_sendable_items', eventId, taskId }
+    }
+
+    const sleepFn =
+      this.deps.sleep ??
+      ((ms: number) =>
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, ms)
+          timer.unref?.()
+        }))
+
     setTaskStatus(this.db, taskId, 'running', undefined, now)
     // 先记 pending 再发：崩溃/断网后据此判定 uncertain，避免重复发送
     beginSend(this.db, { operationId, eventId, taskId, target, at: now })
-    let receipt: SendReceipt
-    try {
-      const outbound: Outbound = { target, content: text }
-      receipt = await this.deps.avatar.send(outbound, operationId)
-    } catch (error) {
-      const code = (error as { code?: string }).code ?? 'E_SEND'
-      receipt = { status: 'failed', code, at: this.now() }
+    let receipt: SendReceipt = { status: 'failed', code: 'E_SEND', at: this.now() }
+    let sentAny = false
+    const sentTexts: string[] = []
+    for (let i = 0; i < sendSteps.length; i += 1) {
+      if (i > 0) {
+        if (this.stopping) break
+        const nextText = sendSteps[i]?.outbound.content ?? ''
+        const waitMs = sendSteps[i]?.stickerMd5 ? 500 : bubbleDelayMs(nextText)
+        if (waitMs > 0) await sleepFn(waitMs)
+        if (this.stopping) break
+      }
+      const step = sendSteps[i]
+      const stepOpId = i === 0 ? operationId : `${operationId}:b${i}`
+      let stepReceipt: SendReceipt
+      try {
+        stepReceipt = await this.deps.avatar.send(step.outbound, stepOpId)
+      } catch (error) {
+        const code = (error as { code?: string }).code ?? 'E_SEND'
+        stepReceipt = { status: 'failed', code, at: this.now() }
+      }
+      if (stepReceipt.status === 'confirmed') {
+        sentAny = true
+        receipt = stepReceipt
+        if (step.stickerMd5) this.deps.stickers?.markUsed(step.stickerMd5)
+        if (step.summaryText) sentTexts.push(step.summaryText)
+      } else {
+        // 第一条失败直接记录失败；后续气泡/表情失败保留已发出的 confirmed 状态并写入审计
+        if (!sentAny) {
+          receipt = stepReceipt
+        } else {
+          this.audit({
+            stage: 'send',
+            eventId,
+            taskId,
+            decision: `bubble_${stepReceipt.status}`,
+            reason: stepReceipt.code,
+            detail: { step: i, target },
+            at: this.now(),
+          })
+        }
+        break
+      }
     }
 
     recordSend(this.db, { operationId, eventId, taskId, target, receipt })
@@ -470,14 +560,14 @@ export class Pipeline {
       taskId,
       decision: receipt.status,
       reason: receipt.code,
-      detail: { target },
+      detail: { target, bubbles: sendSteps.length },
       at: this.now(),
     })
 
     if (receipt.status === 'confirmed') {
       setTaskStatus(this.db, taskId, 'sent', undefined, this.now())
       setEventStatus(this.db, eventId, 'handled')
-      await this.deps.onTurnComplete?.({ event: stored, text, replied: true })
+      await this.deps.onTurnComplete?.({ event: stored, text: sentTexts.join('\n') || text, replied: true })
       return { status: 'sent', reason: 'confirmed', eventId, taskId, receipt }
     }
 

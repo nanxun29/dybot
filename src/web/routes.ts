@@ -2,10 +2,19 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Db } from '../store/db.ts'
 import type { DouyinChannel } from '../channel/contract.ts'
 import type { DouyinConfig } from '../config/schema.ts'
+import type { SendTarget } from '../types.ts'
 import { validateConfig } from '../config/validate.ts'
 import { createMemoryStore } from '../agent/memory.ts'
-import { createDraft, getDraft, listDrafts, updateDraft } from '../store/repos.ts'
+import {
+  createDraft,
+  deleteDshSession,
+  getDraft,
+  listDrafts,
+  listDshSessions,
+  updateDraft,
+} from '../store/repos.ts'
 import { createPersonaStore, buildPersonaPrompt } from '../agent/persona.ts'
+import { detectImageMime, type StickerStore } from '../agent/stickers.ts'
 import { renderConsole } from './panel.ts'
 
 /**
@@ -60,6 +69,8 @@ export interface WebDeps {
   spiderFetch?: typeof fetch
   /** 可选：从本地已登录浏览器容器提取指定角色凭证并导入 Spider */
   syncBrowserToSpider?: (role: 'owner' | 'avatar') => Promise<{ ok: boolean; status: number; body: Record<string, unknown> }>
+  /** 可选：表情包库 */
+  stickers?: StickerStore
   now?: () => number
 }
 
@@ -617,6 +628,115 @@ export function createRoutes(deps: WebDeps): Route[] {
         return { status: allOk ? 200 : 502, body: { ok: allOk, results } }
       },
     },
+    {
+      method: 'GET',
+      path: '/api/douyin/sessions',
+      handler: (req) => {
+        const limit = Math.min(Number(req.query?.limit ?? 100) || 100, 200)
+        return ok({ items: listDshSessions(deps.db).slice(0, limit) })
+      },
+    },
+    {
+      method: 'DELETE',
+      path: '/api/douyin/sessions',
+      handler: (req) => {
+        const key = String(req.query?.key ?? '').trim()
+        if (!key) return bad('需要 key')
+        return ok({ deleted: deleteDshSession(deps.db, key) })
+      },
+    },
+    {
+      method: 'GET',
+      path: '/api/douyin/stickers',
+      handler: () => ok({ items: deps.stickers ? deps.stickers.list() : [] }),
+    },
+    {
+      method: 'DELETE',
+      path: '/api/douyin/stickers',
+      handler: (req) => {
+        const md5 = String(req.query?.md5 ?? '').trim()
+        if (!md5) return bad('需要 md5')
+        return ok({ deleted: deps.stickers ? deps.stickers.remove(md5) : false })
+      },
+    },
+    {
+      method: 'POST',
+      path: '/api/douyin/send-media',
+      handler: async (req) => {
+        const cfg = deps.getConfig()
+        if (cfg.runtime.emergencyStop) return bad('全局急停中，禁止发送媒体')
+        const channels = deps.getChannels?.()
+        const avatar = channels?.avatar
+        if (!avatar) return { status: 503, body: { error: 'Avatar 通道未就绪' } }
+        if (avatar.readOnly) return { status: 403, body: { error: 'E_OWNER_READONLY' } }
+
+        const body = req.body as
+          | {
+              target?: SendTarget
+              media?: { kind?: string; dataBase64?: string; mime?: string; md5?: string; workId?: string; name?: string }
+            }
+          | undefined
+        const target = body?.target
+        if (!target || (target.kind !== 'dm' && target.kind !== 'group')) {
+          return bad('仅支持向 dm 或 group 目标发送媒体（公开评论不支持发图/发媒体）')
+        }
+        if (target.kind === 'dm' && !target.conversationId) return bad('dm 目标缺少 conversationId')
+        if (target.kind === 'group' && !target.groupId) return bad('group 目标缺少 groupId')
+
+        const m = body?.media
+        if (!m?.kind) return bad('需要 media.kind')
+        const opId = `panel-media:${now()}`
+
+        if (m.kind === 'image') {
+          const b64 = String(m.dataBase64 ?? '').trim()
+          if (!b64) return bad('image 需要 dataBase64')
+          const rawBuf = Buffer.from(b64, 'base64')
+          if (!rawBuf.length || rawBuf.length > 8 * 1024 * 1024) return bad('图片体积无效或超过 8MB')
+          const mime = detectImageMime(rawBuf)
+          if (!mime.startsWith('image/')) return bad('无效的图片二进制格式')
+          const receipt = await avatar.send(
+            { target, content: '', media: { kind: 'image', base64: b64, mime, gif: mime === 'image/gif', filename: m.name } },
+            opId,
+          )
+          return ok({ sent: receipt.status === 'confirmed', receipt })
+        }
+
+        if (m.kind === 'sticker') {
+          const md5 = String(m.md5 ?? '').trim()
+          if (!md5 || !deps.stickers) return bad('需要有效的表情包 md5')
+          const hit = deps.stickers.list().find((s) => s.md5 === md5)
+          if (!hit) return { status: 404, body: { error: '表情包不存在' } }
+          const b64 = deps.stickers.readBase64(hit)
+          if (!hit.stickerMeta && !b64) return { status: 404, body: { error: '表情包本地文件已丢失' } }
+          const receipt = await avatar.send(
+            {
+              target,
+              content: '',
+              media: {
+                kind: 'sticker',
+                mime: hit.mime,
+                filename: hit.name,
+                gif: hit.mime === 'image/gif',
+                ...(b64 ? { base64: b64 } : {}),
+                ...(hit.stickerMeta ? { stickerMeta: hit.stickerMeta } : {}),
+              },
+            },
+            opId,
+          )
+          if (receipt.status === 'confirmed') deps.stickers.markUsed(hit.md5)
+          return ok({ sent: receipt.status === 'confirmed', receipt })
+        }
+
+        if (m.kind === 'share_aweme') {
+          const workId = String(m.workId ?? '').trim()
+          if (!workId) return bad('share_aweme 需要 workId')
+          const receipt = await avatar.send({ target, content: '', media: { kind: 'share_aweme', workId } }, opId)
+          return ok({ sent: receipt.status === 'confirmed', receipt })
+        }
+
+        return bad(`不支持的媒体类型：${m.kind}`)
+      },
+    },
   ]
 
   // 统一鉴权：/console 与静态资源不拦（控制台自己会要求填 token），API 全拦
@@ -682,10 +802,11 @@ export function toServerRoutes(routes: Route[]) {
         if (req.method !== 'GET') {
           const chunks: Buffer[] = []
           let bytes = 0
+          const maxBodyBytes = path === '/api/douyin/send-media' ? 12 * 1024 * 1024 : 1024 * 1024
           for await (const chunk of req.iterator({ destroyOnReturn: false })) {
             const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
             bytes += buf.length
-            if (bytes > 1024 * 1024) { req.resume(); respond({ status: 413, body: { error: 'body_too_large' } }); return }
+            if (bytes > maxBodyBytes) { req.resume(); respond({ status: 413, body: { error: 'body_too_large' } }); return }
             chunks.push(buf)
           }
           const raw = Buffer.concat(chunks).toString('utf8')

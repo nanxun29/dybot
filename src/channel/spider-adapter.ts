@@ -1,4 +1,4 @@
-import type { AccountRole, ChannelEvent, MediaRef, Outbound, SendReceipt } from '../types.ts'
+import type { AccountRole, ChannelEvent, InboundAttachment, MediaRef, Outbound, SendReceipt } from '../types.ts'
 import {
   NotSupportedError,
   OwnerReadOnlyError,
@@ -43,6 +43,7 @@ interface SpiderEventPayload {
   text?: string
   mentionedUserIds?: string[]
   workId?: string
+  attachments?: InboundAttachment[]
   at?: number
 }
 
@@ -55,7 +56,8 @@ export function mapSpiderSseEvent(raw: SpiderEventPayload, role: AccountRole, av
   if (!convId || !seq) return null
   if (avatarUid && senderId === avatarUid) return null
   const text = String(raw.text ?? '').trim()
-  if (!text) return null
+  const attachments = Array.isArray(raw.attachments) && raw.attachments.length ? raw.attachments : undefined
+  if (!text && !attachments) return null
   const mentions = Array.isArray(raw.mentionedUserIds) ? raw.mentionedUserIds.map(String).filter(Boolean) : []
   const at = typeof raw.at === 'number' && Number.isFinite(raw.at) ? raw.at : now()
 
@@ -72,7 +74,8 @@ export function mapSpiderSseEvent(raw: SpiderEventPayload, role: AccountRole, av
       groupId: convId,
       seq,
       workId: raw.workId,
-      text,
+      text: text || undefined,
+      attachments,
       mentionedUserIds: mentions.length ? mentions : undefined,
       confidence: 'high',
       locator: mentioned ? 'mention' : 'group',
@@ -90,7 +93,8 @@ export function mapSpiderSseEvent(raw: SpiderEventPayload, role: AccountRole, av
     conversationId: convId,
     seq,
     workId: raw.workId,
-    text,
+    text: text || undefined,
+    attachments,
     mentionedUserIds: mentions.length ? mentions : undefined,
     confidence: 'high',
     locator: 'seq',
@@ -273,6 +277,26 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
       return r.media ?? []
     },
 
+    async fetchAttachmentBytes({ url, skey }) {
+      try {
+        const qs = new URLSearchParams({ role: opts.role, url })
+        if (skey) qs.set('skey', skey)
+        const r = await requestJson<{
+          ok?: boolean
+          data?: string
+          mediaType?: string
+          encrypted?: boolean
+          error?: string
+        }>(`/media/fetch?${qs}`)
+        if (r.ok && r.data) {
+          return { ok: true, data: Buffer.from(r.data, 'base64'), mediaType: r.mediaType || 'application/octet-stream' }
+        }
+        return { ok: false, encrypted: r.encrypted === true, reason: r.error || 'fetch_failed' }
+      } catch (e) {
+        return { ok: false, reason: String((e as Error)?.message ?? e) }
+      }
+    },
+
     async extractFrames(): Promise<Frame[]> {
       throw new NotSupportedError('spider 后端暂不直接抽帧，请结合视频下载 URL 与 ffmpeg 使用')
     },
@@ -304,7 +328,13 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
       try {
         const r = await requestJson<{ ok?: boolean; status?: SendReceipt['status']; messageId?: string; code?: string }>('/send', {
           method: 'POST',
-          body: JSON.stringify({ role: opts.role, target: out.target, content: out.content, operationId }),
+          body: JSON.stringify({
+            role: opts.role,
+            target: out.target,
+            content: out.content,
+            ...(out.media ? { media: out.media } : {}),
+            operationId,
+          }),
         })
         if (r.ok === true || r.status === 'confirmed') {
           return { status: 'confirmed', messageId: r.messageId, at: now() }

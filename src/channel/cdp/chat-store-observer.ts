@@ -1,5 +1,5 @@
 import type { Page } from 'playwright-core'
-import type { ChannelEvent } from '../../types.ts'
+import type { ChannelEvent, InboundAttachment } from '../../types.ts'
 import type { ConversationRow } from '../contract.ts'
 import { classifyMention } from '../../runtime/mention.ts'
 
@@ -27,6 +27,7 @@ export interface ParsedStoreMessage {
   text: string
   mentionedUserIds: string[]
   mediaKind?: 'image' | 'video-card' | 'voice' | 'emoji'
+  attachments?: InboundAttachment[]
   workId?: string
   at: number
 }
@@ -102,26 +103,54 @@ export function parseChatStoreMessage(raw: RawStoreMessage, now = Date.now): Par
     }
   }
 
+  const pickUrl = (v: unknown): string | undefined => {
+    if (typeof v === 'string' && /^https?:\/\//.test(v)) return v
+    if (v && typeof v === 'object') {
+      const rec = v as Record<string, unknown>
+      for (const k of ['origin_url_list', 'large_url_list', 'url_list', 'medium_url_list', 'thumb_url_list']) {
+        const arr = rec[k]
+        if (Array.isArray(arr)) {
+          const hit = arr.find((x) => typeof x === 'string' && /^https?:\/\//.test(x))
+          if (typeof hit === 'string') return hit
+        }
+      }
+      if (typeof rec.uri === 'string' && /^https?:\/\//.test(rec.uri)) return rec.uri
+    }
+    return undefined
+  }
+
   let mediaKind: ParsedStoreMessage['mediaKind']
   let workId: string | undefined
+  const attachments: InboundAttachment[] = []
   const awemeInfo = parsed?.aweme_info as Record<string, unknown> | undefined
-  if (raw.msgType === 110 || awemeInfo || parsed?.aweme_id) {
+  if (raw.msgType === 110 || raw.msgType === 8 || awemeInfo || parsed?.aweme_id || parsed?.itemId) {
     mediaKind = 'video-card'
-    const aid = String(awemeInfo?.aweme_id ?? parsed?.aweme_id ?? '').trim()
+    const aid = String(awemeInfo?.aweme_id ?? parsed?.aweme_id ?? parsed?.itemId ?? '').trim()
     if (aid) workId = aid
+    const desc = String(awemeInfo?.desc ?? parsed?.desc ?? parsed?.title ?? '').trim()
     if (!text) {
-      const desc = String(awemeInfo?.desc ?? parsed?.desc ?? '').trim()
       text = desc ? `[分享视频] ${desc.slice(0, 120)}` : '[分享视频]'
     }
+    attachments.push({ kind: 'video-card', workId, label: desc || undefined, url: pickUrl(parsed?.cover_url ?? parsed?.cover) })
   } else if (raw.msgType === 27 || parsed?.image_url || parsed?.resource_url || parsed?.pic_url) {
     mediaKind = 'image'
     if (!text) text = '[图片]'
-  } else if (raw.msgType === 501 || parsed?.audio_url || parsed?.voice_url) {
+    const src = parsed?.resource_url ?? parsed?.image_url ?? parsed?.pic_url
+    const skey = src && typeof src === 'object' ? String((src as Record<string, unknown>).skey ?? '') || undefined : undefined
+    attachments.push({ kind: 'image', url: pickUrl(src), skey, encrypted: Boolean(skey) })
+  } else if (raw.msgType === 501 || raw.msgType === 17 || raw.msgType === 109 || parsed?.audio_url || parsed?.voice_url) {
     mediaKind = 'voice'
     if (!text) text = '[语音]'
+    attachments.push({ kind: 'voice', url: pickUrl(parsed?.resource_url ?? parsed?.audio_url ?? parsed?.voice_url) })
   } else if (raw.msgType === 5 || parsed?.sticker_type !== undefined || parsed?.display_name) {
     mediaKind = 'emoji'
     if (!text) text = parsed?.display_name ? `[表情:${String(parsed.display_name).slice(0, 20)}]` : '[表情]'
+    attachments.push({
+      kind: 'emoji',
+      url: pickUrl(parsed?.url ?? parsed?.animate_url ?? parsed?.static_url ?? parsed?.resource_url),
+      label: parsed?.display_name ? String(parsed.display_name).slice(0, 40) : undefined,
+      stickerMeta: parsed,
+    })
   }
 
   if (!text && !mediaKind) return null
@@ -144,6 +173,7 @@ export function parseChatStoreMessage(raw: RawStoreMessage, now = Date.now): Par
     text,
     mentionedUserIds: [...mentionSet],
     mediaKind,
+    attachments: attachments.length ? attachments : undefined,
     workId,
     at,
   }
@@ -166,6 +196,7 @@ export function buildChatStoreChannelEvent(msg: ParsedStoreMessage, avatarUid: s
       seq: msg.seq,
       workId: msg.workId,
       text: msg.text,
+      attachments: msg.attachments,
       mentionedUserIds: msg.mentionedUserIds.length ? msg.mentionedUserIds : undefined,
       confidence: 'high',
       locator: mentioned ? 'mention' : 'group',
@@ -184,6 +215,7 @@ export function buildChatStoreChannelEvent(msg: ParsedStoreMessage, avatarUid: s
     seq: msg.seq,
     workId: msg.workId,
     text: msg.text,
+    attachments: msg.attachments,
     mentionedUserIds: msg.mentionedUserIds.length ? msg.mentionedUserIds : undefined,
     confidence: 'high',
     locator: 'seq',

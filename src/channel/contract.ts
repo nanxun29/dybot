@@ -1,4 +1,4 @@
-import type { AccountRole, ChannelEvent, MediaRef, Outbound, SendReceipt, EventSource } from '../types.ts'
+import type { AccountRole, ChannelEvent, InboundAttachment, MediaRef, Outbound, SendReceipt, EventSource } from '../types.ts'
 
 export interface ChannelStatus {
   role: AccountRole
@@ -69,6 +69,7 @@ export interface ChatMessage {
   /** 引用/回复的消息 seq */
   quoteSeq?: string
   mediaKind?: 'image' | 'video-card' | 'voice' | 'emoji'
+  attachments?: InboundAttachment[]
 }
 
 /** 互动通知（来自「通知」面板，只有本账号视角能看到的事件） */
@@ -109,6 +110,9 @@ export interface DouyinChannel {
   getWork(input: { workId: string }): Promise<WorkMeta>
   listUserWorks?(input?: { uid?: string; secUid?: string; limit?: number }): Promise<WorkMeta[]>
   fetchMedia(input: { workId: string }): Promise<MediaRef[]>
+  fetchAttachmentBytes?(input: { url: string; skey?: string }): Promise<
+    { ok: true; data: Buffer; mediaType: string } | { ok: false; encrypted?: boolean; reason: string }
+  >
   extractFrames(input: { workId: string; seconds?: number[]; fps?: number; maxEdge?: number }): Promise<Frame[]>
 
   /** 会话与通知（Watcher 轮询的数据源：没有这些，轮询就是空转） */

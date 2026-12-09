@@ -303,8 +303,26 @@ def _broadcast_event(role: str, payload: Dict[str, Any]) -> None:
     loop.call_soon_threadsafe(_enqueue)
 
 
-def _extract_im_text(msg_type: int, content: Dict[str, Any]) -> Tuple[str, Optional[str], Optional[str], List[str]]:
-    """从 IM 消息 JSON 中提取可读文本、媒体类型、作品 ID 与 @UID 列表。"""
+def _pick_first_url(obj: Any) -> str:
+    if isinstance(obj, str) and obj.startswith(("http://", "https://")):
+        return obj
+    if isinstance(obj, dict):
+        for key in ("origin_url_list", "large_url_list", "url_list", "medium_url_list", "thumb_url_list", "urls"):
+            arr = obj.get(key)
+            if isinstance(arr, list):
+                for item in arr:
+                    if isinstance(item, str) and item.startswith(("http://", "https://")):
+                        return item
+        uri = obj.get("uri")
+        if isinstance(uri, str) and uri.startswith(("http://", "https://")):
+            return uri
+    return ""
+
+
+def _extract_im_payload(
+    msg_type: int, content: Dict[str, Any]
+) -> Tuple[str, Optional[str], Optional[str], List[str], List[Dict[str, Any]]]:
+    """从 IM 消息 JSON 中提取可读文本、媒体类型、作品 ID、@UID 列表与结构化附件。"""
     mentions: List[str] = []
     for item in content.get("richTextInfos") or []:
         if isinstance(item, dict):
@@ -323,23 +341,89 @@ def _extract_im_text(msg_type: int, content: Dict[str, Any]) -> Tuple[str, Optio
             work_id = str(val).strip()
             break
 
+    attachments: List[Dict[str, Any]] = []
     if msg_type == 7:
-        return str(content.get("text") or "").strip(), None, work_id, mentions
+        return str(content.get("text") or "").strip(), None, work_id, mentions, attachments
     if msg_type == 5:
-        return "[表情]", "emoji", work_id, mentions
-    if msg_type == 17:
-        return "[语音]", "voice", work_id, mentions
+        url = _pick_first_url(content.get("url") or content.get("animate_url") or content.get("static_url") or content.get("resource_url"))
+        label = str(content.get("display_name") or content.get("text") or "").strip()
+        att: Dict[str, Any] = {
+            "kind": "emoji",
+            "url": url or None,
+            "label": label or None,
+            "width": content.get("width") or None,
+            "height": content.get("height") or None,
+            "stickerMeta": content,
+        }
+        attachments.append(att)
+        return (f"[表情:{label}]" if label else "[表情]"), "emoji", work_id, mentions, attachments
+    if msg_type in (17, 109):
+        res_url = content.get("resource_url") or content.get("audio_url") or content.get("voice_url")
+        url = _pick_first_url(res_url)
+        skey = str((res_url or {}).get("skey") or "") if isinstance(res_url, dict) else ""
+        attachments.append(
+            {
+                "kind": "voice",
+                "url": url or None,
+                "skey": skey or None,
+                "encrypted": bool(skey),
+                "label": str(content.get("duration") or "") or None,
+            }
+        )
+        return "[语音]", "voice", work_id, mentions, attachments
     if msg_type == 27:
-        return "[图片]", "image", work_id, mentions
+        res_url = content.get("resource_url") or content.get("image_url") or content.get("pic_url")
+        url = _pick_first_url(res_url)
+        skey = str((res_url or {}).get("skey") or "") if isinstance(res_url, dict) else ""
+        attachments.append(
+            {
+                "kind": "image",
+                "url": url or None,
+                "skey": skey or None,
+                "encrypted": bool(skey),
+                "width": content.get("cover_width") or content.get("width") or None,
+                "height": content.get("cover_height") or content.get("height") or None,
+            }
+        )
+        return "[图片]", "image", work_id, mentions, attachments
+    if msg_type == 30:
+        poster = content.get("poster") or {}
+        url = _pick_first_url(poster)
+        attachments.append(
+            {
+                "kind": "video",
+                "url": url or None,
+                "width": content.get("width") or None,
+                "height": content.get("height") or None,
+            }
+        )
+        return "[视频]", "video-card", work_id, mentions, attachments
     if msg_type in (8, 110):
-        title = str(content.get("title") or content.get("content_name") or "").strip()
-        return (f"[视频分享] {title}".strip() if title else "[视频分享]"), "video-card", work_id, mentions
+        title = str(content.get("title") or content.get("content_name") or content.get("desc") or "").strip()
+        cover = _pick_first_url(content.get("cover_url") or content.get("cover"))
+        attachments.append(
+            {
+                "kind": "video-card",
+                "url": cover or None,
+                "workId": work_id,
+                "label": title or None,
+            }
+        )
+        return (f"[视频分享] {title}".strip() if title else "[视频分享]"), "video-card", work_id, mentions, attachments
+    if msg_type == 6:
+        name = str(content.get("file_name") or content.get("name") or "").strip()
+        attachments.append({"kind": "file", "label": name or None})
+        return (f"[文件] {name}".strip() if name else "[文件]"), None, work_id, mentions, attachments
     text = str(content.get("text") or content.get("hint") or "").strip()
-    return text, None, work_id, mentions
+    return text, None, work_id, mentions, attachments
+
+
+_ws_stop_event = threading.Event()
 
 
 def _stop_ws_receiver() -> None:
     global _ws_receiver, _ws_thread, _ws_connected
+    _ws_stop_event.set()
     with _state_lock:
         recv = _ws_receiver
         _ws_receiver = None
@@ -362,6 +446,9 @@ def _start_ws_receiver(auth: Any) -> None:
         return
 
     _stop_ws_receiver()
+    stop_evt = threading.Event()
+    global _ws_stop_event
+    _ws_stop_event = stop_evt
     DouyinRecvMsg = mods["DouyinRecvMsg"]
     Live_pb2 = mods["Live_pb2"]
     Response_pb2 = mods["Response_pb2"]
@@ -406,8 +493,8 @@ def _start_ws_receiver(auth: Any) -> None:
                 if not isinstance(content_obj, dict):
                     content_obj = {"text": str(content_obj)}
 
-                text, media_kind, work_id, mentions = _extract_im_text(msg_type, content_obj)
-                if not text:
+                text, media_kind, work_id, mentions, attachments = _extract_im_payload(msg_type, content_obj)
+                if not text and not attachments:
                     return
 
                 conv_type = int(msg.conversation_type or notify.conversation_type or 1)
@@ -427,6 +514,8 @@ def _start_ws_receiver(auth: Any) -> None:
                     msg_row["mentionedUserIds"] = mentions
                 if media_kind:
                     msg_row["mediaKind"] = media_kind
+                if attachments:
+                    msg_row["attachments"] = attachments
 
                 with _state_lock:
                     st = _conv_cache.get(conv_id)
@@ -459,6 +548,7 @@ def _start_ws_receiver(auth: Any) -> None:
                         "text": text,
                         "mentionedUserIds": mentions or None,
                         "workId": work_id,
+                        "attachments": attachments or None,
                         "at": now_ms,
                     },
                 )
@@ -466,15 +556,36 @@ def _start_ws_receiver(auth: Any) -> None:
                 global _ws_last_error
                 _ws_last_error = f"parse_error: {exc}"
 
-    try:
-        receiver = _BridgeRecvMsg(auth, auto_reconnect=True)
-    except Exception as exc:
-        _ws_last_error = f"init_error: {exc}"
-        return
+    def _runner() -> None:
+        global _ws_receiver, _ws_connected, _ws_last_error
+        delay = 3.0
+        while not stop_evt.is_set():
+            try:
+                receiver = _BridgeRecvMsg(auth, auto_reconnect=True)
+            except Exception as exc:
+                _ws_last_error = f"init_error: {exc}"
+                if stop_evt.wait(delay):
+                    return
+                delay = min(30.0, delay * 2)
+                continue
+            with _state_lock:
+                if stop_evt.is_set():
+                    try:
+                        receiver.stop()
+                    except Exception:
+                        pass
+                    return
+                _ws_receiver = receiver
+            try:
+                receiver.start()
+            except Exception as exc:
+                _ws_connected = False
+                _ws_last_error = f"run_error: {exc}"
+            if stop_evt.wait(5.0):
+                return
 
-    t = threading.Thread(target=receiver.start, name="douyin-spider-ws-avatar", daemon=True)
+    t = threading.Thread(target=_runner, name="douyin-spider-ws-avatar", daemon=True)
     with _state_lock:
-        _ws_receiver = receiver
         _ws_thread = t
     t.start()
 
@@ -1209,6 +1320,91 @@ def _peer_uid_from_conv_id(conv_id: str, self_uid: str) -> Optional[int]:
     return None
 
 
+_TRUSTED_MEDIA_SUFFIXES = (
+    ".douyinpic.com",
+    ".douyincdn.com",
+    ".douyinvod.com",
+    ".byteimg.com",
+    ".ibytedtos.com",
+    ".pstatp.com",
+    ".bytecdn.cn",
+    ".snssdk.com",
+    ".amemv.com",
+)
+
+
+def _sniff_media_mime(data: bytes) -> str:
+    if len(data) >= 8 and data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if len(data) >= 3 and data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if len(data) >= 6 and data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        return "audio/wav"
+    if len(data) >= 4 and data[:4] == b"OggS":
+        return "audio/ogg"
+    if len(data) >= 3 and (data[:3] == b"ID3" or (data[0] == 0xFF and (data[1] & 0xE0) == 0xE0)):
+        return "audio/mpeg"
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        return "video/mp4"
+    return "application/octet-stream"
+
+
+@app.get("/media/fetch")
+async def fetch_media_bytes(role: str = Query("avatar"), url: str = Query(...), skey: Optional[str] = Query(None)):
+    """安全拉取抖音官方 CDN 媒体字节（防 SSRF 白名单域名 + 魔数检测）。"""
+    from urllib.parse import urlparse
+
+    role = _validate_role(role)
+    auth = _load_or_build_auth(role)
+    parsed = urlparse(url.strip())
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https") or not host or not any(host.endswith(s) for s in _TRUSTED_MEDIA_SUFFIXES):
+        return JSONResponse(status_code=400, content={"ok": False, "code": "E_UNTRUSTED_MEDIA_HOST", "error": f"非抖音官方媒体域名: {host}"})
+
+    def _download() -> Tuple[bytes, str]:
+        import requests as _req  # type: ignore
+
+        resp = _req.get(
+            url.strip(),
+            headers={"Referer": "https://www.douyin.com/", "User-Agent": "Mozilla/5.0"},
+            cookies=getattr(auth, "cookie", None) or {},
+            timeout=20,
+            allow_redirects=False,
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"HTTP {resp.status_code}")
+        raw = resp.content
+        if len(raw) > 15 * 1024 * 1024:
+            raise RuntimeError("媒体超过 15MB 上限")
+        return raw, resp.headers.get("content-type", "")
+
+    try:
+        raw, content_type = await asyncio.to_thread(_download)
+    except Exception as exc:
+        return JSONResponse(status_code=502, content={"ok": False, "code": "E_MEDIA_FETCH_FAILED", "error": str(exc)})
+
+    mime = _sniff_media_mime(raw)
+    if mime == "application/octet-stream" and skey:
+        return {
+            "ok": False,
+            "encrypted": True,
+            "code": "E_MEDIA_ENCRYPTED",
+            "error": "该媒体为抖音 cipher_v2 加密负载，当前协议层暂未解密",
+            "bytes": len(raw),
+            "contentType": content_type,
+        }
+    return {
+        "ok": True,
+        "mediaType": mime,
+        "bytes": len(raw),
+        "data": base64.b64encode(raw).decode("ascii"),
+    }
+
+
 @app.post("/send")
 async def send_message(body: Dict[str, Any]):
     role = str(body.get("role") or "").strip().lower()
@@ -1222,12 +1418,18 @@ async def send_message(body: Dict[str, Any]):
     auth = _load_or_build_auth("avatar")
     target = body.get("target") or {}
     content = str(body.get("content") or "").strip()
+    media = body.get("media") if isinstance(body.get("media"), dict) else None
     kind = target.get("kind")
-    if not content:
-        return JSONResponse(status_code=400, content={"ok": False, "code": "E_EMPTY_CONTENT", "error": "发送内容为空"})
+    if not content and not media:
+        return JSONResponse(status_code=400, content={"ok": False, "code": "E_EMPTY_CONTENT", "error": "发送内容与媒体均为空"})
 
     try:
         if kind == "comment":
+            if media:
+                return JSONResponse(
+                    status_code=501,
+                    content={"ok": False, "code": "E_NOT_SUPPORTED", "error": "抖音 Web 评论暂不支持附带图片/文件媒体"},
+                )
             work_id = str(target.get("workId") or "").strip()
             reply_id = str(target.get("commentId") or "").strip()
             if not work_id:
@@ -1286,14 +1488,63 @@ async def send_message(body: Dict[str, Any]):
                     },
                 )
 
-            ok_sent = await asyncio.to_thread(
-                api.send_msg,
-                auth,
-                conv_id,
-                short_id,
-                ticket,
-                content,
-            )
+            ok_sent: Any = True
+            if media:
+                mkind = str(media.get("kind") or "").strip().lower()
+                raw_b64 = str(media.get("base64") or "").strip()
+                raw_bytes = base64.b64decode(raw_b64) if raw_b64 else b""
+                if mkind == "image":
+                    if not raw_bytes:
+                        return JSONResponse(status_code=400, content={"ok": False, "code": "E_BAD_MEDIA", "error": "图片发送缺少 base64 数据"})
+                    is_gif = bool(media.get("gif")) or str(media.get("mime") or "").lower() == "image/gif"
+                    ok_sent = await asyncio.to_thread(api.send_image, auth, conv_id, short_id, ticket, raw_bytes, gif=is_gif)
+                elif mkind == "sticker":
+                    meta = media.get("stickerMeta")
+                    if isinstance(meta, dict) and meta:
+                        ok_sent = await asyncio.to_thread(api.send_sticker, auth, conv_id, short_id, ticket, meta)
+                    elif raw_bytes:
+                        is_gif = bool(media.get("gif")) or str(media.get("mime") or "").lower() == "image/gif"
+                        ok_sent = await asyncio.to_thread(api.send_image, auth, conv_id, short_id, ticket, raw_bytes, gif=is_gif)
+                    else:
+                        return JSONResponse(status_code=400, content={"ok": False, "code": "E_BAD_MEDIA", "error": "表情发送缺少 stickerMeta 或 base64 数据"})
+                elif mkind == "video":
+                    if not raw_bytes:
+                        return JSONResponse(status_code=400, content={"ok": False, "code": "E_BAD_MEDIA", "error": "视频发送缺少 base64 数据"})
+                    ok_sent = await asyncio.to_thread(api.send_video, auth, conv_id, short_id, ticket, raw_bytes)
+                elif mkind == "file":
+                    if not raw_bytes:
+                        return JSONResponse(status_code=400, content={"ok": False, "code": "E_BAD_MEDIA", "error": "文件发送缺少 base64 数据"})
+                    ok_sent = await asyncio.to_thread(api.send_file, auth, conv_id, short_id, ticket, raw_bytes)
+                elif mkind == "share_aweme":
+                    wid = str(media.get("workId") or "").strip()
+                    if not wid:
+                        return JSONResponse(status_code=400, content={"ok": False, "code": "E_BAD_MEDIA", "error": "分享作品缺少 workId"})
+                    info = await asyncio.to_thread(api.get_work_info, auth, f"https://www.douyin.com/video/{wid}")
+                    detail = (info or {}).get("aweme_detail") or {}
+                    share_payload = {
+                        "itemId": wid,
+                        "aweme_id": wid,
+                        "title": str(detail.get("desc") or ""),
+                        "uid": str((detail.get("author") or {}).get("uid") or ""),
+                        "sec_uid": str((detail.get("author") or {}).get("sec_uid") or ""),
+                        "content_name": str((detail.get("author") or {}).get("nickname") or ""),
+                    }
+                    ok_sent = await asyncio.to_thread(api.send_share_aweme, auth, conv_id, short_id, ticket, share_payload)
+                else:
+                    return JSONResponse(status_code=501, content={"ok": False, "code": "E_NOT_SUPPORTED", "error": f"暂不支持发送媒体类型: {mkind}"})
+
+                if not (ok_sent is True or (isinstance(ok_sent, dict) and (ok_sent.get("status_code") == 0 or ok_sent.get("ok") is True))):
+                    return JSONResponse(status_code=502, content={"ok": False, "code": "E_SPIDER_RISK", "error": f"发送媒体失败: {ok_sent}"})
+
+            if content:
+                ok_sent = await asyncio.to_thread(
+                    api.send_msg,
+                    auth,
+                    conv_id,
+                    short_id,
+                    ticket,
+                    content,
+                )
             if ok_sent is True or (isinstance(ok_sent, dict) and (ok_sent.get("status_code") == 0 or ok_sent.get("ok") is True)):
                 msg_id = str(ok_sent.get("server_message_id") or "") if isinstance(ok_sent, dict) else f"spider-im-{int(time.time()*1000)}"
                 return {"ok": True, "status": "confirmed", "messageId": msg_id}

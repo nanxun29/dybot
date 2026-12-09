@@ -1,0 +1,687 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { openDb } from '../../src/store/db.ts'
+import { deleteDshSession, getDshSession, listDshSessions, upsertDshSession } from '../../src/store/repos.ts'
+import { createDshAgentRunner, type NativeAgentLike, type NativeScope } from '../../src/agent/dsh-agent.ts'
+import { parseReply, stripMarkdown, bubbleDelayMs } from '../../src/agent/reply.ts'
+import { createStickerStore, detectImageMime, isStickerSizeOk, readImageSize } from '../../src/agent/stickers.ts'
+import { createComposer, dshSessionMetaOf } from '../../src/agent/composer.ts'
+import { createAgentTools } from '../../src/agent/tools.ts'
+import { createPersonaStore } from '../../src/agent/persona.ts'
+import { createMemoryStore } from '../../src/agent/memory.ts'
+import { createDshSpeechTranscriber } from '../../src/media/audio.ts'
+import { createMockChannel } from '../../src/channel/mock-adapter.ts'
+import { createSpiderChannel, mapSpiderSseEvent } from '../../src/channel/spider-adapter.ts'
+import { Pipeline } from '../../src/runtime/pipeline.ts'
+import { WatcherBus, mergeBatchEvents } from '../../src/runtime/watchers.ts'
+import { createRoutes } from '../../src/web/routes.ts'
+import { DEFAULT_CONFIG } from '../../src/config/schema.ts'
+
+const defaultConfig = () => structuredClone(DEFAULT_CONFIG)
+import type { ChannelEvent, Outbound } from '../../src/types.ts'
+
+// Minimal valid 1x1 PNG buffer (67 bytes)
+const TINY_PNG = Buffer.from(
+  '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+  'hex',
+)
+
+// Minimal valid 1x1 GIF89a buffer
+const TINY_GIF = Buffer.from('47494638396101000100800000000000ffffff21f90401000000002c00000000010001000002024401003b', 'hex')
+
+function withTempDir<T>(fn: (dir: string) => Promise<T> | T) {
+  return async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dybot-media-'))
+    try {
+      await fn(dir)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+}
+
+test('DSH 持久会话：注册抖音分身工作区、按 key 复用会话、归档自动重建、追踪宿主默认模型并探测视觉能力', withTempDir(async (dir) => {
+  const db = openDb(':memory:')
+  try {
+    const workspaces: Array<{ id: string; path: string; title?: string }> = []
+    const archivedSessionIds: string[] = []
+    const createdSessions: Array<{ id: string; workspaceId: string; title?: string }> = []
+    const selectedModels: Array<{ provider: string; model: string }> = []
+    const followups: Array<{ sid: string; content: unknown[] }> = []
+    const agents = new Map<string, NativeAgentLike>()
+
+    const makeFakeAgent = (sid: string, replyText: string): NativeAgentLike => {
+      const events: Array<{ type: string; data: Record<string, unknown> }> = []
+      const scope: NativeScope = {
+        systemPrompt: {
+          section: () => () => {},
+          suppressRuntimeContext: () => () => {},
+        },
+        tools: {
+          restrict: () => () => {},
+          register: () => () => {},
+        },
+      }
+      return {
+        id: sid,
+        ctx: scope,
+        session: { events },
+        followup(msg) {
+          followups.push({ sid, content: msg.content })
+          events.push({
+            type: 'assistant/message',
+            data: { message: { content: [{ type: 'text', text: replyText }] } },
+          })
+          events.push({
+            type: 'turn/end',
+            data: { reason: { kind: 'completed' } },
+          })
+        },
+        async whenIdle() {},
+        cancel() {},
+      }
+    }
+
+    let currentModel = { provider: 'deepseek-official', model: 'deepseek-flash' }
+    let modelSupportsImage = true
+
+    const runner = createDshAgentRunner(
+      {
+        agents: { get: (id) => agents.get(id) },
+        workspaceRegistry: {
+          list: () => workspaces,
+          async create(path, title) {
+            const ws = { id: `ws-${workspaces.length + 1}`, path, title }
+            workspaces.push(ws)
+            return ws
+          },
+          get archivedSessionIds() {
+            return archivedSessionIds
+          },
+        },
+        sessionController: {
+          async create({ workspaceId }) {
+            const sid = `sid-${createdSessions.length + 1}`
+            createdSessions.push({ id: sid, workspaceId })
+            agents.set(sid, makeFakeAgent(sid, `来自 ${sid} 的回复`))
+            return { sessionId: sid }
+          },
+          async rename({ sessionId, title }) {
+            const hit = createdSessions.find((s) => s.id === sessionId)
+            if (hit) hit.title = title
+          },
+          async resolveAgent(sessionId) {
+            const ag = agents.get(sessionId)
+            return ag ? { agent: ag } : { error: { code: 'NOT_FOUND', message: 'missing' } }
+          },
+          agents: {
+            selectForNextRequest(_agent, sel) {
+              selectedModels.push(sel)
+            },
+          },
+        },
+        attachments: {
+          async saveImage({ mediaType }) {
+            return { type: 'image', mediaType, saved: true }
+          },
+        },
+        llm: {
+          async resolveModelInfo() {
+            return { inputModalities: modelSupportsImage ? ['text', 'image'] : ['text'] }
+          },
+        },
+        get: (name) =>
+          name === 'agentDefaultModel' ? { currentSelection: () => currentModel } : undefined,
+      },
+      {
+        workspaceDir: join(dir, 'workspace'),
+        sessionStore: {
+          get: (k) => getDshSession(db, k),
+          upsert: (row) => upsertDshSession(db, row),
+          delete: (k) => deleteDshSession(db, k),
+        },
+      },
+    )
+
+    assert.equal(runner.available, true)
+    assert.equal(runner.persistentSessions, true)
+
+    // 第一轮：创建工作区 + 新建持久会话 + 保存图片块
+    const r1 = await runner.run({
+      sessionKey: 'dm:conv-1',
+      sessionTitle: '抖音私聊 · 南浔',
+      surface: 'dm',
+      systemPrompt: 'sys',
+      userText: '看这张图',
+      images: [{ mediaType: 'image/png', data: TINY_PNG.toString('base64') }],
+    })
+    assert.equal(r1.sessionId, 'sid-1')
+    assert.equal(r1.text, '来自 sid-1 的回复')
+    assert.equal(workspaces.length, 1)
+    assert.equal(workspaces[0].title, '抖音分身 · Douyin')
+    assert.equal(createdSessions[0].title, '抖音私聊 · 南浔')
+    assert.equal(selectedModels[0]?.model, 'deepseek-flash')
+    assert.equal(followups[0].content.length, 2) // text + saved image
+
+    // 第二轮：同 sessionKey 复用 sid-1，不建新会话；切纯文本模型后图片安全降级为文字提示
+    currentModel = { provider: 'deepseek-official', model: 'deepseek-chat' }
+    modelSupportsImage = false
+    const r2 = await runner.run({
+      sessionKey: 'dm:conv-1',
+      sessionTitle: '抖音私聊 · 南浔',
+      surface: 'dm',
+      systemPrompt: 'sys',
+      userText: '再看一张',
+      images: [{ mediaType: 'image/png', data: TINY_PNG.toString('base64') }],
+    })
+    assert.equal(r2.sessionId, 'sid-1')
+    assert.equal(createdSessions.length, 1)
+    assert.equal(selectedModels[1]?.model, 'deepseek-chat')
+    assert.equal(followups[1].content.length, 1)
+    assert.match(String((followups[1].content[0] as { text: string }).text), /不支持图片输入/)
+
+    // 归档 sid-1 后自动重建 sid-2 并更新映射表
+    archivedSessionIds.push('sid-1')
+    const r3 = await runner.run({
+      sessionKey: 'dm:conv-1',
+      sessionTitle: '抖音私聊 · 南浔',
+      surface: 'dm',
+      systemPrompt: 'sys',
+      userText: '还在吗',
+    })
+    assert.equal(r3.sessionId, 'sid-2')
+    assert.equal(listDshSessions(db)[0]?.dsh_session_id, 'sid-2')
+  } finally {
+    db.close()
+  }
+}))
+
+test('reply 解析：私信拆多气泡与单个表情包、禁止 Markdown 照片直发、评论收敛为单行纯文本并洗掉思考泄露', () => {
+  assert.equal(parseReply('[沉默]', 'dm').silent, true)
+  assert.equal(parseReply('SKIP', 'comment').silent, true)
+
+  const dm = parseReply('哈哈哈哈 ||| 确实如此 <sticker:开心> <sticker:无语> ![照片](https://example.com/a.jpg)', 'dm')
+  assert.equal(dm.silent, false)
+  assert.deepEqual(dm.items, [
+    { kind: 'text', value: '哈哈哈哈' },
+    { kind: 'text', value: '确实如此' },
+    { kind: 'sticker', value: '开心' }, // 每轮最多 1 张表情包，且 Markdown 图片链接被清除
+  ])
+  assert.ok(bubbleDelayMs('短句') >= 450 && bubbleDelayMs('这是一段比较长的句子用来验证延迟上限') <= 2400)
+
+  const leakedComment = `<think>先分析一下怎么回复</think>\n回帖：\n> "收到啦！<sticker:开心>\n谢谢支持"\n\n（说明：语气友好简短）`
+  const comment = parseReply(leakedComment, 'comment')
+  assert.equal(comment.silent, false)
+  assert.deepEqual(comment.items, [{ kind: 'text', value: '收到啦！ 谢谢支持' }])
+  assert.equal(stripMarkdown('**加粗** `代码`'), '加粗 代码')
+})
+
+test('stickers 表情包库：校验图片尺寸/格式、MD5 去重、标签匹配与计数', withTempDir((dir) => {
+  assert.equal(detectImageMime(TINY_PNG), 'image/png')
+  assert.equal(detectImageMime(TINY_GIF), 'image/gif')
+  assert.deepEqual(readImageSize(TINY_PNG), { width: 1, height: 1 })
+  assert.equal(isStickerSizeOk({ width: 200, height: 200, bytes: 10_000 }), true)
+  assert.equal(isStickerSizeOk({ width: 1200, height: 900, bytes: 100_000 }), false)
+
+  const store = createStickerStore({ dir })
+  const a = store.collect({ data: TINY_PNG, name: '开心猫', tags: ['开心', '卖萌'], from: 'dm:u1' })
+  assert.equal(a.ok, true)
+  const dup = store.collect({ data: TINY_PNG, name: '重复猫', tags: ['开心'], from: 'dm:u1' })
+  assert.equal(dup.ok, true)
+  assert.equal(dup.reason, 'already_exists')
+  assert.equal(store.list().length, 1)
+
+  const hit = store.match('开心')
+  assert.equal(hit?.md5, a.item?.md5)
+  store.markUsed(hit!.md5)
+  assert.equal(store.list()[0].uses, 1)
+  assert.equal(store.remove(hit!.md5), true)
+  assert.equal(store.list().length, 0)
+}))
+
+test('composer 媒体观察：表情包自动收录而普通照片绝不收录，语音走 DSH STT，分享卡片查作品元信息，评论按作品聚合会话', withTempDir(async (dir) => {
+  const stickers = createStickerStore({ dir: join(dir, 'stickers') })
+  const mock = createMockChannel({ role: 'avatar', loggedIn: true })
+  mock.fetchAttachmentBytes = async ({ url }) => {
+    if (url.includes('emoji')) return { ok: true, data: TINY_PNG, mediaType: 'image/png' }
+    if (url.includes('photo')) return { ok: true, data: TINY_PNG, mediaType: 'image/png' }
+    if (url.includes('voice')) return { ok: true, data: Buffer.from('fake-audio'), mediaType: 'audio/mp4' }
+    return { ok: false, reason: 'not_found' }
+  }
+  mock.getWork = async ({ workId }) => ({
+    workId,
+    title: '周末露营 vlog',
+    authorName: '旅行达人',
+    durationSeconds: 32,
+  })
+
+  const capturedInputs: Array<{ sessionKey: string; sessionTitle?: string; userText: string; images?: unknown[] }> = []
+  const composer = createComposer({
+    agent: {
+      available: true,
+      persistentSessions: true,
+      async run(input) {
+        capturedInputs.push({
+          sessionKey: input.sessionKey,
+          sessionTitle: input.sessionTitle,
+          userText: input.userText,
+          images: input.images,
+        })
+        return { text: '收到啦 <sticker:开心>' }
+      },
+    },
+    buildInjection: () => '人格注入',
+    channel: mock,
+    stickers,
+    audio: {
+      dir: join(dir, 'audio'),
+      runner: async (args) => {
+        const outFile = args[args.length - 1]
+        writeFileSync(outFile, Buffer.from('RIFF0000WAVE'))
+        return { code: 0, stdout: '', stderr: '' }
+      },
+      transcribe: createDshSpeechTranscriber(() => ({
+        resolve: () => ({ id: 'sensevoice' }),
+        transcribe: async () => ({ text: '明天一起吃饭吗' }),
+      })),
+    },
+    framesDir: join(dir, 'frames'),
+  })
+
+  const cfg = defaultConfig()
+  cfg.media.enabled = true
+  cfg.media.visualUnderstanding = true
+
+  // 验证方案 A 评论按作品聚合
+  const commentMeta = dshSessionMetaOf(
+    {
+      id: 'e-c1',
+      type: 'comment.created',
+      at: Date.now(),
+      receivedBy: 'owner',
+      sendAs: 'avatar',
+      workId: '7705836040930126457',
+      commentId: 'c-1',
+      source: 'poll',
+      confidence: 'high',
+    },
+    cfg,
+  )
+  assert.equal(commentMeta.key, 'douyin:avatar:comment-work:7705836040930126457')
+  assert.equal(commentMeta.title, '抖音评论 · 作品 7705836040930126457')
+
+  const dmEvent: ChannelEvent = {
+    id: 'e-dm-media',
+    type: 'dm.received',
+    at: Date.now(),
+    receivedBy: 'avatar',
+    sendAs: 'avatar',
+    actorId: 'u-1',
+    actorName: '阿明',
+    conversationId: 'conv-1',
+    text: '',
+    attachments: [
+      { kind: 'emoji', url: 'https://p3.douyinpic.com/emoji.png', label: '开心' },
+      { kind: 'image', url: 'https://p3.douyinpic.com/photo.png' },
+      { kind: 'voice', url: 'https://v3.douyinvod.com/voice.m4a' },
+      { kind: 'video-card', workId: 'w-999' },
+    ],
+    source: 'ws',
+    confidence: 'high',
+  }
+
+  const out = await composer(dmEvent, cfg)
+  assert.equal(out.text, '收到啦 <sticker:开心>')
+  assert.equal(capturedInputs.length, 1)
+  assert.equal(capturedInputs[0].sessionKey, 'douyin:avatar:dm:conv-1')
+  assert.equal(capturedInputs[0].sessionTitle, '抖音私聊 · 阿明')
+  assert.equal(capturedInputs[0].images?.length, 2)
+  assert.match(capturedInputs[0].userText, /明天一起吃饭吗/)
+  assert.match(capturedInputs[0].userText, /周末露营 vlog/)
+  // 表情包自动收录 1 张，普通照片绝不进入表情库
+  assert.equal(stickers.list().length, 1)
+  assert.equal(stickers.list()[0].name, '开心')
+}))
+
+test('Pipeline 多气泡与 <sticker:标签> 自主发送，并跳过未命中标签且不向评论发图', withTempDir(async (dir) => {
+  const db = openDb(':memory:')
+  try {
+    const stickers = createStickerStore({ dir: join(dir, 'stickers') })
+    stickers.collect({
+      data: TINY_PNG,
+      name: '开心',
+      tags: ['开心'],
+      from: 'manual',
+      stickerMeta: { id: 123, url: 'https://p3.douyinpic.com/s.png' },
+      bypassLimits: true,
+    })
+    const sent: Outbound[] = []
+    const avatar = createMockChannel({ role: 'avatar', loggedIn: true })
+    const origSend = avatar.send.bind(avatar)
+    avatar.send = async (outbound, opId) => {
+      sent.push(outbound)
+      return origSend(outbound, opId)
+    }
+
+    const cfg = defaultConfig()
+    cfg.runtime.mode = 'auto'
+    cfg.features.privateMessage.enabled = true
+    cfg.features.privateMessage.allowStrangers = true
+
+    const pipeline = new Pipeline({
+      db,
+      getConfig: () => cfg,
+      avatar,
+      stickers,
+      sleep: async () => {},
+      compose: async () => '好的呀 ||| 马上来 <sticker:开心>',
+    })
+
+    const res = await pipeline.ingest({
+      type: 'dm.received',
+      actorId: 'u-1',
+      conversationId: 'conv-1',
+      seq: '100',
+      text: '在吗',
+    })
+    assert.equal(res.status, 'sent')
+    assert.equal(sent.length, 3)
+    assert.equal(sent[0].content, '好的呀')
+    assert.equal(sent[1].content, '马上来')
+    assert.equal(sent[2].media?.kind, 'sticker')
+    assert.equal(stickers.list()[0].uses, 1)
+  } finally {
+    db.close()
+  }
+}))
+
+test('Agent 工具严格边界：普通图片仅允许 dm/group + auto + 白名单目录显式调用，评论区不暴露发图工具', withTempDir(async (dir) => {
+  const imgPath = join(dir, 'ok.png')
+  writeFileSync(imgPath, TINY_PNG)
+  const sent: Outbound[] = []
+  const avatar = createMockChannel({ role: 'avatar', loggedIn: true })
+  avatar.send = async (o) => {
+    sent.push(o)
+    return { status: 'confirmed', messageId: 'm1', at: Date.now() }
+  }
+  const db = openDb(':memory:')
+  try {
+    const cfg = defaultConfig()
+    cfg.runtime.mode = 'auto'
+    const memory = createMemoryStore(db)
+    const persona = createPersonaStore(db)
+    const stickers = createStickerStore({ dir: join(dir, 'stickers') })
+
+    // 评论区绝不暴露发图与表情包工具
+    const commentTools = createAgentTools({
+      channel: avatar,
+      memory,
+      persona,
+      stickers,
+      target: () => ({ kind: 'comment', workId: 'w1', commentId: 'c1' }),
+      allowedMediaRoots: () => [dir],
+      getConfig: () => cfg,
+      actor: () => ({ surface: 'comment' }),
+    })
+    assert.equal(commentTools.some((t) => t.name === 'douyin_send_image'), false)
+    assert.equal(commentTools.some((t) => t.name === 'douyin_list_stickers'), false)
+
+    // 私信区暴露，且拒绝路径穿越与非 auto 模式
+    const dmTools = createAgentTools({
+      channel: avatar,
+      memory,
+      persona,
+      stickers,
+      target: () => ({ kind: 'dm', conversationId: 'conv-1' }),
+      allowedMediaRoots: () => [dir],
+      getConfig: () => cfg,
+      actor: () => ({ surface: 'dm', contactUid: 'u1' }),
+    })
+    const sendImg = dmTools.find((t) => t.name === 'douyin_send_image')!
+    const badPath = (await sendImg.handler({ localPath: '/etc/passwd' })) as { error?: string }
+    assert.match(badPath.error ?? '', /目录范围/)
+
+    const okRes = (await sendImg.handler({ localPath: imgPath, reason: '对方要求截图' })) as { sent?: boolean }
+    assert.equal(okRes.sent, true)
+    assert.equal(sent[0].media?.kind, 'image')
+    assert.equal(sent[0].media?.mime, 'image/png')
+
+    const sendCard = dmTools.find((t) => t.name === 'douyin_send_work_card')!
+    const cardRes = (await sendCard.handler({ workId: 'w-123' })) as { sent?: boolean }
+    assert.equal(cardRes.sent, true)
+    assert.equal(sent[1].media?.kind, 'share_aweme')
+  } finally {
+    db.close()
+  }
+}))
+
+test('WatcherBus 连发防抖合并：同会话同一人短时间内连发多条消息合并成单轮入队', async () => {
+  const merged = mergeBatchEvents([
+    {
+      id: '1',
+      type: 'group.received',
+      at: 1000,
+      receivedBy: 'avatar',
+      sendAs: 'avatar',
+      actorId: 'u1',
+      groupId: 'g1',
+      seq: '10',
+      text: '在吗',
+      source: 'ws',
+      confidence: 'high',
+    },
+    {
+      id: '2',
+      type: 'group.mention',
+      at: 1200,
+      receivedBy: 'avatar',
+      sendAs: 'avatar',
+      actorId: 'u1',
+      groupId: 'g1',
+      seq: '11',
+      text: '@分身 帮我看看',
+      mentionedUserIds: ['bot-1'],
+      attachments: [{ kind: 'image', url: 'https://p3.douyinpic.com/1.png' }],
+      source: 'ws',
+      confidence: 'high',
+    },
+  ])
+  assert.equal(merged.type, 'group.mention')
+  assert.equal(merged.text, '在吗\n@分身 帮我看看')
+  assert.equal(merged.attachments?.length, 1)
+
+  const db = openDb(':memory:')
+  try {
+    const ingested: ChannelEvent[] = []
+    const owner = createMockChannel({ role: 'owner', loggedIn: true })
+    const avatar = createMockChannel({ role: 'avatar', loggedIn: true })
+    const fakePipeline = {
+      ingest: async (e: ChannelEvent) => {
+        ingested.push(e)
+        return { status: 'recorded', reason: 'test' }
+      },
+    } as unknown as Pipeline
+    const bus = new WatcherBus({
+      pipeline: fakePipeline,
+      owner,
+      avatar,
+      ctx: { ownerUid: 'o1', avatarUid: 'a1' },
+      mergeWindowMs: () => 40,
+    })
+    bus.start(60_000)
+    avatar.emit({
+      id: 'dm-1',
+      type: 'dm.received',
+      at: Date.now(),
+      receivedBy: 'avatar',
+      sendAs: 'avatar',
+      actorId: 'u1',
+      conversationId: 'c1',
+      seq: '1',
+      text: '第一句',
+      source: 'ws',
+      confidence: 'high',
+    })
+    avatar.emit({
+      id: 'dm-2',
+      type: 'dm.received',
+      at: Date.now() + 10,
+      receivedBy: 'avatar',
+      sendAs: 'avatar',
+      actorId: 'u1',
+      conversationId: 'c1',
+      seq: '2',
+      text: '第二句',
+      source: 'ws',
+      confidence: 'high',
+    })
+    await new Promise((r) => setTimeout(r, 90))
+    bus.stop()
+    await bus.whenIdle()
+    assert.equal(ingested.length, 1)
+    assert.equal(ingested[0].text, '第一句\n第二句')
+  } finally {
+    db.close()
+  }
+})
+
+test('Spider 适配器：透传 SSE 附件、拉取附件字节、发送结构化媒体且 Owner 严格只读', async () => {
+  const evt = mapSpiderSseEvent(
+    {
+      type: 'dm.received',
+      senderId: 'u1',
+      conversationId: 'c1',
+      seq: '99',
+      text: '[图片]',
+      attachments: [{ kind: 'image', url: 'https://p3.douyinpic.com/pic.jpg' }],
+    },
+    'avatar',
+    'bot-1',
+    () => 1234,
+  )
+  assert.equal(evt?.attachments?.length, 1)
+  assert.equal(evt?.attachments?.[0].kind, 'image')
+
+  const calls: Array<{ url: string; body?: string }> = []
+  const fakeFetch = (async (url: string | URL, init?: RequestInit) => {
+    const u = String(url)
+    calls.push({ url: u, body: init?.body ? String(init.body) : undefined })
+    if (u.includes('/media/fetch')) {
+      return new Response(JSON.stringify({ ok: true, mediaType: 'image/png', data: TINY_PNG.toString('base64') }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    if (u.includes('/send')) {
+      return new Response(JSON.stringify({ status: 'confirmed', messageId: 'm-99' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 })
+  }) as typeof fetch
+
+  const owner = createSpiderChannel({ role: 'owner', endpoint: 'http://spider:9300', fetchImpl: fakeFetch, enableEvents: false })
+  await assert.rejects(
+    () => owner.channel.send({ target: { kind: 'dm', conversationId: 'c1' }, content: '', media: { kind: 'share_aweme', workId: 'w1' } }, 'op-1'),
+    (e: unknown) => (e as { code?: string }).code === 'E_OWNER_READONLY',
+  )
+  await owner.close()
+
+  const avatar = createSpiderChannel({ role: 'avatar', endpoint: 'http://spider:9300', fetchImpl: fakeFetch, enableEvents: false })
+  const fetched = await avatar.channel.fetchAttachmentBytes!({ url: 'https://p3.douyinpic.com/pic.jpg' })
+  assert.equal(fetched.ok, true)
+  if (fetched.ok) {
+    assert.equal(fetched.mediaType, 'image/png')
+    assert.equal(fetched.data.equals(TINY_PNG), true)
+  }
+
+  const receipt = await avatar.channel.send(
+    { target: { kind: 'dm', conversationId: 'c1' }, content: '', media: { kind: 'image', base64: TINY_PNG.toString('base64'), mime: 'image/png' } },
+    'op-2',
+  )
+  assert.equal(receipt.status, 'confirmed')
+  const sendCall = calls.find((c) => c.url.includes('/send'))
+  assert.ok(sendCall?.body?.includes('"kind":"image"'))
+  await avatar.close()
+})
+
+test('Web 路由：/sessions、/stickers 与 /send-media（拒绝评论目标与急停状态）', withTempDir(async (dir) => {
+  const db = openDb(':memory:')
+  try {
+    const cfg = defaultConfig()
+    const stickers = createStickerStore({ dir: join(dir, 'stickers') })
+    const saved = stickers.collect({ data: TINY_PNG, name: '早安', tags: ['早晚安'], from: 'manual', bypassLimits: true })
+    upsertDshSession(db, {
+      sessionKey: 'dm:conv-1',
+      dshSessionId: 'dsh-s-1',
+      workspaceId: 'ws-1',
+      title: '抖音私聊 · 测试',
+      surface: 'dm',
+    })
+    const avatar = createMockChannel({ role: 'avatar', loggedIn: true })
+    const owner = createMockChannel({ role: 'owner', loggedIn: true })
+    const routes = createRoutes({
+      db,
+      getConfig: () => cfg,
+      getChannels: () => ({ owner, avatar }),
+      stickers,
+    })
+    const call = (method: string, path: string, req: { query?: Record<string, string>; body?: unknown } = {}) => {
+      const r = routes.find((x) => x.method === method && x.path === path)
+      assert.ok(r, `missing route ${method} ${path}`)
+      return r.handler(req)
+    }
+
+    const s1 = await call('GET', '/api/douyin/sessions')
+    assert.equal((s1.body as { items: unknown[] }).items.length, 1)
+    const delS = await call('DELETE', '/api/douyin/sessions', { query: { key: 'dm:conv-1' } })
+    assert.equal((delS.body as { deleted: number }).deleted, 1)
+
+    const st1 = await call('GET', '/api/douyin/stickers')
+    assert.equal((st1.body as { items: unknown[] }).items.length, 1)
+
+    // 评论目标发媒体直接 400
+    const badTarget = await call('POST', '/api/douyin/send-media', {
+      body: { target: { kind: 'comment', workId: 'w1', commentId: 'c1' }, media: { kind: 'share_aweme', workId: 'w1' } },
+    })
+    assert.equal(badTarget.status, 400)
+
+    // 私信发 sticker 成功
+    const okSticker = await call('POST', '/api/douyin/send-media', {
+      body: { target: { kind: 'dm', conversationId: 'c1' }, media: { kind: 'sticker', md5: saved.item!.md5 } },
+    })
+    assert.equal(okSticker.status, 200)
+    assert.equal((okSticker.body as { sent: boolean }).sent, true)
+
+    // 急停开启时拒发
+    cfg.runtime.emergencyStop = true
+    const stopped = await call('POST', '/api/douyin/send-media', {
+      body: { target: { kind: 'dm', conversationId: 'c1' }, media: { kind: 'share_aweme', workId: 'w1' } },
+    })
+    assert.equal(stopped.status, 400)
+
+    const delSt = await call('DELETE', '/api/douyin/stickers', { query: { md5: saved.item!.md5 } })
+    assert.equal((delSt.body as { deleted: boolean }).deleted, true)
+  } finally {
+    db.close()
+  }
+}))
+
+test('Persona 默认人格自动种入：仅在为空时种入，不覆盖用户已自定义人格', () => {
+  const db = openDb(':memory:')
+  try {
+    const store = createPersonaStore(db)
+    assert.equal(store.active(), undefined)
+    const seeded = store.ensureDefault()
+    assert.equal(seeded.version, 1)
+    assert.equal(store.ensureDefault().version, 1) // 幂等
+    store.save({ name: '自定义', identity: '自定义分身', traits: [], style: '', boundaries: [] })
+    assert.equal(store.ensureDefault().name, '自定义')
+  } finally {
+    db.close()
+  }
+})

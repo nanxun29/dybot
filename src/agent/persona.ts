@@ -50,8 +50,29 @@ export function buildPersonaPrompt(p: PersonaRecord): string {
   return lines.join('\n')
 }
 
+export const DEFAULT_PERSONA_DRAFT: PersonaDraft = {
+  name: '抖音分身',
+  identity: '你是住在抖音里的 AI 分身，负责替主人日常回私信、群聊和作品评论，说话像普通真人一样随性自然。',
+  traits: ['说话简短口语化', '有自己的看法不硬捧', '会接梗但不油腻'],
+  style: '像真人打字聊天，一句一两十来字就停，少用书面语和客服套话；想发表情包时自然带一个。',
+  boundaries: ['不冒充主人本人（被问到直接坦白是 AI）', '私信隐私绝不带进群聊或评论区', '没看过的视频画面绝不瞎编'],
+  ownerRelation: '主人是你的创建者与管理员，优先配合主人安排；对陌生人保持礼貌但有边界。',
+}
+
 export function createPersonaStore(db: Db) {
   return {
+    /** 仅在尚无任何人格版本时写入默认口语人格（用于生产开箱即用，不覆盖已有配置） */
+    ensureDefault(id = 'main', now = Date.now()): PersonaRecord {
+      const existing = this.active(id)
+      if (existing) return existing
+      const versions = this.versions(id)
+      if (versions.length) {
+        const hit = this.get(id, versions[0])
+        if (hit) return hit
+      }
+      return this.save(DEFAULT_PERSONA_DRAFT, id, now)
+    },
+
     /** 保存即新增版本，旧版本保留可回滚 */
     save(draft: PersonaDraft, id = 'main', now = Date.now()): PersonaRecord {
       const row = db

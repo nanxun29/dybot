@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import type { Runner } from './frames.ts'
 
 /**
@@ -76,4 +77,42 @@ export function audioSection(result: AudioResult): string {
     return `\n\n## 语音转写（来自实际音轨）\n${result.text.slice(0, 4000)}`
   }
   return `\n\n## 语音\n本次没有可用的语音转写（${result.reason ?? '未知原因'}），不要引用"音频里说的内容"。`
+}
+
+export interface DshSpeechToTextLike {
+  resolve?: (input: { audio: Uint8Array }) => unknown
+  transcribe?: (spec: unknown, signal?: AbortSignal) => Promise<string | { text?: string; transcript?: string }>
+  snapshot?: () => { selection?: { providerId?: string }; providers?: Array<{ id?: string; preparation?: { phase?: string } }> }
+  prepare?: (providerId: string) => unknown
+}
+
+/**
+ * 对齐 AuraBot（hub.js:868）：直接接入 DSH 原生内置的 `speechToText`（SenseVoice）转写能力。
+ * 若宿主未开启语音识别，返回 undefined（上层如实标注无法听清，绝不编造）。
+ */
+export function createDshSpeechTranscriber(
+  getStt: () => DshSpeechToTextLike | undefined,
+): TranscribeFn {
+  return async ({ audioPath }) => {
+    const stt = getStt()
+    if (!stt || typeof stt.resolve !== 'function' || typeof stt.transcribe !== 'function') {
+      throw new Error('DSH 语音识别服务未开启')
+    }
+    const snap = typeof stt.snapshot === 'function' ? stt.snapshot() : undefined
+    const pid = snap?.selection?.providerId
+    const prov = pid ? snap?.providers?.find((p) => p.id === pid) : undefined
+    if (prov?.preparation?.phase && !['ready', 'standby'].includes(prov.preparation.phase)) {
+      try {
+        if (pid) stt.prepare?.(pid)
+      } catch {
+        /* ignore */
+      }
+      throw new Error(`DSH 语音识别模型准备中（${prov.preparation.phase}）`)
+    }
+    const wav = readFileSync(audioPath)
+    const spec = stt.resolve({ audio: new Uint8Array(wav) })
+    const out = await stt.transcribe(spec, AbortSignal.timeout(45_000))
+    const text = typeof out === 'string' ? out : (out?.text ?? out?.transcript ?? '')
+    return String(text).trim()
+  }
 }

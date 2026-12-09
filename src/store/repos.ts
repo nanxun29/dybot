@@ -28,6 +28,9 @@ function rowToEvent(row: Row): ChannelEvent {
     seq: (row.seq as string) ?? undefined,
     text: (row.text as string) ?? undefined,
     mentionedUserIds: row.mentioned_json ? (JSON.parse(String(row.mentioned_json)) as string[]) : undefined,
+    attachments: row.attachments_json
+      ? (JSON.parse(String(row.attachments_json)) as ChannelEvent['attachments'])
+      : undefined,
     source: row.source as ChannelEvent['source'],
     confidence: row.confidence as ChannelEvent['confidence'],
     locator: (row.locator as string) ?? undefined,
@@ -75,7 +78,8 @@ export function appendEvent(db: Db, incoming: ChannelEvent): AppendResult {
            actor_id = ?, actor_relation = ?, actor_name = ?, work_id = ?, work_author_id = ?,
            thread_id = ?, comment_id = ?, parent_comment_id = ?, reply_target_id = ?, group_id = ?,
            conversation_id = ?, seq = ?, text = ?, confidence = ?, locator = ?,
-           mentioned_json = COALESCE(mentioned_json, ?)
+           mentioned_json = COALESCE(mentioned_json, ?),
+           attachments_json = COALESCE(attachments_json, ?)
          WHERE id = ?`,
       ).run(
         n(merged.actorId),
@@ -94,6 +98,7 @@ export function appendEvent(db: Db, incoming: ChannelEvent): AppendResult {
         merged.confidence,
         n(merged.locator),
         merged.mentionedUserIds ? JSON.stringify(merged.mentionedUserIds) : null,
+        merged.attachments?.length ? JSON.stringify(merged.attachments) : null,
         merged.id,
       )
     }
@@ -106,8 +111,8 @@ export function appendEvent(db: Db, incoming: ChannelEvent): AppendResult {
     `INSERT INTO events (
        id, type, at, received_by, send_as, actor_id, actor_relation, actor_name,
        work_id, work_author_id, thread_id, comment_id, parent_comment_id, reply_target_id,
-       group_id, conversation_id, seq, text, source, confidence, locator, mentioned_json, status
-     ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'new')`,
+       group_id, conversation_id, seq, text, source, confidence, locator, mentioned_json, attachments_json, status
+     ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'new')`,
   ).run(
     incoming.id,
     incoming.type,
@@ -131,6 +136,7 @@ export function appendEvent(db: Db, incoming: ChannelEvent): AppendResult {
     incoming.confidence,
     n(incoming.locator),
     incoming.mentionedUserIds ? JSON.stringify(incoming.mentionedUserIds) : null,
+    incoming.attachments?.length ? JSON.stringify(incoming.attachments) : null,
   )
   const insKey = db.prepare('INSERT OR IGNORE INTO event_keys (key, event_id) VALUES (?, ?)')
   for (const key of keys) insKey.run(key, incoming.id)
@@ -570,4 +576,44 @@ export function listRecentConversationTurns(
   }
 
   return turns.sort((a, b) => a.at - b.at).slice(-limit)
+}
+
+export interface DshSessionRow {
+  session_key: string
+  dsh_session_id: string
+  workspace_id: string
+  title: string
+  surface: string
+  created_at: number
+  updated_at: number
+}
+
+export function getDshSession(db: Db, sessionKey: string): DshSessionRow | undefined {
+  return db.prepare('SELECT * FROM dsh_sessions WHERE session_key = ?').get(sessionKey) as DshSessionRow | undefined
+}
+
+export function upsertDshSession(
+  db: Db,
+  input: { sessionKey: string; dshSessionId: string; workspaceId: string; title: string; surface: string; now?: number },
+): void {
+  const ts = input.now ?? Date.now()
+  db.prepare(
+    `INSERT INTO dsh_sessions (session_key, dsh_session_id, workspace_id, title, surface, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(session_key) DO UPDATE SET
+       dsh_session_id = excluded.dsh_session_id,
+       workspace_id = excluded.workspace_id,
+       title = excluded.title,
+       surface = excluded.surface,
+       updated_at = excluded.updated_at`,
+  ).run(input.sessionKey, input.dshSessionId, input.workspaceId, input.title, input.surface, ts, ts)
+}
+
+export function listDshSessions(db: Db): DshSessionRow[] {
+  return db.prepare('SELECT * FROM dsh_sessions ORDER BY updated_at DESC').all() as unknown as DshSessionRow[]
+}
+
+export function deleteDshSession(db: Db, sessionKey: string): number {
+  const res = db.prepare('DELETE FROM dsh_sessions WHERE session_key = ?').run(sessionKey)
+  return Number(res.changes ?? 0)
 }

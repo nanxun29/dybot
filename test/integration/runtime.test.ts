@@ -31,10 +31,13 @@ function withRuntime(fn: (r: ReturnType<typeof createRuntime>, dir: string) => v
   }
 }
 
-test('运行时：29 个管理接口（含 Spider 扫码与浏览器同步/控制台/草稿/联系人/群/作品/视频/系统/急停）+ 5 个感知器，且不泄漏真实发送', withRuntime(async (r) => {
-  assert.equal(r.routes.length, 29)
+test('运行时：34 个管理接口（含 DSH 会话/表情包/发图/Spider 扫码与浏览器同步/控制台等）+ 5 个感知器，且不泄漏真实发送', withRuntime(async (r) => {
+  assert.equal(r.routes.length, 34)
   assert.ok(r.routes.some((route) => route.path === '/api/douyin/spider/qr'))
   assert.ok(r.routes.some((route) => route.path === '/api/douyin/spider/sync-browser'))
+  assert.ok(r.routes.some((route) => route.path === '/api/douyin/sessions'))
+  assert.ok(r.routes.some((route) => route.path === '/api/douyin/stickers'))
+  assert.ok(r.routes.some((route) => route.path === '/api/douyin/send-media'))
   assert.deepEqual(r.bus.ids, [
     'OwnerNotificationWatcher',
     'OwnerCreatorWatcher',

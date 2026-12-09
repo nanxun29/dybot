@@ -104,6 +104,10 @@ export function completeEvent(existing: ChannelEvent, incoming: ChannelEvent): {
     merged.mentionedUserIds = incoming.mentionedUserIds
     filled.push('mentionedUserIds')
   }
+  if (!existing.attachments?.length && incoming.attachments?.length) {
+    merged.attachments = incoming.attachments
+    filled.push('attachments')
+  }
   // 可信度只升不降；来源更精确（notify-ids / page-query）时升级
   if (existing.confidence === 'low' && incoming.confidence === 'high') {
     merged.confidence = 'high'

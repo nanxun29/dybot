@@ -1116,6 +1116,8 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
       const [caps, setCaps] = useState([])
       const [upstream, setUpstream] = useState([])
       const [videos, setVideos] = useState([])
+      const [dshSessions, setDshSessions] = useState([])
+      const [stickers, setStickers] = useState([])
       const [spider, setSpider] = useState(null)
       const [syncingRole, setSyncingRole] = useState('')
       const [qrState, setQrState] = useState(null) // { role, sessionId, status, qrImageDataUrl, error, loading }
@@ -1141,10 +1143,18 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
       const load = useCallback(async () => {
         try {
           setErr('')
-          const [c, u, v] = await Promise.all([api('/capabilities'), api('/upstream'), api('/videos')])
+          const [c, u, v, s, st] = await Promise.all([
+            api('/capabilities'),
+            api('/upstream'),
+            api('/videos'),
+            api('/sessions'),
+            api('/stickers'),
+          ])
           setCaps((c && c.items) || [])
           setUpstream((u && u.items) || [])
           setVideos((v && v.items) || [])
+          setDshSessions((s && s.items) || [])
+          setStickers((st && st.items) || [])
         } catch (e) { setErr(e.message) }
         loadSpider()
       }, [loadSpider])
@@ -1253,6 +1263,23 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
         try {
           await api('/videos?workId=' + encodeURIComponent(workId), { method: 'DELETE' })
           toast('已清除视频缓存', 'ok')
+          load()
+        } catch (e) { toast(e.message, 'err') }
+      }
+
+      const resetSession = async (sessionKey) => {
+        if (typeof window !== 'undefined' && !window.confirm('确认重置该抖音会话的 DSH 上下文映射？下次收到新消息将新建侧栏会话。')) return
+        try {
+          await api('/sessions?key=' + encodeURIComponent(sessionKey), { method: 'DELETE' })
+          toast('已重置会话映射', 'ok')
+          load()
+        } catch (e) { toast(e.message, 'err') }
+      }
+
+      const delSticker = async (md5) => {
+        try {
+          await api('/stickers?md5=' + encodeURIComponent(md5), { method: 'DELETE' })
+          toast('已删除表情包', 'ok')
           load()
         } catch (e) { toast(e.message, 'err') }
       }
@@ -1413,6 +1440,54 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
               ),
             ),
           ),
+        ),
+        h(
+          'div',
+          { className: 'dy-card' },
+          h('h3', null, 'DSH 侧栏持久会话（抖音分身 · Douyin）', h('span', { className: 'dy-sub' }, '共 ', dshSessions.length, ' 个会话')),
+          h(
+            'table',
+            { className: 'dy-table' },
+            h('thead', null, h('tr', null, h('th', null, '会话标题'), h('th', null, '场景'), h('th', null, 'DSH 会话 ID'), h('th', null, '最近活跃'), h('th', null, '操作'))),
+            h(
+              'tbody',
+              null,
+              dshSessions.length
+                ? dshSessions.map((s) =>
+                    h(
+                      'tr',
+                      { key: s.session_key },
+                      h('td', null, s.title || s.session_key),
+                      h('td', null, h('span', { className: 'dy-pill' }, s.surface === 'dm' ? '私信' : s.surface === 'group' ? '群聊' : '作品评论')),
+                      h('td', null, h('code', { className: 'dy-code' }, String(s.dsh_session_id || '').slice(-12))),
+                      h('td', null, fmtTime(s.updated_at)),
+                      h('td', null, h('button', { type: 'button', className: 'dy-btn sm danger', onClick: () => resetSession(s.session_key) }, '重置上下文')),
+                    ),
+                  )
+                : h('tr', null, h('td', { colSpan: 5, className: 'dy-sub' }, '暂无持久化会话（收到私信、群聊或评论后将自动出现在 DSH 左侧「抖音分身 · Douyin」工作区）')),
+            ),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'dy-card' },
+          h('h3', null, '表情包库（自动收藏 · 支持自主发送）', h('span', { className: 'dy-sub' }, '共 ', stickers.length, ' 张')),
+          stickers.length
+            ? h(
+                'div',
+                { className: 'dy-flex', style: { flexWrap: 'wrap', gap: 8 } },
+                stickers.map((st) =>
+                  h(
+                    'div',
+                    { key: st.md5, className: 'dy-pill', style: { gap: 6, padding: '4px 10px' } },
+                    h('span', null, st.name || '表情'),
+                    (st.tags || []).length ? h('span', { className: 'dy-sub' }, ' [' + st.tags.join('/') + ']') : null,
+                    h('span', { className: 'dy-sub' }, ' · 用过 ' + (st.uses || 0) + ' 次'),
+                    h('button', { type: 'button', className: 'dy-btn sm danger', style: { padding: '1px 6px', fontSize: 11 }, onClick: () => delSticker(st.md5) }, '删'),
+                  ),
+                ),
+              )
+            : h('div', { className: 'dy-sub' }, '暂无表情包（收到对方发的抖音表情包时自动收藏，仅表情包可由分身自主配图，普通照片不会收入）'),
         ),
         h(
           'div',

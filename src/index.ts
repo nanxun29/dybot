@@ -6,7 +6,16 @@ import { createMockChannel } from './channel/mock-adapter.ts'
 import type { DouyinChannel } from './channel/contract.ts'
 import type { ChannelEvent } from './types.ts'
 import { openDb, type Db } from './store/db.ts'
-import { createCursorStore, getEvent, listRecentConversationTurns, logAudit, upsertGroupMember } from './store/repos.ts'
+import {
+  createCursorStore,
+  deleteDshSession,
+  getDshSession,
+  getEvent,
+  listRecentConversationTurns,
+  logAudit,
+  upsertDshSession,
+  upsertGroupMember,
+} from './store/repos.ts'
 import { Pipeline } from './runtime/pipeline.ts'
 import { Scheduler } from './runtime/scheduler.ts'
 import { WatcherBus } from './runtime/watchers.ts'
@@ -17,6 +26,7 @@ import { extractCandidates, worthRemembering } from './agent/extract.ts'
 import { createProfileStore } from './agent/profile.ts'
 import { buildInjection } from './agent/context.ts'
 import { createVideoCache } from './media/content.ts'
+import { createDshSpeechTranscriber, type DshSpeechToTextLike, type TranscribeFn } from './media/audio.ts'
 import { cleanupFrames } from './media/frames.ts'
 import { createProcessRunner } from './media/runner.ts'
 import { createRoutes, toServerRoutes, type Route } from './web/routes.ts'
@@ -24,10 +34,21 @@ import { bootstrapChannels, type BootstrapResult } from './runtime/bootstrap.ts'
 import type { AgentHostCtx, AgentRunner } from './agent/dsh-agent.ts'
 import { createComposer } from './agent/composer.ts'
 import { createAgentTools, actorOf } from './agent/tools.ts'
+import { createStickerStore, type StickerStore } from './agent/stickers.ts'
 import type { CapabilityEntry } from './capability/registry.ts'
 
 export const name = 'dsh-aurabot-douyin'
-export const inject = ['agents', 'agentLoop', 'sessions', 'systemPrompt', 'tools', 'llm', 'webServer']
+export const inject = [
+  'agents',
+  'agentLoop',
+  'sessions',
+  'systemPrompt',
+  'tools',
+  'llm',
+  'webServer',
+  'workspaceRegistry',
+  'attachments',
+]
 
 /** DSH 传给插件的 ctx（只声明用到的部分，便于脱离宿主测试） */
 export interface PluginCtx {
@@ -38,6 +59,7 @@ export interface PluginCtx {
   logger?: { info: (msg: string) => void; warn: (msg: string) => void; error: (msg: string) => void }
   dshHome?: string
   inject?: (services: string[], setup: (ctx: PluginCtx) => () => void) => unknown
+  get?: (name: string) => unknown
   [k: string]: unknown
 }
 
@@ -54,6 +76,7 @@ export interface Runtime {
   mood: ReturnType<typeof createMoodStore>
   videoCache: ReturnType<typeof createVideoCache>
   profile: ReturnType<typeof createProfileStore>
+  stickers: StickerStore
   routes: Route[]
   /** 把真实通道换进运行时（bootstrap 成功后调用） */
   useChannels: (next: { owner?: DouyinChannel; avatar?: DouyinChannel }) => void
@@ -80,6 +103,9 @@ export interface CreateRuntimeOptions {
   avatar?: DouyinChannel
   owner?: DouyinChannel
   compose?: ConstructorParameters<typeof Pipeline>[0]['compose']
+  transcribe?: TranscribeFn
+  /** 启用实时推送连发防抖（默认在真实插件挂载时开启，单测传 0 保持同步） */
+  enableMergeDebounce?: boolean
   now?: () => number
 }
 
@@ -117,6 +143,10 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
   const dbPath = join(opts.dshHome, 'plugins-data', 'dsh-aurabot-douyin', 'state.sqlite')
   mkdirSync(dirname(dbPath), { recursive: true })
   const db = openDb(dbPath)
+  const stickers = createStickerStore({
+    dir: join(opts.dshHome, 'plugins-data', 'dsh-aurabot-douyin', 'stickers'),
+    now: opts.now,
+  })
 
   // PR-8 之前只有 Mock 通道；真实通道在 channel/cdp 就绪后替换这两行
   let ownerRef: DouyinChannel = opts.owner ?? createMockChannel({ role: 'owner', loggedIn: false })
@@ -131,6 +161,7 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
     owner,
     scheduler: new Scheduler({ maxConcurrent: config.runtime.limits.maxConcurrentSessions }),
     compose: opts.compose,
+    stickers,
     signal: abort.signal,
     now: opts.now,
     onTurnComplete: async ({ event, text, replied }) => {
@@ -198,6 +229,7 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
     cursors,
     onGroupMembers: groupMembers,
     onPollError: pollError,
+    mergeWindowMs: opts.enableMergeDebounce ? () => config.features.privateMessage.mergeWindowMs : undefined,
     now: opts.now,
   })
 
@@ -330,6 +362,7 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
       }
     },
     sendDraft: (id) => pipeline.sendDraft(id),
+    stickers,
     setEmergencyStop: (on) => {
       const next: DouyinConfig = { ...config, runtime: { ...config.runtime, emergencyStop: on } }
       if (!opts.config) {
@@ -370,6 +403,10 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
     listUserWorks: (i?: Parameters<NonNullable<DouyinChannel['listUserWorks']>>[0]) =>
       avatarRef.listUserWorks ? avatarRef.listUserWorks(i) : Promise.resolve([]),
     fetchMedia: (i: Parameters<DouyinChannel['fetchMedia']>[0]) => avatarRef.fetchMedia(i),
+    fetchAttachmentBytes: (i: Parameters<NonNullable<DouyinChannel['fetchAttachmentBytes']>>[0]) =>
+      avatarRef.fetchAttachmentBytes
+        ? avatarRef.fetchAttachmentBytes(i)
+        : Promise.resolve({ ok: false as const, reason: '当前通道不支持附件下载' }),
     extractFrames: (i: Parameters<DouyinChannel['extractFrames']>[0]) => avatarRef.extractFrames(i),
     listConversations: (i?: Parameters<DouyinChannel['listConversations']>[0]) => avatarRef.listConversations(i),
     readMessages: (i: Parameters<DouyinChannel['readMessages']>[0]) => avatarRef.readMessages(i),
@@ -435,12 +472,34 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
       },
       tools: (event) => {
         const actor = Object.freeze(actorOf(event))
-        return createAgentTools({ channel: avatarProxy, memory, persona, getConfig: () => config, actor: () => actor, now: opts.now })
+        const target =
+          event.type === 'dm.received' && event.conversationId
+            ? ({ kind: 'dm', conversationId: event.conversationId } as const)
+            : (event.type === 'group.received' || event.type === 'group.mention') && event.groupId
+              ? ({ kind: 'group', groupId: event.groupId } as const)
+              : undefined
+        return createAgentTools({
+          channel: avatarProxy,
+          memory,
+          persona,
+          stickers,
+          target: () => target,
+          allowedMediaRoots: () => [
+            mediaDir,
+            join(opts.dshHome, 'plugins-data', 'dsh-aurabot-douyin', 'workspace'),
+            join(opts.dshHome, 'plugins-data', 'dsh-aurabot-douyin', 'stickers'),
+            '/data/media',
+          ],
+          getConfig: () => config,
+          actor: () => actor,
+          now: opts.now,
+        })
       },
+      stickers,
       signal: abort.signal,
       cache: videoCache,
-      // ASR 未注入转写函数时，音频一律标「不可用」，不让模型编
-      audio: { runner, dir: mediaDir },
+      // 优先走 DSH 原生 speechToText（SenseVoice），未就绪时明确标不可用，不让模型编
+      audio: { runner, transcribe: opts.transcribe, dir: mediaDir },
       framesDir: mediaDir,
       now: opts.now,
       onNote: (n) =>
@@ -477,6 +536,7 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
       cursors,
       onGroupMembers: groupMembers,
       onPollError: pollError,
+      mergeWindowMs: opts.enableMergeDebounce ? () => config.features.privateMessage.mergeWindowMs : undefined,
       now: opts.now,
     })
   }
@@ -546,6 +606,7 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
     mood,
     videoCache,
     profile,
+    stickers,
     routes,
     buildPrompt,
     rememberFrom,
@@ -585,18 +646,48 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
 export function apply(ctx: PluginCtx): () => Promise<void> {
   const dshHome = process.env.DSH_HOME ?? (Object.hasOwn(ctx, 'dshHome') ? ctx.dshHome : undefined) ?? process.cwd()
   const mode = (process.env.DYBO_MODE ?? 'production') as 'production' | 'development' | 'test'
-  const runtime = createRuntime({ dshHome })
+  // Cordis 对未在 inject 中声明的可选服务禁止直接属性访问，必须统一经 ctx.get(key) 读取
+  const getOpt = <T>(key: string): T | undefined => {
+    if (typeof ctx.get === 'function') {
+      try {
+        return ctx.get(key) as T | undefined
+      } catch {
+        return undefined
+      }
+    }
+    return ctx[key] as T | undefined
+  }
+  const transcribe = createDshSpeechTranscriber(() => getOpt<DshSpeechToTextLike>('speechToText'))
+  const runtime = createRuntime({ dshHome, transcribe, enableMergeDebounce: mode === 'production' })
+  // 对齐 AuraBot：首次启动时自动种入自然聊天型默认人格，避免裸奔出机械客服腔
+  runtime.persona.ensureDefault()
 
-  let attachments: AgentHostCtx['attachments']
-  if (ctx.inject) {
+  let attachments: AgentHostCtx['attachments'] = getOpt<AgentHostCtx['attachments']>('attachments')
+  if (!attachments && ctx.inject) {
     ctx.inject(['attachments'], (child) => {
       attachments = child.attachments as AgentHostCtx['attachments']
       return () => { attachments = undefined }
     })
   }
   const host: AgentHostCtx = {
-    agents: ctx.agents as AgentHostCtx['agents'],
-    get attachments() { return attachments },
+    agents: (getOpt<AgentHostCtx['agents']>('agents') ?? ctx.agents) as AgentHostCtx['agents'],
+    llm: (getOpt<AgentHostCtx['llm']>('llm') ?? ctx.llm) as AgentHostCtx['llm'],
+    workspaceRegistry: getOpt<AgentHostCtx['workspaceRegistry']>('workspaceRegistry'),
+    get sessionController() {
+      return getOpt<AgentHostCtx['sessionController']>('sessionController')
+    },
+    get attachments() {
+      return attachments ?? getOpt<AgentHostCtx['attachments']>('attachments')
+    },
+    dshHome,
+    get: typeof ctx.get === 'function' ? (k: string) => getOpt(k) : undefined,
+  }
+  const workspaceDir = join(dshHome, 'plugins-data', 'dsh-aurabot-douyin', 'workspace')
+  const sessionStore = {
+    get: (sessionKey: string) => getDshSession(runtime.db, sessionKey),
+    upsert: (input: { sessionKey: string; dshSessionId: string; workspaceId: string; title: string; surface: string }) =>
+      upsertDshSession(runtime.db, input),
+    delete: (sessionKey: string) => deleteDshSession(runtime.db, sessionKey),
   }
   const disposers: Array<() => void> = []
   let disposal: Promise<void> | undefined
@@ -629,6 +720,8 @@ export function apply(ctx: PluginCtx): () => Promise<void> {
     mode,
     endpoints: { owner: process.env.DOUYIN_OWNER_CDP, avatar: process.env.DOUYIN_AVATAR_CDP },
     framesDir: join(dshHome, 'plugins-data', 'dsh-aurabot-douyin', 'frames'),
+    workspaceDir,
+    sessionStore,
     host,
   })).then(() => {
     if (runtime.disposed) return

@@ -1,0 +1,282 @@
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+/**
+ * 抖音表情包库（对齐 AuraBot vendor/dsh-bot-v2/dsh-aurabot/src/features/stickers.js）。
+ *
+ * 严格边界：
+ * - 只收藏明确判定为表情包（`kind === 'emoji'`）的媒体，绝不把普通照片收进表情库；
+ * - 尺寸与体积兜底 + MD5 去重 + 每小时收录上限；
+ * - 发送时优先使用平台原生 `stickerMeta`（`send_sticker`），否则用本地图走 `send_image(gif=...)`；
+ * - 只有表情包库中的条目允许通过 `<sticker:标签>` 自主触发发送。
+ */
+export const DEFAULT_STICKER_TAGS = ['开心', '卖萌', '生气', '委屈', '无语', '嘲讽', '疑惑', '早晚安']
+
+export interface StickerItem {
+  md5: string
+  file: string
+  mime: string
+  name: string
+  tags: string[]
+  from: string
+  at: number
+  width: number
+  height: number
+  bytes: number
+  uses: number
+  lastUsed?: number
+  stickerMeta?: Record<string, unknown>
+}
+
+interface StickerLibraryFile {
+  items: StickerItem[]
+}
+
+export function detectImageMime(buf: Buffer): string {
+  if (buf.length >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png'
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg'
+  if (buf.length >= 6 && (buf.subarray(0, 6).toString('ascii') === 'GIF87a' || buf.subarray(0, 6).toString('ascii') === 'GIF89a')) return 'image/gif'
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp'
+  return 'application/octet-stream'
+}
+
+export function readImageSize(buf: Buffer): { width: number; height: number } {
+  try {
+    if (buf.length < 24) return { width: 0, height: 0 }
+    if (buf[0] === 0x89 && buf[1] === 0x50) return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) }
+    if (buf[0] === 0x47 && buf[1] === 0x49) return { width: buf.readUInt16LE(6), height: buf.readUInt16LE(8) }
+    if (buf[0] === 0x52 && buf[1] === 0x49 && buf[8] === 0x57) {
+      const chunk = buf.subarray(12, 16).toString('ascii')
+      if (chunk === 'VP8X') return { width: 1 + buf.readUIntLE(24, 3), height: 1 + buf.readUIntLE(27, 3) }
+      if (chunk === 'VP8 ') return { width: buf.readUInt16LE(26) & 0x3fff, height: buf.readUInt16LE(28) & 0x3fff }
+      if (chunk === 'VP8L') {
+        const b = buf.readUInt32LE(21)
+        return { width: (b & 0x3fff) + 1, height: ((b >> 14) & 0x3fff) + 1 }
+      }
+    }
+    if (buf[0] === 0xff && buf[1] === 0xd8) {
+      let i = 2
+      while (i + 9 < buf.length) {
+        if (buf[i] !== 0xff) {
+          i += 1
+          continue
+        }
+        const marker = buf[i + 1]
+        const len = buf.readUInt16BE(i + 2)
+        if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+          return { width: buf.readUInt16BE(i + 7), height: buf.readUInt16BE(i + 5) }
+        }
+        i += 2 + len
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return { width: 0, height: 0 }
+}
+
+export function isStickerSizeOk(info: { width: number; height: number; bytes: number }): boolean {
+  if (!(info.bytes > 0) || info.bytes > 2 * 1024 * 1024) return false
+  if (!(info.width > 0) || !(info.height > 0)) return true
+  if (info.width > 640 || info.height > 640) return false
+  const ratio = info.width / info.height
+  return ratio >= 0.6 && ratio <= 1.67
+}
+
+export function matchSticker(items: StickerItem[], query: string): StickerItem | null {
+  const q = String(query || '').trim()
+  if (!q || !items.length) return null
+  let best: StickerItem | null = null
+  let bestScore = 0
+  for (const it of items) {
+    const hay = [it.name || '', ...(it.tags || [])]
+    let score = 0
+    for (const h of hay) {
+      if (!h) continue
+      if (h === q) score = Math.max(score, 10)
+      else if (h.includes(q) || q.includes(h)) score = Math.max(score, 6)
+      else {
+        const common = [...q].filter((c) => h.includes(c)).length
+        if (common >= 2) score = Math.max(score, (common / Math.max(q.length, 1)) * 4)
+      }
+    }
+    if (score > bestScore) {
+      best = it
+      bestScore = score
+    }
+  }
+  return bestScore >= 1.5 ? best : null
+}
+
+export function pickStickerForReply(items: StickerItem[], replyText: string): StickerItem | null {
+  if (!items.length) return null
+  const words = [...DEFAULT_STICKER_TAGS, ...items.flatMap((i) => i.tags || [])]
+  for (const w of words) {
+    if (w && replyText.includes(w)) {
+      const m = matchSticker(items, w)
+      if (m) return m
+    }
+  }
+  return items[Math.floor(Math.random() * items.length)] ?? null
+}
+
+function extOf(mime: string): string {
+  if (mime === 'image/png') return 'png'
+  if (mime === 'image/gif') return 'gif'
+  if (mime === 'image/webp') return 'webp'
+  return 'jpg'
+}
+
+export interface StickerStoreOptions {
+  dir: string
+  maxItems?: number
+  maxPerHour?: number
+  now?: () => number
+}
+
+export function createStickerStore(opts: StickerStoreOptions) {
+  const dir = opts.dir
+  const maxItems = opts.maxItems ?? 120
+  const maxPerHour = opts.maxPerHour ?? 12
+  const now = opts.now ?? (() => Date.now())
+  const indexPath = join(dir, 'index.json')
+  const recentCollected: number[] = []
+
+  const load = (): StickerLibraryFile => {
+    try {
+      if (!existsSync(indexPath)) return { items: [] }
+      const raw = JSON.parse(readFileSync(indexPath, 'utf8')) as Partial<StickerLibraryFile>
+      return { items: Array.isArray(raw.items) ? raw.items : [] }
+    } catch {
+      return { items: [] }
+    }
+  }
+
+  const save = (lib: StickerLibraryFile) => {
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(indexPath, JSON.stringify(lib, null, 2), 'utf8')
+  }
+
+  const trim = (lib: StickerLibraryFile) => {
+    while (lib.items.length > maxItems) {
+      const pool = lib.items.filter((i) => i.from !== 'manual' && i.from !== 'panel')
+      const victim = pool.sort((a, b) => (a.uses || 0) - (b.uses || 0) || (a.lastUsed || a.at) - (b.lastUsed || b.at))[0]
+      if (!victim) break
+      lib.items = lib.items.filter((i) => i.md5 !== victim.md5)
+      try {
+        unlinkSync(join(dir, victim.file))
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  return {
+    list(): StickerItem[] {
+      return load().items
+    },
+
+    match(query: string): StickerItem | null {
+      return matchSticker(load().items, query)
+    },
+
+    pickForReply(replyText: string): StickerItem | null {
+      return pickStickerForReply(load().items, replyText)
+    },
+
+    collect(input: {
+      data: Buffer
+      name?: string
+      tags?: string[]
+      from: string
+      stickerMeta?: Record<string, unknown>
+      bypassLimits?: boolean
+    }): { ok: boolean; item?: StickerItem; reason?: string } {
+      const mime = detectImageMime(input.data)
+      if (!mime.startsWith('image/')) return { ok: false, reason: 'not_an_image' }
+      const { width, height } = readImageSize(input.data)
+      if (!input.bypassLimits) {
+        if (!isStickerSizeOk({ width, height, bytes: input.data.length })) {
+          return { ok: false, reason: `size_not_sticker:${width}x${height}` }
+        }
+        const ts = now()
+        while (recentCollected.length && ts - recentCollected[0] > 3600_000) recentCollected.shift()
+        if (recentCollected.length >= maxPerHour) return { ok: false, reason: 'hourly_collect_limit' }
+        recentCollected.push(ts)
+      }
+      const md5 = createHash('md5').update(input.data).digest('hex')
+      const lib = load()
+      const existing = lib.items.find((i) => i.md5 === md5)
+      if (existing) {
+        if (input.stickerMeta && !existing.stickerMeta) {
+          existing.stickerMeta = input.stickerMeta
+          save(lib)
+        }
+        return { ok: true, item: existing, reason: 'already_exists' }
+      }
+      mkdirSync(dir, { recursive: true })
+      const file = `${input.from === 'manual' ? 'manual' : 'collected'}-${md5}.${extOf(mime)}`
+      writeFileSync(join(dir, file), input.data)
+      const item: StickerItem = {
+        md5,
+        file,
+        mime,
+        name: String(input.name || '表情').trim().slice(0, 16) || '表情',
+        tags: (input.tags ?? []).filter(Boolean).slice(0, 4),
+        from: input.from,
+        at: now(),
+        width,
+        height,
+        bytes: input.data.length,
+        uses: 0,
+        ...(input.stickerMeta ? { stickerMeta: input.stickerMeta } : {}),
+      }
+      lib.items.push(item)
+      trim(lib)
+      save(lib)
+      return { ok: true, item }
+    },
+
+    updateMeta(md5: string, patch: { name?: string; tags?: string[] }): StickerItem | undefined {
+      const lib = load()
+      const hit = lib.items.find((i) => i.md5 === md5)
+      if (!hit) return undefined
+      if (patch.name !== undefined) hit.name = String(patch.name).trim().slice(0, 16) || hit.name
+      if (patch.tags !== undefined) hit.tags = patch.tags.filter(Boolean).slice(0, 4)
+      save(lib)
+      return hit
+    },
+
+    markUsed(md5: string): void {
+      const lib = load()
+      const hit = lib.items.find((i) => i.md5 === md5)
+      if (!hit) return
+      hit.uses = (hit.uses || 0) + 1
+      hit.lastUsed = now()
+      save(lib)
+    },
+
+    remove(md5: string): boolean {
+      const lib = load()
+      const hit = lib.items.find((i) => i.md5 === md5)
+      if (!hit) return false
+      lib.items = lib.items.filter((i) => i.md5 !== md5)
+      try {
+        unlinkSync(join(dir, hit.file))
+      } catch {
+        /* ignore */
+      }
+      save(lib)
+      return true
+    },
+
+    readBase64(item: StickerItem): string | undefined {
+      const p = join(dir, item.file)
+      if (!existsSync(p)) return undefined
+      return readFileSync(p).toString('base64')
+    },
+  }
+}
+
+export type StickerStore = ReturnType<typeof createStickerStore>

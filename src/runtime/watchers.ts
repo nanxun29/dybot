@@ -1,4 +1,4 @@
-import type { AccountRole, ChannelEvent, EventType } from '../types.ts'
+import type { AccountRole, ChannelEvent, EventType, InboundAttachment } from '../types.ts'
 import type { ChatMessage, DouyinChannel } from '../channel/contract.ts'
 import type { CreatorWatchFeature } from '../config/schema.ts'
 import type { Pipeline } from './pipeline.ts'
@@ -26,6 +26,7 @@ export interface RawObservation {
   seq?: string
   text?: string
   mentionedUserIds?: string[]
+  attachments?: InboundAttachment[]
   confidence?: 'high' | 'low'
   locator?: string
   source?: ChannelEvent['source']
@@ -402,7 +403,7 @@ export class AvatarDMWatcher extends Watcher {
         if (cursor && seq <= cursor) continue
         if (!newest || seq > newest) newest = seq
         if (m.senderId && m.senderId === this.ctx.avatarUid) continue // 自己发的不触发
-        if (!m.text.trim() && !m.mediaKind) continue
+        if (!m.text.trim() && !m.mediaKind && !m.attachments?.length) continue
         out.push({
           type: 'dm.received',
           at: m.at,
@@ -412,6 +413,7 @@ export class AvatarDMWatcher extends Watcher {
           seq,
           text: m.text,
           mentionedUserIds: m.mentionedUserIds,
+          attachments: m.attachments,
           confidence: 'high',
           locator: m.seq ? 'seq' : 'conversation',
           source: 'poll',
@@ -433,6 +435,7 @@ export class AvatarDMWatcher extends Watcher {
       conversationId: raw.conversationId,
       seq: raw.seq,
       text: raw.text,
+      attachments: raw.attachments,
       // 私信只要会话对得上就算高可信（不需要在评论区定位）
       confidence: 'high',
       locator: raw.seq ? 'seq' : 'conversation',
@@ -487,7 +490,7 @@ export class AvatarGroupWatcher extends Watcher {
         if (cursor && seq <= cursor) continue
         if (!newest || seq > newest) newest = seq
         if (m.senderId && m.senderId === this.ctx.avatarUid) continue
-        if (!m.text.trim() && !m.mediaKind) continue
+        if (!m.text.trim() && !m.mediaKind && !m.attachments?.length) continue
         const mentioned = classifyMention(m.mentionedUserIds, this.ctx.avatarUid)
         out.push({
           type: mentioned ? 'group.mention' : 'group.received',
@@ -498,6 +501,7 @@ export class AvatarGroupWatcher extends Watcher {
           seq,
           text: m.text,
           mentionedUserIds: m.mentionedUserIds,
+          attachments: m.attachments,
           confidence: 'high',
           locator: mentioned ? 'mention' : 'group',
           source: 'poll',
@@ -522,6 +526,8 @@ export class AvatarGroupWatcher extends Watcher {
       groupId: raw.groupId,
       seq: raw.seq,
       text: raw.text,
+      mentionedUserIds: raw.mentionedUserIds,
+      attachments: raw.attachments,
       confidence: 'high',
       locator: mentioned ? 'mention' : 'group',
       source: raw.source ?? 'ws',
@@ -543,7 +549,26 @@ export interface BusOptions {
   onGroupMembers?: (groupId: string, members: Array<{ uid: string; name?: string }>) => void
   now?: () => number
   pollIntervalMs?: number
+  /** 对齐 AuraBot 连发防抖合并窗口（毫秒）；未配置或 <=0 时即时入队 */
+  mergeWindowMs?: () => number
   onPollError?: (watcher: string, error: unknown) => void
+}
+
+/** 把同会话同一人在短窗口内连发的私信/群聊事件合并为一条，避免一连发触发多轮回复。 */
+export function mergeBatchEvents(events: ChannelEvent[]): ChannelEvent {
+  if (events.length === 1) return events[0]
+  const latest = events[events.length - 1]
+  const texts = events.map((e) => (e.text ?? '').trim()).filter(Boolean)
+  const attachments = events.flatMap((e) => e.attachments ?? [])
+  const mentioned = [...new Set(events.flatMap((e) => e.mentionedUserIds ?? []))]
+  const hasGroupMention = events.some((e) => e.type === 'group.mention')
+  return {
+    ...latest,
+    type: hasGroupMention ? 'group.mention' : latest.type,
+    text: texts.join('\n') || latest.text,
+    ...(attachments.length ? { attachments } : {}),
+    ...(mentioned.length ? { mentionedUserIds: mentioned } : {}),
+  }
 }
 
 /** 事件总线：所有 watcher 的观测统一进 pipeline（一个入口、一套去重） */
@@ -552,6 +577,7 @@ export class WatcherBus {
   private generation = 0
   private active = new Set<Promise<unknown>>()
   private timers: Array<ReturnType<typeof setInterval>> = []
+  private debounceBatches = new Map<string, { timer: ReturnType<typeof setTimeout>; events: ChannelEvent[] }>()
   private unsubs: Array<() => void> = []
   private readonly now: () => number
   private readonly opts: BusOptions
@@ -589,25 +615,11 @@ export class WatcherBus {
     const generation = this.generation
     const accountTails = new Map<AccountRole, Promise<void>>()
     const chatInterval = extra?.chatPollIntervalMs ?? pollIntervalMs
-    // 订阅被动实时推送（如 ChatStoreObserver 推送的私信/群聊事件），与轮询共用同一游标和 Pipeline 去重
-    const onLiveEvent = (event: ChannelEvent) => {
+    // 订阅被动实时推送（如 DouYin_Spider WS / ChatStoreObserver 推送的私信/群聊事件），与轮询共用同一游标和 Pipeline 去重
+    const dispatchIngest = (event: ChannelEvent) => {
       if (generation !== this.generation) return
       const task = (async () => {
         if (generation !== this.generation) return
-        if (event.type === 'dm.received' && event.conversationId && event.seq) {
-          const key = `dm:${event.conversationId}`
-          const cursor = this.opts.cursors?.get(key)
-          if (cursor && event.seq <= cursor) return
-          this.opts.cursors?.set(key, event.seq)
-        } else if ((event.type === 'group.received' || event.type === 'group.mention') && event.groupId && event.seq) {
-          const key = `group:${event.groupId}`
-          const cursor = this.opts.cursors?.get(key)
-          if (cursor && event.seq <= cursor) return
-          this.opts.cursors?.set(key, event.seq)
-          if (event.actorId && this.opts.onGroupMembers) {
-            this.opts.onGroupMembers(event.groupId, [{ uid: event.actorId, name: event.actorName }])
-          }
-        }
         await this.opts.pipeline.ingest(event)
       })().catch((error) => {
         try { this.opts.onPollError?.('LivePush', error) } catch { /* ignore */ }
@@ -615,6 +627,48 @@ export class WatcherBus {
         this.active.delete(task)
       })
       this.active.add(task)
+    }
+    const onLiveEvent = (event: ChannelEvent) => {
+      if (generation !== this.generation) return
+      if (event.type === 'dm.received' && event.conversationId && event.seq) {
+        const key = `dm:${event.conversationId}`
+        const cursor = this.opts.cursors?.get(key)
+        if (cursor && event.seq <= cursor) return
+        this.opts.cursors?.set(key, event.seq)
+      } else if ((event.type === 'group.received' || event.type === 'group.mention') && event.groupId && event.seq) {
+        const key = `group:${event.groupId}`
+        const cursor = this.opts.cursors?.get(key)
+        if (cursor && event.seq <= cursor) return
+        this.opts.cursors?.set(key, event.seq)
+        if (event.actorId && this.opts.onGroupMembers) {
+          this.opts.onGroupMembers(event.groupId, [{ uid: event.actorId, name: event.actorName }])
+        }
+      }
+      const rawWindow = this.opts.mergeWindowMs?.() ?? 0
+      const windowMs = Number.isFinite(rawWindow) && rawWindow > 0 ? Math.min(rawWindow, 15_000) : 0
+      const batchKey =
+        windowMs > 0 && event.type === 'dm.received' && event.conversationId
+          ? `dm:${event.conversationId}:${event.actorId ?? ''}`
+          : windowMs > 0 && (event.type === 'group.received' || event.type === 'group.mention') && event.groupId
+            ? `group:${event.groupId}:${event.actorId ?? ''}`
+            : undefined
+      if (!batchKey) {
+        dispatchIngest(event)
+        return
+      }
+      const existing = this.debounceBatches.get(batchKey)
+      if (existing) {
+        clearTimeout(existing.timer)
+        existing.events.push(event)
+      }
+      const events = existing ? existing.events : [event]
+      const timer = setTimeout(() => {
+        this.debounceBatches.delete(batchKey)
+        if (generation !== this.generation) return
+        dispatchIngest(mergeBatchEvents(events))
+      }, windowMs)
+      timer.unref?.()
+      this.debounceBatches.set(batchKey, { timer, events })
     }
     for (const ch of [this.opts.avatar, this.opts.owner]) {
       if (typeof ch.subscribe === 'function') {
@@ -662,6 +716,8 @@ export class WatcherBus {
     this.generation += 1
     for (const t of this.timers) clearInterval(t)
     this.timers = []
+    for (const batch of this.debounceBatches.values()) clearTimeout(batch.timer)
+    this.debounceBatches.clear()
     for (const off of this.unsubs) {
       try { off() } catch { /* ignore */ }
     }

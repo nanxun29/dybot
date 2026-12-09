@@ -236,6 +236,24 @@ const MIGRATIONS: Migration[] = [
       CREATE INDEX IF NOT EXISTS idx_tasks_retry ON tasks(status, next_retry_at);
     `,
   },
+  {
+    version: 7,
+    sql: `
+      -- 对齐 AuraBot：抖音私信/群聊/作品评论映射到 DSH 侧栏持久会话
+      CREATE TABLE IF NOT EXISTS dsh_sessions (
+        session_key    TEXT PRIMARY KEY,
+        dsh_session_id TEXT NOT NULL,
+        workspace_id   TEXT NOT NULL,
+        title          TEXT NOT NULL,
+        surface        TEXT NOT NULL,
+        created_at     INTEGER NOT NULL,
+        updated_at     INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_dsh_sessions_updated ON dsh_sessions(updated_at DESC);
+      -- 持久化入站非文本附件（图片/表情/语音/分享卡片元数据），确保 getEvent 完整恢复
+      ALTER TABLE events ADD COLUMN attachments_json TEXT;
+    `,
+  },
 ]
 
 export function openDb(path = ':memory:'): Db {

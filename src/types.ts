@@ -32,6 +32,31 @@ export interface MediaRef {
   durationSeconds?: number
 }
 
+export interface InboundAttachment {
+  kind: 'image' | 'emoji' | 'voice' | 'video' | 'video-card' | 'file'
+  url?: string
+  mime?: string
+  width?: number
+  height?: number
+  label?: string
+  workId?: string
+  skey?: string
+  encrypted?: boolean
+  stickerMeta?: Record<string, unknown>
+}
+
+export interface OutboundMedia {
+  kind: 'image' | 'sticker' | 'video' | 'file' | 'share_aweme'
+  filePath?: string
+  base64?: string
+  mime?: string
+  filename?: string
+  gif?: boolean
+  stickerId?: string
+  stickerMeta?: Record<string, unknown>
+  workId?: string
+}
+
 export interface ChannelEvent {
   id: string
   type: EventType
@@ -62,6 +87,7 @@ export interface ChannelEvent {
 
   text?: string
   media?: MediaRef[]
+  attachments?: InboundAttachment[]
   source: EventSource
   confidence: Confidence
   /** 定位依据：notify-ids | page-query | text-match */
@@ -86,6 +112,7 @@ export type SendTarget =
 export interface Outbound {
   target: SendTarget
   content: string
+  media?: OutboundMedia
 }
 
 export interface TriggerDecision {
