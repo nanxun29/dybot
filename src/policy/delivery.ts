@@ -74,10 +74,14 @@ export function gateDelivery(input: DeliveryInput): DeliveryDecision {
   }
 
   if (cfg.policy.rateLimitEnabled) {
-    if (stats.sendsToday >= cfg.runtime.limits.maxSendsPerDay) {
+    if (cfg.runtime.limits.maxSendsPerDay > 0 && stats.sendsToday >= cfg.runtime.limits.maxSendsPerDay) {
       return { allow: false, reason: 'daily_limit' }
     }
-    if (stats.lastSendAt !== undefined && now - stats.lastSendAt < cfg.runtime.limits.minIntervalMs) {
+    if (
+      cfg.runtime.limits.minIntervalMs > 0 &&
+      stats.lastSendAt !== undefined &&
+      now - stats.lastSendAt < cfg.runtime.limits.minIntervalMs
+    ) {
       return { allow: false, reason: 'min_interval' }
     }
   }

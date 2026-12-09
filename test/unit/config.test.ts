@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { DEFAULT_CONFIG, HARD_LIMITS } from '../../src/config/schema.ts'
+import { DEFAULT_CONFIG } from '../../src/config/schema.ts'
 import { clampLimits, moreConservative, resolveMode, relationOf, withContactOverride } from '../../src/config/merge.ts'
 import { validateConfig } from '../../src/config/validate.ts'
 
@@ -28,11 +28,15 @@ test('模式合并取更保守的一方，低层不能放宽高层', () => {
   assert.equal(resolveMode(merged.runtime.mode, merged.features.privateMessage.mode), 'draft')
 })
 
-test('硬上限只能下调不能上调', () => {
-  const clamped = clampLimits({ maxSendsPerDay: 9999, minIntervalMs: 10, maxConcurrentSessions: 99 })
-  assert.equal(clamped.maxSendsPerDay, HARD_LIMITS.maxSendsPerDay)
-  assert.equal(clamped.minIntervalMs, HARD_LIMITS.minIntervalMs)
-  assert.equal(clamped.maxConcurrentSessions, HARD_LIMITS.maxConcurrentSessions)
+test('频控参数保留用户自设值（不做硬上限静默截断，支持 0=不限）', () => {
+  const kept = clampLimits({ maxSendsPerDay: 9999, minIntervalMs: 10, maxConcurrentSessions: 8 })
+  assert.equal(kept.maxSendsPerDay, 9999)
+  assert.equal(kept.minIntervalMs, 10)
+  assert.equal(kept.maxConcurrentSessions, 8)
+  const unlimited = clampLimits({ maxSendsPerDay: 0, minIntervalMs: 0, maxConcurrentSessions: 0 })
+  assert.equal(unlimited.maxSendsPerDay, 0)
+  assert.equal(unlimited.minIntervalMs, 0)
+  assert.equal(unlimited.maxConcurrentSessions, 1)
 })
 
 test('校验拒绝：非法部署模式；remote-cdp 必须给端点', () => {

@@ -1,5 +1,5 @@
 import type { DouyinConfig } from './schema.ts'
-import { HARD_LIMITS, SCHEMA_VERSION, TRIGGER_CONDITIONS } from './schema.ts'
+import { SCHEMA_VERSION, TRIGGER_CONDITIONS } from './schema.ts'
 import { clampLimits } from './merge.ts'
 
 export interface ValidationIssue {
@@ -120,10 +120,10 @@ export function validateConfig(input: DouyinConfig): ValidationResult {
     60_000,
   )
 
-  // R4 硬上限只能下调
+  // R4 仅做类型/非负规范化，不再静默截断用户自设的频控上限（0 表示不限制）
   config.runtime.limits = clampLimits(config.runtime.limits)
-  if (config.runtime.limits.maxSendsPerDay > HARD_LIMITS.maxSendsPerDay) {
-    warn('runtime.limits.maxSendsPerDay', `不得超过硬上限 ${HARD_LIMITS.maxSendsPerDay}`)
+  if (config.runtime.limits.minIntervalMs > 0 && config.runtime.limits.minIntervalMs < 1000) {
+    warn('runtime.limits.minIntervalMs', '发送间隔低于 1000ms 可能提高平台风控概率')
   }
 
   // R5 部署模式（D1 修正：本期只允许浏览器 CDP，不存在协议通道开关）

@@ -31,18 +31,15 @@ export function clampLimits(limits: Partial<Limits>): Limits {
   const num = (v: unknown, fallback: number) =>
     typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : fallback
   const out: Limits = {
-    maxSendsPerDay: Math.min(num(limits.maxSendsPerDay, HARD_LIMITS.maxSendsPerDay), HARD_LIMITS.maxSendsPerDay),
-    minIntervalMs: Math.max(num(limits.minIntervalMs, HARD_LIMITS.minIntervalMs), HARD_LIMITS.minIntervalMs),
-    maxConcurrentSessions: Math.min(
-      Math.max(num(limits.maxConcurrentSessions, HARD_LIMITS.maxConcurrentSessions), 1),
-      HARD_LIMITS.maxConcurrentSessions,
-    ),
+    maxSendsPerDay: num(limits.maxSendsPerDay, HARD_LIMITS.maxSendsPerDay),
+    minIntervalMs: num(limits.minIntervalMs, HARD_LIMITS.minIntervalMs),
+    maxConcurrentSessions: Math.max(num(limits.maxConcurrentSessions, HARD_LIMITS.maxConcurrentSessions), 1),
   }
   if (limits.maxTaskRetries !== undefined) {
-    out.maxTaskRetries = Math.min(num(limits.maxTaskRetries, 3), 10)
+    out.maxTaskRetries = num(limits.maxTaskRetries, 3)
   }
   if (limits.retryBaseMs !== undefined) {
-    out.retryBaseMs = Math.max(num(limits.retryBaseMs, 30_000), 1000)
+    out.retryBaseMs = num(limits.retryBaseMs, 30_000)
   }
   if (limits.retryMaxMs !== undefined) {
     const base = out.retryBaseMs ?? 30_000
