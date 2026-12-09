@@ -1,5 +1,5 @@
 import type { AccountRole, ChannelEvent, EventType } from '../types.ts'
-import type { DouyinChannel } from '../channel/contract.ts'
+import type { ChatMessage, DouyinChannel } from '../channel/contract.ts'
 import type { CreatorWatchFeature } from '../config/schema.ts'
 import type { Pipeline } from './pipeline.ts'
 import { classifyMention, mentionTypeOf } from './mention.ts'
@@ -363,15 +363,17 @@ export class AvatarDMWatcher extends Watcher {
   readonly id = 'AvatarDMWatcher'
   readonly account: AccountRole = 'avatar'
   private readonly cursors?: CursorStore
+  private readonly onError?: (error: unknown) => void
 
-  constructor(channel: DouyinChannel, ctx: WatcherContext, cursors?: CursorStore) {
+  constructor(channel: DouyinChannel, ctx: WatcherContext, cursors?: CursorStore, onError?: (error: unknown) => void) {
     super(channel, ctx)
     this.cursors = cursors
+    this.onError = onError
   }
 
   /**
-   * 真轮询：遍历会话 → 读消息 → 只产出「比游标新」且不是自己发的。
-   * 游标存 `dm:<conversationId>`，重启后从上次位置继续（补偿查询靠它，不靠重放）。
+   * 真轮询：先凭侧边栏最新消息 ID 跳过未变化/自己刚发的旧会话，仅打开有新消息的会话；
+   * 单会话异常隔离，绝不因某条陈年会话超时而丢弃其他会话已读出的新消息或错误推进游标。
    */
   async poll(): Promise<RawObservation[]> {
     const out: RawObservation[] = []
@@ -380,7 +382,20 @@ export class AvatarDMWatcher extends Watcher {
       if (conv.isGroup) continue // 群归 AvatarGroupWatcher
       const key = `dm:${conv.conversationId}`
       const cursor = this.cursors?.get(key)
-      const msgs = await this.channel.readMessages({ conversationId: conv.conversationId, limit: 20 })
+      // 侧边栏已带服务端最新消息 ID 且 <= 游标：直接跳过，不再无谓点击旧会话
+      if (cursor && conv.lastMessageId && conv.lastMessageId <= cursor) continue
+      // 侧边栏最新消息是机器人自己刚发的：直接同步游标并跳过打开
+      if (conv.lastMessageId && conv.lastSenderId && conv.lastSenderId === this.ctx.avatarUid) {
+        if (!cursor || conv.lastMessageId > cursor) this.cursors?.set(key, conv.lastMessageId)
+        continue
+      }
+      let msgs: ChatMessage[]
+      try {
+        msgs = await this.channel.readMessages({ conversationId: conv.conversationId, limit: 20 })
+      } catch (error) {
+        this.onError?.(error)
+        continue
+      }
       let newest = cursor
       for (const m of msgs) {
         const seq = m.seq ?? `${m.at ?? 0}`
@@ -432,26 +447,40 @@ export class AvatarGroupWatcher extends Watcher {
   readonly account: AccountRole = 'avatar'
   private readonly cursors?: CursorStore
   private readonly onMembers?: (groupId: string, members: Array<{ uid: string; name?: string }>) => void
+  private readonly onError?: (error: unknown) => void
 
   constructor(
     channel: DouyinChannel,
     ctx: WatcherContext,
     cursors?: CursorStore,
     onMembers?: (groupId: string, members: Array<{ uid: string; name?: string }>) => void,
+    onError?: (error: unknown) => void,
   ) {
     super(channel, ctx)
     this.cursors = cursors
     this.onMembers = onMembers
+    this.onError = onError
   }
 
-  /** 真轮询：群会话单独走一条游标，与私信互不影响 */
+  /** 真轮询：群会话单独走一条游标，跳过未变化群，单群异常隔离 */
   async poll(): Promise<RawObservation[]> {
     const out: RawObservation[] = []
     const convs = (await this.channel.listConversations({ limit: 30 })).filter((c) => c.isGroup)
     for (const conv of convs) {
       const key = `group:${conv.conversationId}`
       const cursor = this.cursors?.get(key)
-      const msgs = await this.channel.readMessages({ conversationId: conv.conversationId, limit: 20 })
+      if (cursor && conv.lastMessageId && conv.lastMessageId <= cursor) continue
+      if (conv.lastMessageId && conv.lastSenderId && conv.lastSenderId === this.ctx.avatarUid) {
+        if (!cursor || conv.lastMessageId > cursor) this.cursors?.set(key, conv.lastMessageId)
+        continue
+      }
+      let msgs: ChatMessage[]
+      try {
+        msgs = await this.channel.readMessages({ conversationId: conv.conversationId, limit: 20 })
+      } catch (error) {
+        this.onError?.(error)
+        continue
+      }
       let newest = cursor
       for (const m of msgs) {
         const seq = m.seq ?? `${m.at ?? 0}`
@@ -538,8 +567,8 @@ export class WatcherBus {
         onDiscoverError: (err) => opts.onPollError?.('OwnerCreatorWatcher:discover', err),
       }),
       new AvatarNotificationWatcher(opts.avatar, opts.ctx),
-      new AvatarDMWatcher(opts.avatar, opts.ctx, opts.cursors),
-      new AvatarGroupWatcher(opts.avatar, opts.ctx, opts.cursors, opts.onGroupMembers),
+      new AvatarDMWatcher(opts.avatar, opts.ctx, opts.cursors, (err) => opts.onPollError?.('AvatarDMWatcher', err)),
+      new AvatarGroupWatcher(opts.avatar, opts.ctx, opts.cursors, opts.onGroupMembers, (err) => opts.onPollError?.('AvatarGroupWatcher', err)),
     ]
   }
 
@@ -554,12 +583,14 @@ export class WatcherBus {
     return undefined
   }
 
-  start(pollIntervalMs = this.opts.pollIntervalMs ?? 60_000): void {
+  start(pollIntervalMs = this.opts.pollIntervalMs ?? 60_000, extra?: { chatPollIntervalMs?: number }): void {
     this.stop()
     const generation = this.generation
     const accountTails = new Map<AccountRole, Promise<void>>()
+    const chatInterval = extra?.chatPollIntervalMs ?? pollIntervalMs
     for (const w of this.watchers) {
       let polling = false
+      const intervalMs = (w.id === 'AvatarDMWatcher' || w.id === 'AvatarGroupWatcher') ? chatInterval : pollIntervalMs
       const tick = () => {
         if (polling || generation !== this.generation) return
         polling = true
@@ -581,7 +612,7 @@ export class WatcherBus {
         accountTails.set(w.account, task)
         this.active.add(task)
       }
-      const timer = setInterval(tick, pollIntervalMs)
+      const timer = setInterval(tick, intervalMs)
       tick()
       timer.unref?.()
       this.timers.push(timer)

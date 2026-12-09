@@ -259,6 +259,8 @@ export function createBrowserChannel(opts: BrowserChannelOptions): BrowserChanne
           conversationId: String(it.conversationId ?? ''),
           name: it.name ? String(it.name) : undefined,
           isGroup: it.isGroup === true,
+          ...(it.lastMessageId ? { lastMessageId: String(it.lastMessageId) } : {}),
+          ...(it.lastSenderId ? { lastSenderId: String(it.lastSenderId) } : {}),
         }))
         // 页面没给出稳定 ID 的会话直接丢弃：用昵称当 ID 会造成"给错人发消息"
         .filter((c) => c.conversationId.length > 0)

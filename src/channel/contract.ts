@@ -53,6 +53,10 @@ export interface ConversationRow {
   name?: string
   isGroup: boolean
   unread?: number
+  /** 侧边栏最新一条服务端消息 ID（用于增量跳过未变化会话） */
+  lastMessageId?: string
+  /** 侧边栏最新一条消息发送者 UID（自己刚发的直接跳过打开） */
+  lastSenderId?: string
 }
 
 export interface ChatMessage {

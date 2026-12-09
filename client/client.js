@@ -212,6 +212,53 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
       disabled: { label: '停用', cls: 'err', desc: '全部停止' },
     }
 
+    const MODE_OPTIONS = [
+      ['inherit', '跟随全局模式'],
+      ['observe', '观察（仅记录）'],
+      ['draft', '草稿（仅生成草稿）'],
+      ['approval', '审批（人工批准发送）'],
+      ['auto', '自动（命中直接回复）'],
+      ['disabled', '停用'],
+    ]
+
+    const SCOPE_OPTIONS = [
+      ['ids', '仅指定作品 ID'],
+      ['latest', '自动监控最新 N 条'],
+      ['window', '自动监控最近 N 天'],
+      ['all', '监控主号全部作品'],
+    ]
+
+    const TRIGGER_LABELS = {
+      question_only: '仅提问类评论',
+      all: '全部新评论',
+      mention_only: '仅被 @ 提及',
+    }
+
+    const EVENT_TYPE_LABELS = {
+      'dm.received': '私信消息',
+      'group.mention': '群聊被 @',
+      'group.received': '群聊消息',
+      'comment.created': '作品新评论',
+      'comment.replied': '评论被回复',
+      'owner.mention': '主号被 @',
+      'owner.comment.replied': '主号评论被回',
+      'avatar.mention': '小号被 @',
+    }
+
+    const ROLE_LABELS = { owner: '主号', avatar: '小号', member: '成员', admin: '管理员' }
+    const STATUS_LABELS = { recorded: '已记录', ignored: '已忽略', handled: '已处理', pending: '待审核', approved: '已批准', rejected: '已拒绝', sent: '已发送', failed: '发送失败', uncertain: '待确认' }
+    const CONFIDENCE_LABELS = { high: '高', medium: '中', low: '低' }
+    const STAGE_LABELS = { normalize: '感知', trigger: '规则判断', route: '入队', reply: '生成回复', send: '发送' }
+    const labelOf = (map, k) => (k && map[k]) || k || '—'
+
+    function ModeSelect({ value, onChange, ariaLabel }) {
+      return h(
+        'select',
+        { className: 'dy-select', value: value || 'inherit', 'aria-label': ariaLabel, onChange: (e) => onChange(e.target.value) },
+        MODE_OPTIONS.map(([k, lbl]) => h('option', { key: k, value: k }, lbl)),
+      )
+    }
+
     const TABS = [
       { id: 'overview', label: '总览' },
       { id: 'drafts', label: '待审核草稿' },
@@ -277,9 +324,9 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
                       'tr',
                       { key: e.id },
                       h('td', null, fmtTime(e.at)),
-                      h('td', null, h('code', { className: 'dy-code' }, e.type)),
-                      h('td', null, e.received_by || '—'),
-                      h('td', null, e.status || '—'),
+                      h('td', null, h('span', { className: 'dy-pill' }, labelOf(EVENT_TYPE_LABELS, e.type))),
+                      h('td', null, labelOf(ROLE_LABELS, e.received_by)),
+                      h('td', null, labelOf(STATUS_LABELS, e.status)),
                       h('td', null, h('code', { className: 'dy-code' }, last.reason || last.decision || '—')),
                       h(
                         'td',
@@ -410,7 +457,6 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
 
       if (!draftCfg) return h('div', { className: 'dy-card dy-sub' }, '配置加载中…')
       const set = (p, v) => setDraftCfg((cur) => setPath(cur, p, v))
-      const modeOpts = ['inherit', 'observe', 'draft', 'approval', 'auto', 'disabled']
 
       const effectiveListMode = (feat) => {
         const m = feat && feat.listMode
@@ -426,6 +472,19 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
       const grpListMode = effectiveListMode(grp)
       const matrix = getPath(draftCfg, 'features.triggers.' + triggerScope) || {}
       const setRule = (cond, key, val) => set('features.triggers.' + triggerScope + '.' + cond + '.' + key, val)
+      const setAllRulesInherit = () => {
+        setDraftCfg((cur) => {
+          let next = clone(cur)
+          const base = 'features.triggers.' + triggerScope + '.'
+          for (const cond of ['anyoneMentionsOwner', 'ownerMentionsAvatar', 'anyoneMentionsAvatar', 'newComment', 'questionComment', 'replyToOwnerComment', 'replyToAvatarComment']) {
+            next = setPath(next, base + cond + '.mode', 'inherit')
+            next = setPath(next, base + cond + '.approvalRequired', false)
+          }
+          if (triggerScope === 'ownerWorks') next = setPath(next, 'features.creatorWatch.mode', 'inherit')
+          return next
+        })
+        toast('已将当前范围所有评论规则设为「跟随全局模式」，点击底部「保存设置」生效', 'ok')
+      }
       const isDirectAll = Boolean(matrix.newComment && matrix.newComment.enabled)
       const isDirectQuestion = !isDirectAll && Boolean(matrix.questionComment && matrix.questionComment.enabled)
       const isMentionOnly = !isDirectAll && !isDirectQuestion
@@ -484,11 +543,10 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
           h(
             'div',
             { className: 'dy-card' },
-            h('h3', null, '私信（Avatar）'),
+            h('h3', null, '私信设置（小号）'),
             h(Row, { title: '开启私信监听' }, h(Switch, { on: Boolean(pm.enabled), onChange: (v) => set('features.privateMessage.enabled', v) })),
-            h(Row, { title: '私信模式' },
-              h('select', { className: 'dy-select', value: pm.mode || 'inherit', onChange: (e) => set('features.privateMessage.mode', e.target.value) },
-                modeOpts.map((m) => h('option', { key: m, value: m }, m)))),
+            h(Row, { title: '私信执行模式' },
+              h(ModeSelect, { value: pm.mode, ariaLabel: '私信执行模式', onChange: (v) => set('features.privateMessage.mode', v) })),
             h(Row, { title: '允许回复对象' },
               h('label', { className: 'dy-flex' }, h(Switch, { on: Boolean(pm.allowOwner), onChange: (v) => set('features.privateMessage.allowOwner', v) }), '主人'),
               h('label', { className: 'dy-flex' }, h(Switch, { on: Boolean(pm.allowStrangers), onChange: (v) => set('features.privateMessage.allowStrangers', v) }), '陌生人'),
@@ -512,7 +570,7 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
           h(
             'div',
             { className: 'dy-card' },
-            h('h3', null, '群聊（Avatar）'),
+            h('h3', null, '群聊设置（小号）'),
             h(Row, { title: '开启群聊监听' }, h(Switch, { on: Boolean(grp.enabled), onChange: (v) => set('features.group.enabled', v) })),
             h(Row, { title: '群聊触发方式', desc: '在“仅被 @ 才回”和“无需 @ 全部回”间切换' },
               h(
@@ -522,9 +580,8 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
                 h('button', { type: 'button', className: cx(grp.mentionOnly === false && 'on'), onClick: () => set('features.group.mentionOnly', false) }, '无需 @ 全部回复'),
               ),
             ),
-            h(Row, { title: '群聊模式' },
-              h('select', { className: 'dy-select', value: grp.mode || 'inherit', onChange: (e) => set('features.group.mode', e.target.value) },
-                modeOpts.map((m) => h('option', { key: m, value: m }, m)))),
+            h(Row, { title: '群聊执行模式' },
+              h(ModeSelect, { value: grp.mode, ariaLabel: '群聊执行模式', onChange: (v) => set('features.group.mode', v) })),
             h(Row, { title: '群聊名单模式', desc: '切换模式不会清空已填名单' },
               h(
                 'div',
@@ -549,14 +606,19 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
             '评论触发策略（可视化开关）',
             h(
               'div',
-              { className: 'dy-seg', role: 'group', 'aria-label': '评论规则范围' },
-              h('button', { type: 'button', className: cx(triggerScope === 'ownerWorks' && 'on'), onClick: () => setTriggerScope('ownerWorks') }, '主账号作品'),
-              h('button', { type: 'button', className: cx(triggerScope === 'otherWorks' && 'on'), onClick: () => setTriggerScope('otherWorks') }, '他人作品'),
+              { className: 'dy-flex' },
+              h('button', { type: 'button', className: 'dy-btn sm', onClick: setAllRulesInherit }, '一键全部跟随全局模式'),
+              h(
+                'div',
+                { className: 'dy-seg', role: 'group', 'aria-label': '评论规则范围' },
+                h('button', { type: 'button', className: cx(triggerScope === 'ownerWorks' && 'on'), onClick: () => setTriggerScope('ownerWorks') }, '主账号作品'),
+                h('button', { type: 'button', className: cx(triggerScope === 'otherWorks' && 'on'), onClick: () => setTriggerScope('otherWorks') }, '他人作品'),
+              ),
             ),
           ),
           h(Row, {
             title: triggerScope === 'ownerWorks' ? '启用「主账号作品」评论触发' : '启用「他人作品」评论触发',
-            desc: triggerScope === 'otherWorks' ? '注意：他人作品下别人 @ 主账号受限于 V9 新版通知面板未适配，主账号自己作品下完整可用' : '关闭后该范围下的所有评论规则均不触发',
+            desc: triggerScope === 'otherWorks' ? '开启后在他人作品下按下方规则触发；主账号作品下完整支持' : '关闭后该范围下的所有评论规则均不触发',
           }, h(Switch, { on: Boolean(getPath(draftCfg, 'features.triggers.scopes.' + triggerScope)), onChange: (v) => set('features.triggers.scopes.' + triggerScope, v) })),
           h(Row, { title: '回复方式快捷切换', desc: '一键在“仅被 @ 才回”和“直接回复别人评论”之间切换' },
             h(
@@ -573,24 +635,31 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
             h(
               'div',
               null,
-              h(Row, { title: '有人 @ 主账号时，机器人主动回复', desc: '开启后别人 @ 大号，小号直接代回（anyoneMentionsOwner）' },
-                h(Switch, { on: Boolean(matrix.anyoneMentionsOwner && matrix.anyoneMentionsOwner.enabled), onChange: (v) => setRule('anyoneMentionsOwner', 'enabled', v) })),
-              h(Row, { title: '主账号 @ 机器人时触发回复', desc: '大号主动 @ 小号召唤回复（ownerMentionsAvatar）' },
-                h(Switch, { on: Boolean(matrix.ownerMentionsAvatar && matrix.ownerMentionsAvatar.enabled), onChange: (v) => setRule('ownerMentionsAvatar', 'enabled', v) })),
-              h(Row, { title: '网友 @ 机器人时回复', desc: '任何人 @ 小号触发（anyoneMentionsAvatar）' },
-                h(Switch, { on: Boolean(matrix.anyoneMentionsAvatar && matrix.anyoneMentionsAvatar.enabled), onChange: (v) => setRule('anyoneMentionsAvatar', 'enabled', v) })),
+              h(Row, { title: '有人 @ 主账号时，小号主动代回', desc: '别人 @ 大号时由小号直接代为回复' },
+                h(Switch, { on: Boolean(matrix.anyoneMentionsOwner && matrix.anyoneMentionsOwner.enabled), onChange: (v) => setRule('anyoneMentionsOwner', 'enabled', v) }),
+                h(ModeSelect, { value: matrix.anyoneMentionsOwner && matrix.anyoneMentionsOwner.mode, ariaLabel: '有人@主账号模式', onChange: (v) => setRule('anyoneMentionsOwner', 'mode', v) })),
+              h(Row, { title: '主账号 @ 小号时触发回复', desc: '大号主动 @ 小号召唤回复' },
+                h(Switch, { on: Boolean(matrix.ownerMentionsAvatar && matrix.ownerMentionsAvatar.enabled), onChange: (v) => setRule('ownerMentionsAvatar', 'enabled', v) }),
+                h(ModeSelect, { value: matrix.ownerMentionsAvatar && matrix.ownerMentionsAvatar.mode, ariaLabel: '主账号@小号模式', onChange: (v) => setRule('ownerMentionsAvatar', 'mode', v) })),
+              h(Row, { title: '网友 @ 小号时触发回复', desc: '任何人 @ 小号时触发回复' },
+                h(Switch, { on: Boolean(matrix.anyoneMentionsAvatar && matrix.anyoneMentionsAvatar.enabled), onChange: (v) => setRule('anyoneMentionsAvatar', 'enabled', v) }),
+                h(ModeSelect, { value: matrix.anyoneMentionsAvatar && matrix.anyoneMentionsAvatar.mode, ariaLabel: '网友@小号模式', onChange: (v) => setRule('anyoneMentionsAvatar', 'mode', v) })),
             ),
             h(
               'div',
               null,
-              h(Row, { title: '直接回复全部新评论', desc: '无需 @，直接回复作品下新评论（newComment）' },
-                h(Switch, { on: Boolean(matrix.newComment && matrix.newComment.enabled), onChange: (v) => setRule('newComment', 'enabled', v) })),
-              h(Row, { title: '直接回复提问类评论', desc: '无需 @，仅回复疑问/提问评论（questionComment）' },
-                h(Switch, { on: Boolean(matrix.questionComment && matrix.questionComment.enabled), onChange: (v) => setRule('questionComment', 'enabled', v) })),
-              h(Row, { title: '回复了主号 / 机器人评论时触发' },
-                h('label', { className: 'dy-flex' }, h(Switch, { on: Boolean(matrix.replyToOwnerComment && matrix.replyToOwnerComment.enabled), onChange: (v) => setRule('replyToOwnerComment', 'enabled', v) }), '回大号'),
-                h('label', { className: 'dy-flex' }, h(Switch, { on: Boolean(matrix.replyToAvatarComment && matrix.replyToAvatarComment.enabled), onChange: (v) => setRule('replyToAvatarComment', 'enabled', v) }), '回小号'),
-              ),
+              h(Row, { title: '直接回复全部新评论', desc: '无需 @，直接回复作品下新评论' },
+                h(Switch, { on: Boolean(matrix.newComment && matrix.newComment.enabled), onChange: (v) => setRule('newComment', 'enabled', v) }),
+                h(ModeSelect, { value: matrix.newComment && matrix.newComment.mode, ariaLabel: '全部新评论模式', onChange: (v) => setRule('newComment', 'mode', v) })),
+              h(Row, { title: '直接回复提问类评论', desc: '无需 @，仅回复疑问或提问类评论' },
+                h(Switch, { on: Boolean(matrix.questionComment && matrix.questionComment.enabled), onChange: (v) => setRule('questionComment', 'enabled', v) }),
+                h(ModeSelect, { value: matrix.questionComment && matrix.questionComment.mode, ariaLabel: '提问类评论模式', onChange: (v) => setRule('questionComment', 'mode', v) })),
+              h(Row, { title: '回复大号评论时触发', desc: '有人回复主账号发的评论' },
+                h(Switch, { on: Boolean(matrix.replyToOwnerComment && matrix.replyToOwnerComment.enabled), onChange: (v) => setRule('replyToOwnerComment', 'enabled', v) }),
+                h(ModeSelect, { value: matrix.replyToOwnerComment && matrix.replyToOwnerComment.mode, ariaLabel: '回复大号评论模式', onChange: (v) => setRule('replyToOwnerComment', 'mode', v) })),
+              h(Row, { title: '回复小号评论时触发', desc: '有人回复机器人发的评论' },
+                h(Switch, { on: Boolean(matrix.replyToAvatarComment && matrix.replyToAvatarComment.enabled), onChange: (v) => setRule('replyToAvatarComment', 'enabled', v) }),
+                h(ModeSelect, { value: matrix.replyToAvatarComment && matrix.replyToAvatarComment.mode, ariaLabel: '回复小号评论模式', onChange: (v) => setRule('replyToAvatarComment', 'mode', v) })),
             ),
           ),
         ),
@@ -600,11 +669,13 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
           h(
             'div',
             { className: 'dy-card' },
-            h('h3', null, '主人作品监控与主号屏蔽（CreatorWatch）'),
+            h('h3', null, '主人作品监控与主号屏蔽'),
             h(Row, { title: '开启作品评论监听' }, h(Switch, { on: Boolean(getPath(draftCfg, 'features.creatorWatch.enabled')), onChange: (v) => set('features.creatorWatch.enabled', v) })),
+            h(Row, { title: '作品监控模式' },
+              h(ModeSelect, { value: getPath(draftCfg, 'features.creatorWatch.mode'), ariaLabel: '作品监控模式', onChange: (v) => set('features.creatorWatch.mode', v) })),
             h(Row, { title: '作品发现范围' },
               h('select', { className: 'dy-select', value: getPath(draftCfg, 'features.creatorWatch.scope') || 'ids', onChange: (e) => set('features.creatorWatch.scope', e.target.value) },
-                ['ids', 'latest', 'window', 'all'].map((s) => h('option', { key: s, value: s }, s))),
+                SCOPE_OPTIONS.map(([k, lbl]) => h('option', { key: k, value: k }, lbl))),
               h('span', { className: 'dy-sub' }, '最新条数'),
               h('input', { className: 'dy-input sm', type: 'number', value: getPath(draftCfg, 'features.creatorWatch.latestCount') ?? 5, onChange: (e) => set('features.creatorWatch.latestCount', Number(e.target.value || 1)) }),
             ),
@@ -621,8 +692,8 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
             'div',
             { className: 'dy-card' },
             h('h3', null, '记忆、人格生成与视频理解'),
-            h(Row, { title: '长期记忆（BM25）' }, h(Switch, { on: Boolean(getPath(draftCfg, 'memory.enabled')), onChange: (v) => set('memory.enabled', v) })),
-            h(Row, { title: '聊天中自动生成记忆', desc: '每轮对话规则抽取 + 模型主动调用 douyin_remember（按会话隔离）' },
+            h(Row, { title: '长期记忆检索' }, h(Switch, { on: Boolean(getPath(draftCfg, 'memory.enabled')), onChange: (v) => set('memory.enabled', v) })),
+            h(Row, { title: '聊天中自动生成记忆', desc: '每轮对话自动提炼记忆（按联系人/群隔离，不串话）' },
               h(Switch, { on: Boolean(getPath(draftCfg, 'memory.automaticExtraction')), onChange: (v) => set('memory.automaticExtraction', v) })),
             h(Row, { title: '允许主人在聊天中生成/修改人格', desc: '仅限主账号私信生效，绝不对陌生人/群聊/评论开放，可随时回滚' },
               h(Switch, { on: Boolean(getPath(draftCfg, 'policy.allowOwnerChatPersona')), onChange: (v) => set('policy.allowOwnerChatPersona', v) })),
@@ -630,7 +701,7 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
               h('label', { className: 'dy-flex' }, h(Switch, { on: Boolean(getPath(draftCfg, 'relationship.enabled')), onChange: (v) => set('relationship.enabled', v) }), '关系'),
               h('label', { className: 'dy-flex' }, h(Switch, { on: Boolean(getPath(draftCfg, 'mood.enabled')), onChange: (v) => set('mood.enabled', v) }), '情绪'),
             ),
-            h(Row, { title: '媒体与视觉理解（V13）' },
+            h(Row, { title: '媒体与视觉理解' },
               h('label', { className: 'dy-flex' }, h(Switch, { on: Boolean(getPath(draftCfg, 'media.enabled')), onChange: (v) => set('media.enabled', v) }), '启用媒体'),
               h('label', { className: 'dy-flex' }, h(Switch, { on: Boolean(getPath(draftCfg, 'media.visualUnderstanding')), onChange: (v) => set('media.visualUnderstanding', v) }), '视觉看图'),
             ),
@@ -713,8 +784,8 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
                   'div',
                   { className: 'dy-flex', style: { justifyContent: 'space-between' } },
                   h('div', { className: 'dy-flex' },
-                    h('code', { className: 'dy-code' }, e.type),
-                    h('span', { className: 'dy-sub' }, fmtTime(e.at), ' · 接收=', e.received_by, ' · 状态=', e.status, ' · 可信度=', e.confidence),
+                    h('span', { className: 'dy-pill' }, labelOf(EVENT_TYPE_LABELS, e.type)),
+                    h('span', { className: 'dy-sub' }, fmtTime(e.at), ' · 接收=', labelOf(ROLE_LABELS, e.received_by), ' · 状态=', labelOf(STATUS_LABELS, e.status), ' · 可信度=', labelOf(CONFIDENCE_LABELS, e.confidence)),
                   ),
                   e.status === 'recorded' && mode === 'draft'
                     ? h('button', { type: 'button', className: 'dy-btn sm', onClick: () => onDraftEvent(e.id) }, '生成草稿')
@@ -725,7 +796,7 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
                   'div',
                   { className: 'dy-flex', style: { marginTop: 8 } },
                   ((e.audit) || []).map((a, idx) =>
-                    h('span', { key: idx, className: 'dy-pill' }, a.stage, ' · ', a.decision, a.reason ? ' · ' + a.reason : ''),
+                    h('span', { key: idx, className: 'dy-pill' }, labelOf(STAGE_LABELS, a.stage), ' · ', a.decision, a.reason ? ' · ' + a.reason : ''),
                   ),
                 ),
               ),
@@ -808,7 +879,7 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
                 h(
                   'div',
                   { className: 'dy-flex' },
-                  members.items.map((m) => h('span', { key: m.uid, className: 'dy-pill' }, m.name || m.uid, ' (', m.role || 'member', ')')),
+                  members.items.map((m) => h('span', { key: m.uid, className: 'dy-pill' }, m.name || m.uid, '（', labelOf(ROLE_LABELS, m.role || 'member'), '）')),
                 ),
               )
             : null,
@@ -816,7 +887,7 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
         h(
           'div',
           { className: 'dy-card' },
-          h('h3', null, '主人作品监控', h('span', { className: 'dy-sub' }, '范围=', works.scope || '—', ' · 触发=', works.trigger || '—')),
+          h('h3', null, '主人作品监控', h('span', { className: 'dy-sub' }, '范围=', (SCOPE_OPTIONS.find(([k]) => k === works.scope) || ['', works.scope || '—'])[1], ' · 触发=', labelOf(TRIGGER_LABELS, works.trigger))),
           h(
             'table',
             { className: 'dy-table' },

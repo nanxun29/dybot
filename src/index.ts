@@ -478,7 +478,9 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
           retryTimer.unref?.()
         }
         if (!disposed && (b.owner.kind !== 'unavailable' || b.avatar.kind !== 'unavailable')) {
-          busRef.start(Math.max(60_000, config.features.creatorWatch.pollingIntervalSeconds * 1000))
+          busRef.start(Math.max(30_000, config.features.creatorWatch.pollingIntervalSeconds * 1000), {
+            chatPollIntervalMs: 15_000,
+          })
         }
       })()
       return startup

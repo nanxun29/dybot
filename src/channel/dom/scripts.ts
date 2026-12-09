@@ -48,13 +48,25 @@ const commentFiberHelpers = `
 export function readCommentsScript(limit = 20): string {
   return guard(`
     ${commentFiberHelpers}
-    const nodes = [...document.querySelectorAll('${selectorFor('commentItem').replace(/'/g, "\\'")}')].slice(0, ${limit});
-    const items = nodes.map((n) => {
+    const nodes = [...document.querySelectorAll('${selectorFor('commentItem').replace(/'/g, "\\'")}')];
+    const seen = new Set();
+    const items = [];
+    for (const n of nodes) {
+      if (items.length >= ${limit}) break;
       const textNode = n.querySelector('${selectorFor('commentText').replace(/'/g, "\\'")}');
       const attrs = {};
       for (const a of n.attributes) attrs[a.name] = String(a.value).slice(0, 80);
       const raw = n.innerHTML || '';
       const info = readCommentFiber(n);
+      const cid = commentIdOf(n, info) || attrs['data-e2e-id'] || '';
+      // 同条评论常有 6-8 层嵌套子节点命中选择器：必须先按 cid 去重再截断 limit，否则前几条老评论会挤占全部名额
+      if (cid) {
+        if (seen.has(cid)) continue;
+        seen.add(cid);
+      } else if (!info) {
+        // 无 cid 且无 Fiber commentInfo 的碎片节点（如“作者”徽标）不入列表
+        continue;
+      }
       const textExtra =
         info && Array.isArray(info.textExtra)
           ? info.textExtra
@@ -70,8 +82,8 @@ export function readCommentsScript(limit = 20): string {
             : [];
       const repliedAuthorIds = [...new Set(inlineReplies.map((r) => String(r && r.user && r.user.uid || '')).filter(Boolean))];
       const domText = ((textNode ? textNode.innerText : n.innerText) || '').replace(/\\s+/g, ' ').slice(0, 300);
-      return {
-        commentId: commentIdOf(n, info) || attrs['data-e2e-id'] || '',
+      items.push({
+        commentId: cid,
         authorId: String((info && info.user && info.user.uid) || n.getAttribute('data-user-id') || ''),
         authorName: String((info && info.user && info.user.nickname) || n.getAttribute('data-nickname') || ''),
         text: String((info && info.text) || domText).replace(/\\s+/g, ' ').slice(0, 300),
@@ -80,8 +92,8 @@ export function readCommentsScript(limit = 20): string {
         hasTextExtra: mentionIds.length > 0 || /text_extra|mentioned|data-user-id/i.test(raw),
         replyCountText: (info && typeof info.replyTotal === 'number') ? String(info.replyTotal) : (((n.innerText || '').match(/(\\d+)\\s*条回复/) || [])[1] || null),
         hasReply: Boolean(n.querySelector('${selectorFor('commentReplyBtn').replace(/'/g, "\\'")}'))
-      };
-    });
+      });
+    }
     return JSON.stringify({ ok: true, count: items.length, items });
   `)
 }
@@ -415,11 +427,16 @@ export function readChatRowsScript(limit = 20): string {
     }
     return JSON.stringify({
       ok: true,
-      items: rows.map((n) => ({
-        conversationId: conversationIdFor(n),
-        name: (n.innerText || '').replace(/\\s+/g, ' ').slice(0, 60),
-        isGroup: conversationFor(n) ? conversationFor(n).type === 2 : Boolean(n.querySelector('[class*="group"]'))
-      }))
+      items: rows.map((n) => {
+        const conv = conversationFor(n);
+        return {
+          conversationId: conversationIdFor(n),
+          name: (n.innerText || '').replace(/\\s+/g, ' ').slice(0, 60),
+          isGroup: conv ? conv.type === 2 : Boolean(n.querySelector('[class*="group"]')),
+          lastMessageId: String((conv && conv.lastMessage && (conv.lastMessage.serverId || conv.lastMessage.id)) || ''),
+          lastSenderId: String((conv && conv.lastMessage && conv.lastMessage.sender) || ''),
+        };
+      })
     });
   `)
 }

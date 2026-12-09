@@ -4,7 +4,7 @@ import { openDb } from '../../src/store/db.ts'
 import { createMockChannel } from '../../src/channel/mock-adapter.ts'
 import { Pipeline } from '../../src/runtime/pipeline.ts'
 import { Scheduler } from '../../src/runtime/scheduler.ts'
-import { AvatarGroupWatcher, AvatarNotificationWatcher, OwnerCreatorWatcher, OwnerNotificationWatcher, WatcherBus } from '../../src/runtime/watchers.ts'
+import { AvatarDMWatcher, AvatarGroupWatcher, AvatarNotificationWatcher, OwnerCreatorWatcher, OwnerNotificationWatcher, WatcherBus } from '../../src/runtime/watchers.ts'
 import { DEFAULT_CONFIG } from '../../src/config/schema.ts'
 
 const ctxIds = { ownerUid: '1001', avatarUid: '2002' }
@@ -181,4 +181,50 @@ test('同账号感知器串行操作页面，两个账号仍可同时轮询', as
     assert.equal(overlap, false)
     assert.equal(bothAccounts, true)
   } finally { clearTimeout(deadline); bus.stop(); db.close() }
+})
+
+test('AvatarDMWatcher：跳过未变化/自己刚发会话，且单会话超时不丢弃其他会话新消息', async () => {
+  const cursorsMap = new Map<string, string>([
+    ['dm:c-unchanged', '100'],
+    ['dm:c-new', '200'],
+    ['dm:c-timeout', '300'],
+  ])
+  const cursors = {
+    get: (k: string) => cursorsMap.get(k),
+    set: (k: string, v: string) => { cursorsMap.set(k, v) },
+  }
+  const opened: string[] = []
+  const errors: unknown[] = []
+  const ch = {
+    ...createMockChannel({ role: 'avatar' }),
+    async listConversations() {
+      return [
+        { conversationId: 'c-unchanged', name: '旧会话', isGroup: false, lastMessageId: '100', lastSenderId: 'u1' },
+        { conversationId: 'c-self', name: '自己刚发', isGroup: false, lastMessageId: '150', lastSenderId: 'bot' },
+        { conversationId: 'c-new', name: '有新消息', isGroup: false, lastMessageId: '205', lastSenderId: 'u2' },
+        { conversationId: 'c-timeout', name: '慢会话', isGroup: false, lastMessageId: '305', lastSenderId: 'u3' },
+      ]
+    },
+    async readMessages({ conversationId }: { conversationId: string }) {
+      opened.push(conversationId)
+      if (conversationId === 'c-timeout') throw new Error('E_TIMEOUT')
+      if (conversationId === 'c-new') {
+        return [{ seq: '205', senderId: 'u2', text: '新私信', at: 1000 }]
+      }
+      return []
+    },
+  }
+  const watcher = new AvatarDMWatcher(ch, { ownerUid: 'u2', avatarUid: 'bot' }, cursors, (e) => errors.push(e))
+  const raws = await watcher.poll()
+
+  // 未变化和自己刚发的绝不点开
+  assert.deepEqual(opened, ['c-new', 'c-timeout'])
+  // 即使后面的 c-timeout 抛错，c-new 读到的新私信依然完整产出不丢失
+  assert.equal(raws.length, 1)
+  assert.equal(raws[0].text, '新私信')
+  assert.equal(errors.length, 1)
+  // 游标更新正确：c-self 同步到 150，c-new 推进到 205，c-timeout 保持 300 不跳过
+  assert.equal(cursorsMap.get('dm:c-self'), '150')
+  assert.equal(cursorsMap.get('dm:c-new'), '205')
+  assert.equal(cursorsMap.get('dm:c-timeout'), '300')
 })

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { runInNewContext, Script } from 'node:vm'
-import { readChatRowsScript, openConversationScript, findConversationScript, readCurrentChatScript, readMessagesScript, readNotificationsScript, verifyChatSendScript, focusInputScript, prepareChatSendScript, submitChatScript, findCommentByIdScript, prepareCommentReplyScript, verifyCommentSentScript, detectChallengeScript, submitCommentReplyScript } from '../../src/channel/dom/scripts.ts'
+import { readChatRowsScript, readCommentsScript, openConversationScript, findConversationScript, readCurrentChatScript, readMessagesScript, readNotificationsScript, verifyChatSendScript, focusInputScript, prepareChatSendScript, submitChatScript, findCommentByIdScript, prepareCommentReplyScript, verifyCommentSentScript, detectChallengeScript, submitCommentReplyScript } from '../../src/channel/dom/scripts.ts'
 import { createBrowserChannel } from '../../src/channel/browser-adapter.ts'
 
 function fixture() {
@@ -302,4 +302,33 @@ test('BrowserChannel.send(comment) 优先走真实 page.click，命中二级验�
   ])
   // 确保 submitCommentReplyScript(false) 可正常编译
   assert.doesNotThrow(() => new Script(submitCommentReplyScript(false)))
+})
+
+test('readCommentsScript：先按 commentId 去重再截断 limit，嵌套重复节点与无 cid 碎片不挤占名额', () => {
+  const makeNode = (cid: string | null, uid: string, text: string) => ({
+    attributes: [],
+    innerHTML: '',
+    innerText: text,
+    getAttribute: () => null,
+    querySelector: () => null,
+    ...(cid
+      ? {
+          __reactFiber$c: {
+            memoizedProps: { commentInfo: { cid, text, user: { uid, nickname: `用户${uid}` }, textExtra: [{ uid: 'bot-1' }] } },
+            return: null,
+          },
+        }
+      : {}),
+  })
+  // 模拟每条老评论有 6 个嵌套 DOM 节点 + 碎片“作者”标签，最后第 3 条才是新 @ 评论
+  const nodes = [
+    ...Array.from({ length: 6 }, () => makeNode('c1', 'u1', '老评论1')),
+    makeNode(null, '', '作者'),
+    ...Array.from({ length: 6 }, () => makeNode('c2', 'u2', '老评论2')),
+    makeNode('c3', 'owner-1', '@西街长安 新评论'),
+  ]
+  const res = JSON.parse(runInNewContext(readCommentsScript(3), { document: { querySelectorAll: () => nodes } }))
+  assert.equal(res.ok, true)
+  assert.deepEqual(res.items.map((x: { commentId: string }) => x.commentId), ['c1', 'c2', 'c3'])
+  assert.deepEqual(res.items[2].mentionIds, ['bot-1'])
 })

@@ -52,6 +52,8 @@ const nativeReferences = String.raw`(() => {
       nativeId: row.getAttribute('data-conversation-id') || row.getAttribute('data-id') || conversation?.id || '',
       name: rawName.replace(/\s+/g, ' ').trim(),
       isGroup: conversation?.type === 2,
+      lastMessageId: String(conversation?.lastMessage?.serverId || conversation?.lastMessage?.id || ''),
+      lastSenderId: String(conversation?.lastMessage?.sender || ''),
     };
   });
   return JSON.stringify({ ok: true, items });
@@ -125,7 +127,7 @@ export async function createUpstreamChannel(options: Omit<BrowserChannelOptions,
     for (const role of ['main', 'notify', 'dm'] as PageRole[]) pages.set(role, playwrightPageOps(await upstream.page(role)))
     const main = createBrowserChannel({ ...options, page: pages.get('main')! })
     const dm = createBrowserChannel({ ...options, page: pages.get('dm')! })
-    const references = new Map<string, { opaqueId: string; nativeId: string; name: string; isGroup: boolean }>()
+    const references = new Map<string, { opaqueId: string; nativeId: string; name: string; isGroup: boolean; lastMessageId?: string; lastSenderId?: string }>()
     const check = (result: JsonObject, name: string) => {
       if (result?.ok !== true) throw new NotSupportedError(`${name}: ${result?.code ?? result?.error ?? 'upstream_failed'}`)
       return result
@@ -154,9 +156,16 @@ export async function createUpstreamChannel(options: Omit<BrowserChannelOptions,
     }
     const now = options.now ?? (() => Date.now())
     let lastListCache: { at: number; limit: number } | undefined
+    const toConversationRow = (row: { nativeId: string; name: string; isGroup: boolean; lastMessageId?: string; lastSenderId?: string }): ConversationRow => ({
+      conversationId: row.nativeId,
+      name: row.name,
+      isGroup: row.isGroup,
+      ...(row.lastMessageId ? { lastMessageId: row.lastMessageId } : {}),
+      ...(row.lastSenderId ? { lastSenderId: row.lastSenderId } : {}),
+    })
     const list = async (limit = 30, force = false): Promise<ConversationRow[]> => {
       if (!force && lastListCache && now() - lastListCache.at < LIST_CACHE_TTL_MS && lastListCache.limit >= limit && references.size > 0) {
-        return [...references.values()].slice(0, limit).map(row => ({ conversationId: row.nativeId, name: row.name, isGroup: row.isGroup }))
+        return [...references.values()].slice(0, limit).map(toConversationRow)
       }
       await ensureDmTop()
       const result = check(await upstream.invoke('dmList', { limit }), 'upstream.dmList')
@@ -176,10 +185,17 @@ export async function createUpstreamChannel(options: Omit<BrowserChannelOptions,
         // Matching parallel views is only for preserving native IDs. Ambiguous names never become identities.
         if (matches.length !== 1 || resultRows.filter((item: JsonObject) => item.normalizedName === row.normalizedName).length !== 1) continue
         const item = matches[0]
-        references.set(item.nativeId, { opaqueId: row.id ?? row.conversationId, nativeId: item.nativeId, name: row.normalizedName, isGroup: item.isGroup })
+        references.set(item.nativeId, {
+          opaqueId: row.id ?? row.conversationId,
+          nativeId: item.nativeId,
+          name: row.normalizedName,
+          isGroup: item.isGroup,
+          lastMessageId: item.lastMessageId ? String(item.lastMessageId) : undefined,
+          lastSenderId: item.lastSenderId ? String(item.lastSenderId) : undefined,
+        })
       }
       lastListCache = { at: now(), limit }
-      return [...references.values()].slice(0, limit).map(row => ({ conversationId: row.nativeId, name: row.name, isGroup: row.isGroup }))
+      return [...references.values()].slice(0, limit).map(toConversationRow)
     }
     const reference = async (id: string, force = false) => {
       if (!force && lastListCache && now() - lastListCache.at < LIST_CACHE_TTL_MS) {
