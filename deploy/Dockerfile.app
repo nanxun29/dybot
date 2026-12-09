@@ -24,10 +24,19 @@ USER dybot
 # Install the pinned host before copying application code; source changes do not reinstall DSH.
 RUN if [ -z "$DSH_PACKAGE" ]; then \
       echo "ERROR: 必须传 --build-arg DSH_PACKAGE=<dsh 包名@版本>" >&2; exit 1; \
-    fi && npm install -g "$DSH_PACKAGE"
+    fi \
+    && npm install -g --no-audit --no-fund "$DSH_PACKAGE" \
+    && npm cache clean --force \
+    && rm -rf /home/dybot/.npm /tmp/npm-* /tmp/v8-compile-cache-* \
+    && find /home/dybot/.npm-global -type f -name '*.map' -delete \
+    && rm -rf /home/dybot/.npm-global/lib/node_modules/@deepseek-ai/dsh/node_modules/node-pty/prebuilds/win32-* \
+              /home/dybot/.npm-global/lib/node_modules/@deepseek-ai/dsh/node_modules/node-pty/prebuilds/darwin-*
 
 COPY --chown=dybot:dybot package.json package-lock.json ./
-RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund \
+    && npm cache clean --force \
+    && rm -rf /home/dybot/.npm /tmp/npm-* \
+    && find /app/node_modules -type f -name '*.map' -delete
 COPY --chown=dybot:dybot tsconfig.json cordis.patch.yml ./
 COPY --chown=dybot:dybot src ./src
 COPY --chown=dybot:dybot client ./client
