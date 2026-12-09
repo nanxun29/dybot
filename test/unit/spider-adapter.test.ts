@@ -245,3 +245,66 @@ test('Web Routes /api/douyin/spider/*：状态查询、扫码发起/轮询、登
   assert.equal(called.length, 4)
   db.close()
 })
+
+test('SpiderChannel.send：客户端超时/断连返回 uncertain 禁止重发；未建连或明确 502 返回 failed', async () => {
+  // 1) 超时（AbortError）→ uncertain / E_SEND_TIMEOUT（绝不自动重试造成双发）
+  const slowFetch: typeof fetch = (_input, init) =>
+    new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => {
+        const err = new Error('aborted')
+        err.name = 'AbortError'
+        reject(err)
+      })
+    })
+  const slowCh = createSpiderChannel({
+    role: 'avatar',
+    endpoint: 'http://spider.local:9300',
+    enableEvents: false,
+    timeoutMs: 30,
+    fetchImpl: slowFetch,
+  })
+  const rTimeout = await slowCh.channel.send(
+    { target: { kind: 'dm', conversationId: 'conv-1' }, content: '测试超时' },
+    'op-timeout',
+  )
+  assert.equal(rTimeout.status, 'uncertain')
+  assert.equal(rTimeout.code, 'E_SEND_TIMEOUT')
+  await slowCh.close()
+
+  // 2) 未建连（ECONNREFUSED）→ failed / E_SPIDER_UNREACHABLE
+  const refusedFetch: typeof fetch = async () => {
+    const err = new Error('fetch failed') as Error & { cause?: { code?: string } }
+    err.cause = { code: 'ECONNREFUSED' }
+    throw err
+  }
+  const refusedCh = createSpiderChannel({
+    role: 'avatar',
+    endpoint: 'http://spider.local:9300',
+    enableEvents: false,
+    fetchImpl: refusedFetch,
+  })
+  const rRefused = await refusedCh.channel.send(
+    { target: { kind: 'dm', conversationId: 'conv-1' }, content: '测试未建连' },
+    'op-refused',
+  )
+  assert.equal(rRefused.status, 'failed')
+  assert.equal(rRefused.code, 'E_SPIDER_UNREACHABLE')
+  await refusedCh.close()
+
+  // 3) 明确 HTTP 502 JSON 响应 → failed / 保留具体业务码
+  const errFetch: typeof fetch = async () =>
+    new Response(JSON.stringify({ ok: false, code: 'E_CONVERSATION_CONTEXT_MISSING', error: '缺少 ticket' }), { status: 501 })
+  const errCh = createSpiderChannel({
+    role: 'avatar',
+    endpoint: 'http://spider.local:9300',
+    enableEvents: false,
+    fetchImpl: errFetch,
+  })
+  const rErr = await errCh.channel.send(
+    { target: { kind: 'group', groupId: 'g-1' }, content: '测试缺 ticket' },
+    'op-missing',
+  )
+  assert.equal(rErr.status, 'failed')
+  assert.equal(rErr.code, 'E_CONVERSATION_CONTEXT_MISSING')
+  await errCh.close()
+})

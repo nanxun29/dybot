@@ -19,7 +19,9 @@ import asyncio
 import base64
 import io
 import json
+import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -28,9 +30,12 @@ from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Deque, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+
+_log = logging.getLogger("uvicorn.error")
 
 SPIDER_HOME = os.environ.get("SPIDER_HOME", "/opt/DouYin_Spider")
 if SPIDER_HOME and os.path.isdir(SPIDER_HOME) and SPIDER_HOME not in sys.path:
@@ -1162,6 +1167,38 @@ def _map_comment_item(c: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return node
 
 
+def _parse_schema_ids(schema_url: Any) -> Tuple[Optional[str], Optional[str]]:
+    """从抖音通知 schema_url（如 aweme://aweme/detail/<work_id>?cid=<comment_id>）提取 work_id 与 comment_id。"""
+    raw = str(schema_url or "").strip()
+    if not raw:
+        return None, None
+    work_id: Optional[str] = None
+    comment_id: Optional[str] = None
+    m = re.search(r"/(?:detail|video|note)/(\d+)", raw)
+    if m:
+        work_id = m.group(1)
+    try:
+        qs = parse_qs(urlparse(raw).query)
+        for key in ("cid", "comment_id", "reply_cid"):
+            vals = qs.get(key)
+            if vals:
+                v = str(vals[0]).strip()
+                if v and v != "0":
+                    comment_id = v
+                    break
+        if not work_id:
+            for key in ("aweme_id", "item_id", "group_id"):
+                vals = qs.get(key)
+                if vals:
+                    v = str(vals[0]).strip()
+                    if v and v != "0":
+                        work_id = v
+                        break
+    except Exception:
+        pass
+    return work_id, comment_id
+
+
 def _map_notices(res: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
     raw_items: List[Any] = []
     if isinstance(res.get("notice_list"), list):
@@ -1186,14 +1223,37 @@ def _map_notices(res: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
         if isinstance(at_obj, dict):
             user = at_obj.get("user_info") or at_obj.get("user") or {}
             aweme = at_obj.get("aweme") or {}
-            cmt = at_obj.get("comment") or {}
-            work_id = str(aweme.get("aweme_id") or at_obj.get("aweme_id") or "").strip() or None
+            cmt = at_obj.get("comment") if isinstance(at_obj.get("comment"), dict) else {}
+            reply_cmt = at_obj.get("reply_comment") if isinstance(at_obj.get("reply_comment"), dict) else {}
+            lvl1_cmt = at_obj.get("level1_comment") if isinstance(at_obj.get("level1_comment"), dict) else {}
+            schema_work_id, schema_cid = _parse_schema_ids(at_obj.get("schema_url") or item.get("schema_url"))
+            work_id = (
+                str(aweme.get("aweme_id") or at_obj.get("aweme_id") or item.get("aweme_id") or schema_work_id or "").strip()
+                or None
+            )
             work_author_id = str((aweme.get("author") or {}).get("uid") or aweme.get("author_user_id") or "").strip() or None
-            comment_id = str(cmt.get("cid") or at_obj.get("comment_id") or "").strip() or None
-            parent_id = str(cmt.get("reply_id") or cmt.get("reply_to_reply_id") or "").strip()
+            comment_id = (
+                str(
+                    cmt.get("cid")
+                    or at_obj.get("cid")
+                    or at_obj.get("comment_id")
+                    or reply_cmt.get("cid")
+                    or schema_cid
+                    or ""
+                ).strip()
+                or None
+            )
+            parent_id = str(
+                cmt.get("reply_id")
+                or cmt.get("reply_to_reply_id")
+                or lvl1_cmt.get("cid")
+                or ""
+            ).strip()
+            if parent_id == comment_id:
+                parent_id = ""
             mention_ids = [
                 str(te.get("user_id")).strip()
-                for te in (cmt.get("text_extra") or [])
+                for te in (cmt.get("text_extra") or reply_cmt.get("text_extra") or [])
                 if isinstance(te, dict) and te.get("user_id")
             ]
             out.append(
@@ -1217,9 +1277,10 @@ def _map_notices(res: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
             cmt = comment_obj.get("comment") if isinstance(comment_obj.get("comment"), dict) else comment_obj
             user = (cmt or {}).get("user") or {}
             aweme = comment_obj.get("aweme") or {}
-            work_id = str(aweme.get("aweme_id") or (cmt or {}).get("aweme_id") or "").strip() or None
+            schema_work_id, schema_cid = _parse_schema_ids(comment_obj.get("schema_url") or item.get("schema_url"))
+            work_id = str(aweme.get("aweme_id") or (cmt or {}).get("aweme_id") or schema_work_id or "").strip() or None
             work_author_id = str((aweme.get("author") or {}).get("uid") or aweme.get("author_user_id") or "").strip() or None
-            comment_id = str((cmt or {}).get("cid") or "").strip() or None
+            comment_id = str((cmt or {}).get("cid") or schema_cid or "").strip() or None
             parent_id = str((cmt or {}).get("reply_id") or (cmt or {}).get("reply_to_reply_id") or "").strip()
             has_parent = bool(parent_id and parent_id != "0")
             # 一级评论（reply_id 为空或 0 且无 reply_comment）标为 work_comment，楼中楼追评标为 comment_reply
@@ -1657,6 +1718,8 @@ async def send_message(body: Dict[str, Any]):
     if not content and not media:
         return JSONResponse(status_code=400, content={"ok": False, "code": "E_EMPTY_CONTENT", "error": "发送内容与媒体均为空"})
 
+    t0 = time.monotonic()
+    target_desc = str(target.get("conversationId") or target.get("groupId") or target.get("workId") or "-")
     try:
         if kind == "comment":
             if media:
@@ -1677,7 +1740,11 @@ async def send_message(body: Dict[str, Any]):
             )
             cid = str(((res or {}).get("comment") or {}).get("cid") or "")
             if cid or (res or {}).get("status_code") == 0:
+                elapsed = time.monotonic() - t0
+                if elapsed >= 8.0:
+                    _log.info("[/send] slow ok kind=comment target=%s elapsed=%.2fs", target_desc, elapsed)
                 return {"ok": True, "status": "confirmed", "messageId": cid or f"spider-{int(time.time()*1000)}"}
+            _log.warning("[/send] failed kind=comment target=%s elapsed=%.2fs res=%s", target_desc, time.monotonic() - t0, str(res)[:300])
             return JSONResponse(status_code=502, content={"ok": False, "code": "E_SPIDER_RISK", "error": str(res)})
 
         if kind in ("dm", "group"):
@@ -1768,6 +1835,7 @@ async def send_message(body: Dict[str, Any]):
                     return JSONResponse(status_code=501, content={"ok": False, "code": "E_NOT_SUPPORTED", "error": f"暂不支持发送媒体类型: {mkind}"})
 
                 if not (ok_sent is True or (isinstance(ok_sent, dict) and (ok_sent.get("status_code") == 0 or ok_sent.get("ok") is True))):
+                    _log.warning("[/send] media failed kind=%s mkind=%s target=%s elapsed=%.2fs res=%s", kind, mkind, target_desc, time.monotonic() - t0, str(ok_sent)[:300])
                     return JSONResponse(status_code=502, content={"ok": False, "code": "E_SPIDER_RISK", "error": f"发送媒体失败: {ok_sent}"})
 
             if content:
@@ -1780,8 +1848,12 @@ async def send_message(body: Dict[str, Any]):
                     content,
                 )
             if ok_sent is True or (isinstance(ok_sent, dict) and (ok_sent.get("status_code") == 0 or ok_sent.get("ok") is True)):
+                elapsed = time.monotonic() - t0
+                if elapsed >= 8.0:
+                    _log.info("[/send] slow ok kind=%s target=%s elapsed=%.2fs", kind, target_desc, elapsed)
                 msg_id = str(ok_sent.get("server_message_id") or "") if isinstance(ok_sent, dict) else f"spider-im-{int(time.time()*1000)}"
                 return {"ok": True, "status": "confirmed", "messageId": msg_id}
+            _log.warning("[/send] failed kind=%s target=%s elapsed=%.2fs res=%s", kind, target_desc, time.monotonic() - t0, str(ok_sent)[:300])
             return JSONResponse(status_code=502, content={"ok": False, "code": "E_SPIDER_RISK", "error": f"send_msg 返回: {ok_sent}"})
 
         return JSONResponse(
@@ -1795,4 +1867,5 @@ async def send_message(body: Dict[str, Any]):
             if any(k in msg for k in ("人机验证", "二次身份验证", "bdturing", "captcha"))
             else ("E_COOKIE_EXPIRED" if any(k in msg for k in ("ticket", "dtrait", "Cookie", "session")) else "E_SPIDER_RISK")
         )
+        _log.warning("[/send] exception kind=%s target=%s code=%s elapsed=%.2fs err=%s", kind, target_desc, code, time.monotonic() - t0, msg[:400])
         return JSONResponse(status_code=502, content={"ok": False, "code": code, "error": msg})

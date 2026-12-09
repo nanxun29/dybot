@@ -143,6 +143,7 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
   const baseUrl = opts.endpoint.replace(/\/+$/, '')
   const fetchFn = opts.fetchImpl ?? globalThis.fetch
   const timeoutMs = opts.timeoutMs ?? 20_000
+  const sendTimeoutMs = opts.timeoutMs ?? 35_000
   const now = opts.now ?? (() => Date.now())
   const handlers = new Set<(e: ChannelEvent) => void>()
   let frames = 0
@@ -152,10 +153,14 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
   let sseReader: ReadableStreamDefaultReader<Uint8Array> | undefined
   let sseTimer: ReturnType<typeof setTimeout> | undefined
 
-  const requestJson = async <T = Record<string, unknown>>(path: string, init?: RequestInit): Promise<T> => {
+  const requestJson = async <T = Record<string, unknown>>(
+    path: string,
+    init?: RequestInit,
+    overrideTimeoutMs?: number,
+  ): Promise<T> => {
     const url = `${baseUrl}${path}`
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    const timer = setTimeout(() => controller.abort(), overrideTimeoutMs ?? timeoutMs)
     try {
       const res = await fetchFn(url, {
         ...init,
@@ -175,6 +180,13 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
         throw new NotSupportedError(`spider(${code}): ${msg}`)
       }
       return body as T
+    } catch (e) {
+      if (controller.signal.aborted) {
+        const err = new Error(`spider 请求超时 (${overrideTimeoutMs ?? timeoutMs}ms)`)
+        err.name = 'AbortError'
+        throw err
+      }
+      throw e
     } finally {
       clearTimeout(timer)
     }
@@ -479,16 +491,20 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
     async send(out: Outbound, operationId: string): Promise<SendReceipt> {
       if (opts.role === 'owner') throw new OwnerReadOnlyError()
       try {
-        const r = await requestJson<{ ok?: boolean; status?: SendReceipt['status']; messageId?: string; code?: string }>('/send', {
-          method: 'POST',
-          body: JSON.stringify({
-            role: opts.role,
-            target: out.target,
-            content: out.content,
-            ...(out.media ? { media: out.media } : {}),
-            operationId,
-          }),
-        })
+        const r = await requestJson<{ ok?: boolean; status?: SendReceipt['status']; messageId?: string; code?: string }>(
+          '/send',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              role: opts.role,
+              target: out.target,
+              content: out.content,
+              ...(out.media ? { media: out.media } : {}),
+              operationId,
+            }),
+          },
+          sendTimeoutMs,
+        )
         if (r.ok === true || r.status === 'confirmed') {
           return { status: 'confirmed', messageId: r.messageId, at: now() }
         }
@@ -498,13 +514,24 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
           at: now(),
         }
       } catch (e) {
-        const msg = String((e as Error)?.message ?? e)
-        const code = /challenge|captcha|verify|滑块/i.test(msg)
-          ? 'E_CHALLENGE_REQUIRED'
-          : /cookie|login|401|uifid/i.test(msg)
-            ? 'E_COOKIE_EXPIRED'
-            : 'E_SPIDER_RISK'
-        return { status: 'failed', code, at: now() }
+        const err = e as Error & { cause?: { code?: string; message?: string }; code?: string }
+        const causeCode = String(err?.cause?.code ?? err?.code ?? '')
+        const msg = String(err?.message ?? e)
+        if (e instanceof NotSupportedError) {
+          const code = /challenge|captcha|verify|滑块/i.test(msg)
+            ? 'E_CHALLENGE_REQUIRED'
+            : /cookie|login|401|uifid/i.test(msg)
+              ? 'E_COOKIE_EXPIRED'
+              : /E_CONVERSATION_CONTEXT_MISSING/i.test(msg)
+                ? 'E_CONVERSATION_CONTEXT_MISSING'
+                : 'E_SPIDER_RISK'
+          return { status: 'failed', code, at: now() }
+        }
+        // 未建立连接（确定未发出）→ failed；超时或发送后断连（对端可能已送达）→ uncertain 严禁自动重发
+        if (/ECONNREFUSED|ENOTFOUND|EAI_AGAIN/i.test(causeCode) || /ECONNREFUSED|ENOTFOUND/i.test(msg)) {
+          return { status: 'failed', code: 'E_SPIDER_UNREACHABLE', at: now() }
+        }
+        return { status: 'uncertain', code: 'E_SEND_TIMEOUT', at: now() }
       }
     },
 
