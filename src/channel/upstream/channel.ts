@@ -6,6 +6,8 @@ import type { Outbound, SendReceipt } from '../../types.ts'
 import { SCRIPTS } from '../dom/scripts.ts'
 import { createFullUpstreamRuntime, type FullUpstreamRuntime } from './runtime.ts'
 import type { JsonObject, PageRole } from './bridge-runtime.ts'
+import { readConversationSnapshot } from '../cdp/chat-store-observer.ts'
+import type { NetworkResponseTap } from '../cdp/network-tap.ts'
 
 export function playwrightPageOps(page: Page): PageOps {
   return {
@@ -100,6 +102,21 @@ const openNotifyPopoverScript = String.raw`(() => {
 
 const checkNotifyPanelOpenScript = String.raw`(() => JSON.stringify({ open: Boolean(document.querySelector('[data-e2e="listDlgTest-container"]')) }))()`
 
+const openByStoreScript = (id: string) => `(() => {
+  try {
+    const cs = window.conversationStore;
+    if (!cs || typeof cs.setCurConversation !== 'function') return JSON.stringify({ ok: false, reason: 'store_unavailable' });
+    const hasConv =
+      (cs.conversationMap && typeof cs.conversationMap.has === 'function' && cs.conversationMap.has(${JSON.stringify(id)})) ||
+      (cs.strangerConversationMap && typeof cs.strangerConversationMap.has === 'function' && cs.strangerConversationMap.has(${JSON.stringify(id)}));
+    if (!hasConv) return JSON.stringify({ ok: false, reason: 'conversation_not_in_store' });
+    cs.setCurConversation(${JSON.stringify(id)});
+    return JSON.stringify({ ok: true, via: 'conversationStore' });
+  } catch (e) {
+    return JSON.stringify({ ok: false, reason: String(e && e.message || e) });
+  }
+})()`
+
 const PRE_SEND_FAILED_CODES = new Set([
   'E_BAD_ARG',
   'E_CONFIRM_REQUIRED',
@@ -119,7 +136,13 @@ export interface UpstreamApi {
 export type FullChannel = ReturnType<typeof createBrowserChannel> & { upstream: UpstreamApi; backend: 'upstream' }
 
 export async function createUpstreamChannel(options: Omit<BrowserChannelOptions, 'page'> & {
-  endpoint: string; directory: string; ownerName?: string; upstreamConfig?: JsonObject; upstream?: FullUpstreamRuntime
+  endpoint: string
+  directory: string
+  ownerName?: string
+  upstreamConfig?: JsonObject
+  upstream?: FullUpstreamRuntime
+  networkTap?: NetworkResponseTap
+  useMemoryStore?: boolean
 }): Promise<{ channel: FullChannel; upstream: FullUpstreamRuntime; close(): Promise<void> }> {
   const upstream = options.upstream ?? await createFullUpstreamRuntime({ ...options, config: options.upstreamConfig })
   try {
@@ -154,6 +177,7 @@ export async function createUpstreamChannel(options: Omit<BrowserChannelOptions,
       }
       if (current.conversationId !== id || current.renderedConversationId !== id) throw new NotSupportedError('完整上游打开后的真实会话身份不匹配')
     }
+    const useMemoryStore = options.useMemoryStore !== false
     const now = options.now ?? (() => Date.now())
     let lastListCache: { at: number; limit: number } | undefined
     const toConversationRow = (row: { nativeId: string; name: string; isGroup: boolean; lastMessageId?: string; lastSenderId?: string }): ConversationRow => ({
@@ -166,6 +190,14 @@ export async function createUpstreamChannel(options: Omit<BrowserChannelOptions,
     const list = async (limit = 30, force = false): Promise<ConversationRow[]> => {
       if (!force && lastListCache && now() - lastListCache.at < LIST_CACHE_TTL_MS && lastListCache.limit >= limit && references.size > 0) {
         return [...references.values()].slice(0, limit).map(toConversationRow)
+      }
+      // 优先纯内存读取 window.conversationStore（<5ms，零 DOM 滚动与点击）；不可用时回退上游 dmList
+      if (useMemoryStore && !force) {
+        const rawDmPage = await upstream.page('dm').catch(() => undefined)
+        const snap = rawDmPage ? await readConversationSnapshot(rawDmPage, limit) : null
+        if (snap && snap.length > 0) {
+          return snap
+        }
       }
       await ensureDmTop()
       const result = check(await upstream.invoke('dmList', { limit }), 'upstream.dmList')
@@ -235,11 +267,41 @@ export async function createUpstreamChannel(options: Omit<BrowserChannelOptions,
       async status() { const value = await dm.status(); return { ...value, note: `完整上游 dsh-douyin；${upstream.methods.length} 个服务方法，main/notify/dm 独立页` } },
       async listConversations({ limit = 30 } = {}) { return list(limit) },
       async openConversation(id: string) {
+        if (useMemoryStore) {
+          const dmPage = pages.get('dm')!
+          const url = await dmPage.currentUrl().catch(() => '')
+          if (!/\/chat(?:[/?#]|$)/.test(url)) await dmPage.navigate('https://www.douyin.com/chat')
+          const switched = await dmPage.eval(openByStoreScript(id)).catch(() => ({ ok: false })) as JsonObject
+          if (switched?.ok === true && switched?.via === 'conversationStore') {
+            let current = await dmPage.eval(SCRIPTS.readCurrentChatScript()).catch(() => ({})) as JsonObject
+            for (let attempt = 0; (current.conversationId !== id || current.renderedConversationId !== id) && attempt < 25; attempt++) {
+              await new Promise(resolve => setTimeout(resolve, 150))
+              current = await dmPage.eval(SCRIPTS.readCurrentChatScript()).catch(() => ({})) as JsonObject
+            }
+            if (current.conversationId === id && current.renderedConversationId === id) return
+          }
+        }
         await reference(id)
         await ensureDmTop()
         await verifyOpenConversation(id)
       },
       async readMessages({ conversationId, limit = 30 }: { conversationId: string; limit?: number }): Promise<ChatMessage[]> {
+        if (useMemoryStore) {
+          const dmPage = pages.get('dm')!
+          const url = await dmPage.currentUrl().catch(() => '')
+          if (!/\/chat(?:[/?#]|$)/.test(url)) await dmPage.navigate('https://www.douyin.com/chat')
+          const switched = await dmPage.eval(openByStoreScript(conversationId)).catch(() => ({ ok: false })) as JsonObject
+          if (switched?.ok === true && switched?.via === 'conversationStore') {
+            let current = await dmPage.eval(SCRIPTS.readCurrentChatScript()).catch(() => ({})) as JsonObject
+            for (let attempt = 0; (current.conversationId !== conversationId || current.renderedConversationId !== conversationId) && attempt < 25; attempt++) {
+              await new Promise(resolve => setTimeout(resolve, 150))
+              current = await dmPage.eval(SCRIPTS.readCurrentChatScript()).catch(() => ({})) as JsonObject
+            }
+            if (current.conversationId === conversationId && current.renderedConversationId === conversationId) {
+              return dm.readMessages({ conversationId, limit })
+            }
+          }
+        }
         const ref = await reference(conversationId)
         await ensureDmTop()
         // 完整经过原上游 dmRead；归顶后左侧列表已稳定在顶部活跃窗口。
@@ -250,11 +312,22 @@ export async function createUpstreamChannel(options: Omit<BrowserChannelOptions,
         return dm.readMessages({ conversationId, limit })
       },
       async listNotifications({ limit = 20 } = {}) {
+        const beforeAt = now()
         await ensureNotifyPopoverOpen(false)
+        // 若 CDP Network 旁路已捕获到带精确 workId/commentId 的真实 /aweme/v1/web/notice/ JSON，优先返回
+        const tapped = options.networkTap?.getNotifications(limit, 30_000)
+        if (tapped && tapped.capturedAt >= beforeAt - 5_000 && tapped.items.some((r) => r.hasLocator)) {
+          await upstream.invoke('notifyClose').catch(() => {})
+          return tapped.items
+        }
         let raw = await upstream.invoke('notifyList', { limit })
         if (raw?.ok !== true && raw?.code === 'E_SELECTOR_MISS') {
           await ensureNotifyPopoverOpen(true)
           raw = await upstream.invoke('notifyList', { limit })
+        }
+        const afterTap = options.networkTap?.getNotifications(limit, 30_000)
+        if (afterTap && afterTap.capturedAt >= beforeAt - 5_000 && afterTap.items.some((r) => r.hasLocator)) {
+          return afterTap.items
         }
         const result = check(raw, 'upstream.notifyList')
         return (result.items ?? []).map((row: JsonObject) => ({
@@ -280,19 +353,37 @@ export async function createUpstreamChannel(options: Omit<BrowserChannelOptions,
         return main.extractFrames(input)
       },
       async listComments(input: { workId: string; limit?: number }) {
+        const beforeAt = now()
+        const limit = input.limit ?? 20
         try {
-          await upstream.invoke('comments', { videoId: input.workId, limit: input.limit ?? 20 })
+          await upstream.invoke('comments', { videoId: input.workId, limit })
         } catch {
-          // /note/ 图文重定向或旧选择器失败时，由原生 React Fiber commentInfo 路径读取
+          // /note/ 图文重定向或旧选择器失败时，由原生路径导航并读取
+          await pages.get('main')!.navigate(`https://www.douyin.com/video/${input.workId}`).catch(() => {})
+          await new Promise(resolve => setTimeout(resolve, 1500))
+        }
+        // 优先读取 CDP Network 旁路刚捕获的完整 /aweme/v1/web/comment/list/ JSON（含精确 text_extra @ 与子评）
+        const tapped = options.networkTap?.getComments(input.workId, 30_000)
+        if (tapped && tapped.capturedAt >= beforeAt - 10_000 && tapped.items.length > 0) {
+          return { workId: input.workId, items: tapped.items.slice(0, limit), hasMore: tapped.hasMore }
         }
         return main.listComments(input)
       },
       async readThread(input: { workId: string; commentId: string }) {
+        const tappedThread = options.networkTap?.getThread(input.workId, input.commentId)
+        if (tappedThread && tappedThread.items.length > 0) return tappedThread.items
+        const tappedList = options.networkTap?.getComments(input.workId)
+        const matched = tappedList?.items.find((c) => c.commentId === input.commentId)
+        if (matched?.replies?.length && (!matched.replyCount || matched.replies.length >= matched.replyCount)) {
+          return matched.replies
+        }
         try {
           await upstream.invoke('comments', { videoId: input.workId, limit: 50 })
         } catch {
           // 降级到原生页面读取
         }
+        const afterThread = options.networkTap?.getThread(input.workId, input.commentId)
+        if (afterThread && afterThread.items.length > 0) return afterThread.items
         return main.readThread(input)
       },
       async send(out: Outbound, operationId: string): Promise<SendReceipt> {
@@ -302,6 +393,45 @@ export async function createUpstreamChannel(options: Omit<BrowserChannelOptions,
           return main.send(out, operationId)
         }
         const id = out.target.kind === 'dm' ? out.target.conversationId : out.target.groupId
+        // 方案 A：若内存 conversationStore 可用，直接精准切会话 + 真人键鼠发送与服务端 ID 回读，跳过耗时的全量 dmList(100)
+        if (useMemoryStore) {
+          const dmPage = pages.get('dm')!
+          const url = await dmPage.currentUrl().catch(() => '')
+          if (!/\/chat(?:[/?#]|$)/.test(url)) await dmPage.navigate('https://www.douyin.com/chat')
+          const switched = await dmPage.eval(openByStoreScript(id)).catch(() => ({ ok: false })) as JsonObject
+          if (switched?.ok === true && switched?.via === 'conversationStore') {
+            let current = await dmPage.eval(SCRIPTS.readCurrentChatScript()).catch(() => ({})) as JsonObject
+            for (let attempt = 0; (current.conversationId !== id || current.renderedConversationId !== id) && attempt < 25; attempt++) {
+              await new Promise(resolve => setTimeout(resolve, 150))
+              current = await dmPage.eval(SCRIPTS.readCurrentChatScript()).catch(() => ({})) as JsonObject
+            }
+            if (current.conversationId === id && current.renderedConversationId === id) {
+              const focus = await dmPage.eval(SCRIPTS.focusInputScript('chat')) as JsonObject
+              if (focus.ok !== true) return { status: 'failed', code: `E_${String(focus.reason).toUpperCase()}`, at: now() }
+              const before = await dmPage.eval(SCRIPTS.prepareChatSendScript()) as JsonObject
+              if (before.ok !== true || before.conversationId !== id || !before.uid) {
+                return { status: 'failed', code: 'E_CHAT_NOT_READY', at: now() }
+              }
+              await dmPage.type(out.content)
+              const still = await dmPage.eval(SCRIPTS.readCurrentChatScript()) as JsonObject
+              if (still.conversationId !== id || still.renderedConversationId !== id) {
+                return { status: 'failed', code: 'E_TARGET_CHANGED', at: now() }
+              }
+              const submit = await dmPage.eval(SCRIPTS.submitChatScript()) as JsonObject
+              if (submit.ok !== true) {
+                if (submit.reason !== 'submit_not_found') return { status: 'failed', code: 'E_SUBMIT_FAILED', at: now() }
+                await dmPage.pressEnter?.()
+              }
+              lastListCache = undefined
+              for (let attempt = 0; attempt < 25; attempt++) {
+                const proof = await dmPage.eval(SCRIPTS.verifyChatSendScript(out.content, before.ids, String(before.uid), id)) as JsonObject
+                if (proof.verified === true) return { status: 'confirmed', messageId: String(proof.messageId), at: now() }
+                await new Promise(resolve => setTimeout(resolve, 200))
+              }
+              return { status: 'uncertain', code: 'E_VERIFY_FAILED', at: now() }
+            }
+          }
+        }
         const ref = await reference(id, true)
         lastListCache = undefined
         await ensureDmTop()

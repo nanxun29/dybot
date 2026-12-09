@@ -478,8 +478,10 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
           retryTimer.unref?.()
         }
         if (!disposed && (b.owner.kind !== 'unavailable' || b.avatar.kind !== 'unavailable')) {
+          const passiveHookOn = process.env.DYBO_PASSIVE_HOOK !== '0'
           busRef.start(Math.max(30_000, config.features.creatorWatch.pollingIntervalSeconds * 1000), {
-            chatPollIntervalMs: 15_000,
+            // 被动内存监听开启时私信/群聊由 ChatStoreObserver 毫秒级推送，60s 仅做内存兜底对账
+            chatPollIntervalMs: passiveHookOn ? 60_000 : 15_000,
           })
         }
       })()

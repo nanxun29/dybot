@@ -58,7 +58,16 @@ export async function bootstrapChannels(input: BootstrapInput): Promise<Bootstra
     if (!wantReal) return { kind: 'unavailable', reason: 'channel.browser.enabled=false' }
     if (!endpoint) return { kind: 'unavailable', reason: `未配置 ${role} 的 CDP 端点` }
     try {
-      const a = await attachBrowser({ role, endpoint, ownerName: config.accounts.owner.nickname, directory: input.framesDir ? join(dirname(input.framesDir), 'upstream', role) : undefined, framesDir: input.framesDir, maxVideoDurationSeconds: config.media.maxVideoDurationSeconds, frameRunner: createProcessRunner({ command: config.media.ffmpegPath || 'ffmpeg', timeoutMs: 60_000 }) })
+      const a = await attachBrowser({
+        role,
+        endpoint,
+        ownerName: config.accounts.owner.nickname,
+        avatarUid: config.accounts.avatar.uid,
+        directory: input.framesDir ? join(dirname(input.framesDir), 'upstream', role) : undefined,
+        framesDir: input.framesDir,
+        maxVideoDurationSeconds: config.media.maxVideoDurationSeconds,
+        frameRunner: createProcessRunner({ command: config.media.ffmpegPath || 'ffmpeg', timeoutMs: 60_000 }),
+      })
       return { kind: 'real', channel: a.channel, frames: () => a.observer.stats().frames, close: a.close }
     } catch (e) {
       return { kind: 'unavailable', reason: `${role} 通道连接失败：${(e as Error).message}` }

@@ -552,6 +552,7 @@ export class WatcherBus {
   private generation = 0
   private active = new Set<Promise<unknown>>()
   private timers: Array<ReturnType<typeof setInterval>> = []
+  private unsubs: Array<() => void> = []
   private readonly now: () => number
   private readonly opts: BusOptions
 
@@ -588,6 +589,38 @@ export class WatcherBus {
     const generation = this.generation
     const accountTails = new Map<AccountRole, Promise<void>>()
     const chatInterval = extra?.chatPollIntervalMs ?? pollIntervalMs
+    // 订阅被动实时推送（如 ChatStoreObserver 推送的私信/群聊事件），与轮询共用同一游标和 Pipeline 去重
+    const onLiveEvent = (event: ChannelEvent) => {
+      if (generation !== this.generation) return
+      const task = (async () => {
+        if (generation !== this.generation) return
+        if (event.type === 'dm.received' && event.conversationId && event.seq) {
+          const key = `dm:${event.conversationId}`
+          const cursor = this.opts.cursors?.get(key)
+          if (cursor && event.seq <= cursor) return
+          this.opts.cursors?.set(key, event.seq)
+        } else if ((event.type === 'group.received' || event.type === 'group.mention') && event.groupId && event.seq) {
+          const key = `group:${event.groupId}`
+          const cursor = this.opts.cursors?.get(key)
+          if (cursor && event.seq <= cursor) return
+          this.opts.cursors?.set(key, event.seq)
+          if (event.actorId && this.opts.onGroupMembers) {
+            this.opts.onGroupMembers(event.groupId, [{ uid: event.actorId, name: event.actorName }])
+          }
+        }
+        await this.opts.pipeline.ingest(event)
+      })().catch((error) => {
+        try { this.opts.onPollError?.('LivePush', error) } catch { /* ignore */ }
+      }).finally(() => {
+        this.active.delete(task)
+      })
+      this.active.add(task)
+    }
+    for (const ch of [this.opts.avatar, this.opts.owner]) {
+      if (typeof ch.subscribe === 'function') {
+        this.unsubs.push(ch.subscribe(onLiveEvent))
+      }
+    }
     for (const w of this.watchers) {
       let polling = false
       const intervalMs = (w.id === 'AvatarDMWatcher' || w.id === 'AvatarGroupWatcher') ? chatInterval : pollIntervalMs
@@ -629,6 +662,10 @@ export class WatcherBus {
     this.generation += 1
     for (const t of this.timers) clearInterval(t)
     this.timers = []
+    for (const off of this.unsubs) {
+      try { off() } catch { /* ignore */ }
+    }
+    this.unsubs = []
   }
 
   get ids(): string[] {
