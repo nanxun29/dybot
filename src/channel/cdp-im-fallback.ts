@@ -487,7 +487,10 @@ export function createCdpImFallbackSender(opts: CdpImFallbackOptions): FallbackS
       // 2. 开启 CDP Network 监听 `/v1/message/send` 真实 Protobuf 响应
       await cdp.call('Network.enable', {})
 
-      const waitForSendVerdict = (trigger: () => Promise<void>): Promise<{ verdict?: ImSendVerdict; timedOut?: boolean }> =>
+      const waitForSendVerdict = (
+        trigger: () => Promise<void>,
+        waitLimitMs = Math.min(timeoutMs, 18_000),
+      ): Promise<{ verdict?: ImSendVerdict; timedOut?: boolean }> =>
         new Promise(async (resolve) => {
           const reqStatus = new Map<string, number>()
           const targetReqIds = new Set<string>()
@@ -499,7 +502,7 @@ export function createCdpImFallbackSender(opts: CdpImFallbackOptions): FallbackS
             unsub()
             resolve(res)
           }
-          const t = setTimeout(() => finish({ timedOut: true }), Math.min(timeoutMs, 18_000))
+          const t = setTimeout(() => finish({ timedOut: true }), waitLimitMs)
           const unsub = cdp!.onEvent(async (method, params) => {
             if (method === 'Network.requestWillBeSent') {
               const req = params.request as { method?: string; url?: string } | undefined
@@ -540,11 +543,20 @@ export function createCdpImFallbackSender(opts: CdpImFallbackOptions): FallbackS
 
       let lastMessageId: string | undefined
 
-      // 3. 若带图片/表情包媒体，通过页面文件上传组件发送，并自动点击「发送（1）」确认弹窗
-      if (out.media && (out.media.kind === 'image' || out.media.kind === 'sticker') && out.media.base64) {
-        const mime = out.media.mime || (out.media.gif ? 'image/gif' : 'image/png')
-        const ext = mime === 'image/gif' ? 'gif' : mime === 'image/jpeg' ? 'jpg' : 'png'
-        const baseName = (out.media.fileName || `sticker.${ext}`).replace(/\.webp$/i, '.png')
+      // 3. 若带图片/表情包/视频媒体，通过页面文件上传组件发送，并自动点击「发送（1）」确认弹窗
+      if (out.media && (out.media.kind === 'image' || out.media.kind === 'sticker' || out.media.kind === 'video') && out.media.base64) {
+        const isVideo = out.media.kind === 'video'
+        const approxBytes = Math.floor((out.media.base64.length * 3) / 4)
+        if (isVideo && approxBytes > 25 * 1024 * 1024) {
+          return { status: 'failed', code: 'E_MEDIA_TOO_LARGE', at: now() }
+        }
+        const mime = isVideo
+          ? out.media.mime || 'video/mp4'
+          : out.media.mime || (out.media.gif ? 'image/gif' : 'image/png')
+        const ext = isVideo ? 'mp4' : mime === 'image/gif' ? 'gif' : mime === 'image/jpeg' ? 'jpg' : 'png'
+        const baseName = isVideo
+          ? out.media.fileName || `video.${ext}`
+          : (out.media.fileName || `sticker.${ext}`).replace(/\.webp$/i, '.png')
         let mediaDiag = 'init'
         const mediaWait = await waitForSendVerdict(async () => {
           const uploaded = await cdp!.evalJson<{ ok?: boolean; reason?: string; mime?: string; bytes?: number }>(`(async () => {
@@ -557,7 +569,7 @@ export function createCdpImFallbackSender(opts: CdpImFallbackOptions): FallbackS
             let finalMime = ${JSON.stringify(mime)};
             let finalName = ${JSON.stringify(baseName)};
             // 抖音 Web 上传框对 .webp 易被识别为普通文件或拒收，页内转 PNG 后作为图片发送
-            if (finalMime === 'image/webp') {
+            if (!${JSON.stringify(isVideo)} && finalMime === 'image/webp') {
               try {
                 const bmp = await createImageBitmap(finalBlob);
                 const canvas = document.createElement('canvas');
@@ -586,9 +598,10 @@ export function createCdpImFallbackSender(opts: CdpImFallbackOptions): FallbackS
           if (!uploaded?.ok) throw new Error(uploaded?.reason || 'file_input_not_found')
           mediaDiag = `uploaded(${uploaded.mime},${uploaded.bytes}B)`
 
-          // 抖音 Web 上传图片/文件后会弹出 .MsgInputSendFileModalbox 确认框，需等按钮可点并真实点击，确认弹窗消失
-          for (let attempt = 0; attempt < 25; attempt++) {
-            await sleep(220)
+          // 抖音 Web 上传图片/视频后会弹出 .MsgInputSendFileModalbox 确认框，需等按钮可点并真实点击，确认弹窗消失
+          const maxAttempts = isVideo ? 45 : 25
+          for (let attempt = 0; attempt < maxAttempts; attempt++) {
+            await sleep(isVideo ? 300 : 220)
             const confirmPt = await cdp!.evalJson<{ x: number; y: number; text: string } | null>(`(() => {
               const box = document.querySelector('.MsgInputSendFileModalbox, .semi-modal-content');
               if (!box) return null;
@@ -623,7 +636,7 @@ export function createCdpImFallbackSender(opts: CdpImFallbackOptions): FallbackS
               }
             }
           }
-        })
+        }, isVideo ? 45_000 : Math.min(timeoutMs, 18_000))
         if (mediaWait.verdict?.ok) {
           lastMessageId = mediaWait.verdict.serverMessageId || `cdp-media-${now()}`
           log(`[cdp-im-fallback] media confirmed conv=${targetConvId} msgId=${lastMessageId} diag=${mediaDiag}`)

@@ -30,6 +30,9 @@ export interface MediaRef {
   localPath?: string
   /** 视频/音频时长（秒），来自 ffprobe */
   durationSeconds?: number
+  /** 图文合集里的实况图或混排短视频 */
+  isLivePhoto?: boolean
+  liveVideoUrl?: string
 }
 
 export interface InboundAttachment {
@@ -42,6 +45,8 @@ export interface InboundAttachment {
   workId?: string
   skey?: string
   encrypted?: boolean
+  isLivePhoto?: boolean
+  liveVideoUrl?: string
   stickerMeta?: Record<string, unknown>
 }
 

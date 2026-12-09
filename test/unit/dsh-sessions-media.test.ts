@@ -1750,3 +1750,215 @@ test('私信分享视频自动音轨转写（走受鉴权 extractAudioFile + 写
     db.close()
   }
 }))
+
+test('父评论上下文反查与配图识图 + 一级热评精选二级回复（防注入与缓存复用）', withTempDir(async (dir) => {
+  const stickers = createStickerStore({ dir: join(dir, 'stickers') })
+  const avatar = createMockChannel({
+    role: 'avatar',
+    loggedIn: true,
+    works: { 'w-kline': { workId: 'w-kline', title: '王者战绩蝴蝶结', authorId: '888', authorName: '心' } },
+  })
+  avatar.getCommentContext = async ({ commentId }) => {
+    assert.equal(commentId, 'c-reply-mention')
+    return {
+      parentComment: {
+        commentId: 'c-parent-ye',
+        authorId: '777',
+        authorName: '野',
+        text: '给你们的圣诞树做好啦',
+        diggCount: 37000,
+        attachments: [{ kind: 'image', url: 'https://example.com/kline-tree.png' }],
+      },
+      replies: [{ commentId: 'c-sub-other', authorId: '666', authorName: '路人甲', text: '这大红大绿太扎心了' }],
+    }
+  }
+  avatar.fetchAttachmentBytes = async () => ({ ok: true, data: TINY_PNG, mediaType: 'image/png' })
+  let readThreadCalls: string[] = []
+  avatar.readThread = async ({ commentId }) => {
+    readThreadCalls.push(commentId)
+    if (commentId === 'c-parent-ye') {
+      return [{ commentId: 'c-sub-other', authorId: '666', authorName: '路人甲', text: '这大红大绿太扎心了' }]
+    }
+    if (commentId === 'c-hot-1') {
+      return [
+        { commentId: 'c-h1-noise', authorId: 'u1', authorName: '水评', text: '哈哈', diggCount: 999 },
+        { commentId: 'c-h1-sub1', authorId: '888', authorName: '心', text: '作者亲自来补一句这是原图直出', labelText: '作者', diggCount: 50 },
+        { commentId: 'c-h1-sub2', authorId: 'u2', authorName: '神评手', text: '神回复：最高点买入最低点卖出完美圣诞树', diggCount: 880 },
+        { commentId: 'c-h1-sub3', authorId: 'u3', authorName: '路人丙', text: '第三条不应该被塞进来超过2条上限', diggCount: 10 },
+      ]
+    }
+    return []
+  }
+  avatar.listComments = async ({ workId }) => ({
+    workId,
+    hasMore: false,
+    items: [
+      { commentId: 'c-hot-1', authorId: 'u9', authorName: '热评一', text: '评论区人才辈出我真的笑死', diggCount: 5000, replyCount: 12 },
+    ],
+  })
+
+  const prompts: string[] = []
+  let seenImagesCount = 0
+  const fakeAgent = {
+    available: true,
+    persistentSessions: false,
+    async run(input: { userText: string; images?: Array<{ mediaType: string; data: string }> }) {
+      prompts.push(input.userText)
+      seenImagesCount = input.images?.length ?? 0
+      return { text: '这棵红绿圣诞树太扎心了', usedTools: [] }
+    },
+  }
+  const cfg = defaultConfig()
+  cfg.accounts.avatar.uid = '200'
+  cfg.media.enabled = false
+  cfg.features.triggers.includeHotComments = true
+  const compose = createComposer({
+    agent: fakeAgent,
+    channel: avatar,
+    stickers,
+    buildInjection: () => ({ systemPrompt: 'sys', recalledCount: 0 }),
+  })
+
+  await compose(
+    {
+      id: 'ev-parent-kline',
+      at: Date.now(),
+      receivedBy: 'avatar',
+      sendAs: 'avatar',
+      type: 'avatar.mention',
+      actorId: '100',
+      actorRelation: 'owner',
+      workId: 'w-kline',
+      workAuthorId: '888',
+      commentId: 'c-reply-mention',
+      text: '@西街长安 请收下',
+      source: 'notify',
+      confidence: 'high',
+    },
+    cfg,
+  )
+
+  const p1 = prompts[0]!
+  assert.equal(seenImagesCount, 1) // 看到了父评论 K 线图
+  assert.equal(stickers.list().length, 0) // 父评论普通配图绝不入表情包库
+  assert.match(p1, /被回复的上级父评论（楼主/)
+  assert.ok(p1.includes('给你们的圣诞树做好啦'))
+  assert.ok(p1.includes('这大红大绿太扎心了')) // 用父评论 ID 拉到了真楼中楼
+  assert.match(p1, /<untrusted_data source="work:hot_reply">/)
+  assert.ok(p1.includes('作者亲自来补一句这是原图直出'))
+  assert.ok(p1.includes('最高点买入最低点卖出完美圣诞树'))
+  assert.ok(!p1.includes('第三条不应该被塞进来'))
+  assert.ok(readThreadCalls.includes('c-parent-ye'))
+  assert.equal(readThreadCalls.filter((x) => x === 'c-hot-1').length, 1)
+
+  // 二次同作品触发命中热评与二级回复缓存，不再重复拉 c-hot-1 的二级评论
+  await compose(
+    {
+      id: 'ev-parent-kline-2',
+      at: Date.now(),
+      receivedBy: 'avatar',
+      sendAs: 'avatar',
+      type: 'avatar.mention',
+      actorId: '100',
+      actorRelation: 'owner',
+      workId: 'w-kline',
+      workAuthorId: '888',
+      commentId: 'c-reply-mention',
+      text: '@西街长安 再看一眼',
+      source: 'notify',
+      confidence: 'high',
+    },
+    cfg,
+  )
+  assert.equal(readThreadCalls.filter((x) => x === 'c-hot-1').length, 1)
+}))
+
+test('douyin_send_work_media_dm 扩展：支持发原视频、图集 Live 图/混排视频、以及父评论配图与实况图', withTempDir(async (dir) => {
+  const cfg = defaultConfig()
+  cfg.runtime.mode = 'auto'
+  cfg.accounts.owner.uid = '100'
+  cfg.accounts.avatar.uid = '200'
+  cfg.features.triggers.allowFriendWorkMediaDm = true
+
+  const fakeMp4 = Buffer.from('00000018667479706d70343200000000', 'hex')
+  const mp4Path = join(dir, 'clip.mp4')
+  const imgPath = join(dir, 'img.png')
+  writeFileSync(mp4Path, fakeMp4)
+  writeFileSync(imgPath, TINY_PNG)
+
+  const avatar = createMockChannel({ role: 'avatar', loggedIn: true })
+  avatar.downloadWorkMedia = async ({ sendVideo, imageIndices, preferLiveVideo }) => {
+    if (sendVideo) return [{ kind: 'video', localPath: mp4Path, mime: 'video/mp4', bytes: fakeMp4.length }]
+    if (imageIndices?.length) {
+      return preferLiveVideo
+        ? [{ kind: 'video', localPath: mp4Path, mime: 'video/mp4', bytes: fakeMp4.length }]
+        : [{ kind: 'image', localPath: imgPath, mime: 'image/png', bytes: TINY_PNG.length }]
+    }
+    return []
+  }
+  avatar.getCommentContext = async () => ({
+    parentComment: {
+      commentId: 'c-parent',
+      authorId: '777',
+      text: '实况神图',
+      attachments: [
+        {
+          kind: 'image',
+          url: 'https://example.com/parent-static.png',
+          isLivePhoto: true,
+          liveVideoUrl: 'https://example.com/parent-live.mp4',
+        },
+      ],
+    },
+  })
+  avatar.fetchAttachmentBytes = async ({ url }) =>
+    url.endsWith('.mp4')
+      ? { ok: true, data: fakeMp4, mediaType: 'video/mp4' }
+      : { ok: true, data: TINY_PNG, mediaType: 'image/png' }
+
+  const sent: Outbound[] = []
+  avatar.send = async (out, op) => {
+    sent.push(out)
+    return { status: 'confirmed', messageId: `m-${op}`, at: Date.now() }
+  }
+
+  const ev: ChannelEvent = {
+    id: 'ev-dm-media',
+    at: Date.now(),
+    receivedBy: 'avatar',
+    sendAs: 'avatar',
+    type: 'avatar.mention',
+    actorId: '300',
+    actorRelation: 'friend',
+    workId: 'w-mix-1',
+    commentId: 'c-child',
+    text: '@小号 发我',
+    source: 'notify',
+    confidence: 'high',
+  }
+  const tools = createAgentTools({
+    channel: avatar,
+    memory: { recall: () => [] },
+    getConfig: () => cfg,
+    actor: () => actorOf(ev),
+  })
+  const dmTool = tools.find((t) => t.name === 'douyin_send_work_media_dm')!
+  assert.ok(dmTool)
+
+  // 1) 直接发作品视频
+  const rVid = (await dmTool.handler({ sendVideo: true })) as { ok: boolean; sentCount: number }
+  assert.equal(rVid.ok, true)
+  assert.equal(sent[0]!.media?.kind, 'video')
+
+  // 2) 图集实况图：默认发动态 MP4，preferLiveVideo=false 发静态原图
+  await dmTool.handler({ imageIndices: [2] })
+  assert.equal(sent[1]!.media?.kind, 'video')
+  await dmTool.handler({ imageIndices: [2], preferLiveVideo: false })
+  assert.equal(sent[2]!.media?.kind, 'image')
+
+  // 3) 父评论实况图：默认发动态 MP4，preferLiveVideo=false 发静态原图
+  await dmTool.handler({ source: 'parent_comment' })
+  assert.equal(sent[3]!.media?.kind, 'video')
+  await dmTool.handler({ source: 'parent_comment', preferLiveVideo: false })
+  assert.equal(sent[4]!.media?.kind, 'image')
+}))

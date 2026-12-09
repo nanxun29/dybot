@@ -8,10 +8,12 @@ import {
   OwnerReadOnlyError,
   type ChannelStatus,
   type ChatMessage,
+  type CommentContextResult,
   type CommentNode,
   type CommentPage,
   type ConversationRow,
   type DouyinChannel,
+  type DownloadedWorkMedia,
   type Frame,
   type NotificationRow,
   type UserProfile,
@@ -329,6 +331,146 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
       const qs = new URLSearchParams({ role: opts.role, workId, commentId })
       const r = await requestJson<{ items?: CommentNode[] }>(`/comments/replies?${qs}`)
       return r.items ?? []
+    },
+
+    async getCommentContext({ workId, commentId }): Promise<CommentContextResult> {
+      const qs = new URLSearchParams({ role: opts.role, workId, commentId })
+      const r = await requestJson<{
+        parentComment?: CommentNode | null
+        targetComment?: CommentNode | null
+        replies?: CommentNode[]
+      }>(`/comments/context?${qs}`)
+      return {
+        parentComment: r.parentComment ?? undefined,
+        targetComment: r.targetComment ?? undefined,
+        replies: r.replies ?? [],
+      }
+    },
+
+    async downloadWorkMedia({
+      workId,
+      imageIndices,
+      sendVideo = false,
+      preferLiveVideo = true,
+      maxVideoBytes = 25 * 1024 * 1024,
+    }): Promise<DownloadedWorkMedia[]> {
+      const dir = opts.framesDir ?? join(tmpdir(), 'dybot-spider-frames')
+      mkdirSync(dir, { recursive: true })
+      const safeWork = workId.replace(/[^a-zA-Z0-9_-]/g, '') || 'work'
+      const prefix = `${safeWork}_${randomUUID().slice(0, 8)}`
+
+      const downloadStreamToMp4 = async (streamUrl: string, tag: string): Promise<DownloadedWorkMedia> => {
+        const streamQs = new URLSearchParams({ role: opts.role, url: streamUrl })
+        const controller = new AbortController()
+        const dlTimer = setTimeout(() => controller.abort(), Math.max(timeoutMs, 45_000))
+        let buf: Buffer
+        try {
+          const res = await fetchFn(`${baseUrl}/media/stream?${streamQs}`, { signal: controller.signal })
+          if (!res.ok) throw new Error(`视频流下载失败（HTTP ${res.status}）`)
+          buf = Buffer.from(await res.arrayBuffer())
+        } finally {
+          clearTimeout(dlTimer)
+        }
+        if (!buf.length) throw new Error('视频流为空')
+        if (buf.length > maxVideoBytes) {
+          throw new Error(
+            `视频体积 ${(buf.length / 1024 / 1024).toFixed(1)}MB 超过私信直传上限 ${(maxVideoBytes / 1024 / 1024).toFixed(0)}MB，建议改发作品分享卡片或指定秒数截帧`,
+          )
+        }
+        const localPath = join(dir, `${prefix}_${tag}.mp4`)
+        writeFileSync(localPath, buf)
+        return { kind: 'video', localPath, mime: 'video/mp4', bytes: buf.length, label: tag }
+      }
+
+      const qs = new URLSearchParams({ role: opts.role, workId })
+      const detail = await requestJson<{
+        work?: WorkMeta & { isImageAlbum?: boolean; imageCount?: number }
+        media?: MediaRef[]
+      }>(`/work?${qs}`)
+      const media = detail.media ?? []
+      const videoRef = media.find((m) => m.kind === 'video' && m.url)
+      const imageRefs = media.filter((m) => m.kind === 'image' && (m.url || m.liveVideoUrl))
+
+      if (sendVideo) {
+        if (!videoRef?.url) {
+          // 图文混排合集若未指定序号但含实况/嵌入视频，取第一个视频项兜底
+          const firstLive = imageRefs.find((m) => m.liveVideoUrl)
+          if (firstLive?.liveVideoUrl) {
+            return [await downloadStreamToMp4(firstLive.liveVideoUrl, 'album_vid_1')]
+          }
+          throw new Error('该作品不是视频（可能为纯图集），请改用 imageIndices 指定第几张图')
+        }
+        const cached = recentVideos.get(workId)
+        if (cached && existsSync(cached.path)) {
+          const st = statSync(cached.path)
+          if (st.size > maxVideoBytes) {
+            throw new Error(
+              `视频体积 ${(st.size / 1024 / 1024).toFixed(1)}MB 超过私信直传上限 ${(maxVideoBytes / 1024 / 1024).toFixed(0)}MB，建议改发作品分享卡片或指定秒数截帧`,
+            )
+          }
+          return [{ kind: 'video', localPath: cached.path, mime: 'video/mp4', bytes: st.size, label: 'work_video' }]
+        }
+        return [await downloadStreamToMp4(videoRef.url, 'work_video')]
+      }
+
+      if (imageIndices?.length && imageRefs.length) {
+        const out: DownloadedWorkMedia[] = []
+        const seen = new Set<number>()
+        for (const rawIdx of imageIndices) {
+          const idx1 = Math.trunc(Number(rawIdx))
+          if (!Number.isFinite(idx1) || idx1 < 1 || idx1 > imageRefs.length || seen.has(idx1)) continue
+          seen.add(idx1)
+          const ref = imageRefs[idx1 - 1]!
+          if (preferLiveVideo && ref.liveVideoUrl) {
+            out.push(await downloadStreamToMp4(ref.liveVideoUrl, `live_${idx1}`))
+            continue
+          }
+          if (!ref.url) continue
+          const fetched = await channel.fetchAttachmentBytes!({ url: ref.url })
+          if (!fetched.ok) continue
+          const mime = fetched.mediaType || 'image/jpeg'
+          if ((mime === 'image/webp' || mime === 'image/gif') && opts.frameRunner) {
+            const rawPath = join(dir, `${prefix}_raw_${idx1}.${mime === 'image/gif' ? 'gif' : 'webp'}`)
+            const jpgPath = join(dir, `${prefix}_img_${idx1}.jpg`)
+            try {
+              writeFileSync(rawPath, fetched.data)
+              const conv = await opts.frameRunner([
+                '-hide_banner',
+                '-loglevel',
+                'error',
+                '-i',
+                rawPath,
+                '-frames:v',
+                '1',
+                '-q:v',
+                '3',
+                '-y',
+                jpgPath,
+              ])
+              if (conv.code === 0 && existsSync(jpgPath)) {
+                out.push({ kind: 'image', localPath: jpgPath, mime: 'image/jpeg', bytes: statSync(jpgPath).size, label: `img_${idx1}` })
+                continue
+              }
+            } finally {
+              try {
+                unlinkSync(rawPath)
+              } catch {
+                /* ignore */
+              }
+            }
+          }
+          const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg'
+          const localPath = join(dir, `${prefix}_img_${idx1}.${ext}`)
+          writeFileSync(localPath, fetched.data)
+          out.push({ kind: 'image', localPath, mime, bytes: fetched.data.length, label: `img_${idx1}` })
+        }
+        if (!out.length) {
+          throw new Error(`该图集共 ${imageRefs.length} 项，请求的序号 ${imageIndices.join(',')} 超出范围或下载失败`)
+        }
+        return out
+      }
+
+      throw new Error('请指定 sendVideo=true 或有效的 imageIndices')
     },
 
     async getWork({ workId }): Promise<WorkMeta> {

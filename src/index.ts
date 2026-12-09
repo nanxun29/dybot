@@ -434,6 +434,16 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
     status: () => avatarRef.status(),
     listComments: (i: Parameters<DouyinChannel['listComments']>[0]) => avatarRef.listComments(i),
     readThread: (i: Parameters<DouyinChannel['readThread']>[0]) => avatarRef.readThread(i),
+    get getCommentContext() {
+      return avatarRef.getCommentContext
+        ? (i: Parameters<NonNullable<DouyinChannel['getCommentContext']>>[0]) => avatarRef.getCommentContext!(i)
+        : undefined
+    },
+    get downloadWorkMedia() {
+      return avatarRef.downloadWorkMedia
+        ? (i: Parameters<NonNullable<DouyinChannel['downloadWorkMedia']>>[0]) => avatarRef.downloadWorkMedia!(i)
+        : undefined
+    },
     getWork: (i: Parameters<DouyinChannel['getWork']>[0]) => avatarRef.getWork(i),
     get getUserProfile() {
       return avatarRef.getUserProfile

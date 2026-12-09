@@ -1554,8 +1554,26 @@ async def internal_push(body: Dict[str, Any]):
 # 评论 / 作品 / 通知 / 会话（全部对齐 cv-cat/DouYin_Spider 真实方法签名）
 # ---------------------------------------------------------------------------
 
+def _extract_video_play_url(video_obj: Any) -> Optional[str]:
+    """从抖音 video 对象提取首个可用 MP4 播放地址（兼容 play_addr / bit_rate / download_addr）。"""
+    if not isinstance(video_obj, dict):
+        return None
+    play_urls = ((video_obj.get("play_addr") or {}).get("url_list")) or []
+    url = _pick_first_url(play_urls)
+    if url:
+        return url
+    bit_rate = video_obj.get("bit_rate")
+    if isinstance(bit_rate, list):
+        for br in bit_rate:
+            if isinstance(br, dict):
+                u = _pick_first_url(((br.get("play_addr") or {}).get("url_list")) or [])
+                if u:
+                    return u
+    return _pick_first_url(((video_obj.get("download_addr") or {}).get("url_list")) or [])
+
+
 def _extract_comment_attachments(c: Any) -> List[Dict[str, Any]]:
-    """提取抖音评论对象中的表情包（sticker）与配图（image_list）。"""
+    """提取抖音评论对象中的表情包（sticker）与配图/实况图（image_list）。"""
     if not isinstance(c, dict):
         return []
     attachments: List[Dict[str, Any]] = []
@@ -1583,8 +1601,17 @@ def _extract_comment_attachments(c: Any) -> List[Dict[str, Any]]:
                 or (img.get("download_url") or {}).get("url_list")
                 or (img.get("thumb_url") or {}).get("url_list")
             )
+            live_video_url = (
+                _extract_video_play_url((img.get("live_photo") or {}).get("video"))
+                or _extract_video_play_url(img.get("live_photo_video"))
+                or _extract_video_play_url(img.get("video"))
+            )
             if url:
-                attachments.append({"kind": "image", "url": url})
+                att: Dict[str, Any] = {"kind": "image", "url": url}
+                if live_video_url:
+                    att["isLivePhoto"] = True
+                    att["liveVideoUrl"] = live_video_url
+                attachments.append(att)
     return attachments
 
 
@@ -1845,19 +1872,67 @@ def _map_notices(res: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
     return out[: max(1, min(100, limit))]
 
 
+def _fetch_comments_page(
+    auth: Any,
+    work_id: str,
+    cursor: str = "0",
+    count: int = 20,
+    insert_ids: Optional[str] = None,
+) -> Dict[str, Any]:
+    """调用 /aweme/v1/web/comment/list/，支持自定义 count(最多20) 与 insert_ids 置顶定位父评论楼。"""
+    import requests as _req  # type: ignore
+    from builder.header import HeaderBuilder, HeaderType  # type: ignore
+    from builder.params import Params  # type: ignore
+    from dy_apis.douyin_api import check_risk_response  # type: ignore
+
+    wid = str(work_id or "").strip()
+    m = re.search(r"(\d{8,})", wid)
+    if m:
+        wid = m.group(1)
+    refer = f"https://www.douyin.com/video/{wid}"
+    headers = HeaderBuilder().build(HeaderType.GET)
+    headers.set_referer(refer)
+    headers.with_uifid(auth)
+    headers.with_bd_readonly(auth)
+    params = Params()
+    params.add_param("device_platform", "webapp")
+    params.add_param("aid", "6383")
+    params.add_param("channel", "channel_pc_web")
+    params.add_param("aweme_id", wid)
+    params.add_param("cursor", str(cursor or "0"))
+    params.add_param("count", str(max(1, min(20, int(count or 20)))))
+    params.add_param("item_type", "0")
+    if insert_ids:
+        params.add_param("insert_ids", str(insert_ids).strip())
+    params.with_platform(round_trip_time="0")
+    params.with_web_id(auth, refer)
+    params.with_uifid(auth)
+    params.with_verify_fp(auth)
+    params.add_param("msToken", auth.msToken)
+    params.with_a_bogus()
+    resp = _req.get(
+        params.signed_url("https://www.douyin.com/aweme/v1/web/comment/list/", auth),
+        headers=headers.get(),
+        cookies=auth.cookie,
+        verify=False,
+        timeout=15,
+    )
+    check_risk_response(resp)
+    return resp.json()
+
+
 @app.get("/comments")
 async def list_comments(
     role: str = Query("owner"),
     workId: str = Query(...),
     cursor: str = Query("0"),
     limit: int = Query(20),
+    insertId: Optional[str] = Query(None),
 ):
-    mods = _require_modules()
+    _require_modules()
     auth = _load_or_build_auth(role)
-    api = mods["DouyinAPI"]
     try:
-        url = workId if "://" in workId else f"https://www.douyin.com/video/{workId}"
-        res = await asyncio.to_thread(api.get_work_out_comment, auth, url, cursor)
+        res = await asyncio.to_thread(_fetch_comments_page, auth, workId, cursor, max(1, min(20, limit)), insertId)
         raw_list = (res or {}).get("comments") or []
         seen = set()
         items = []
@@ -1876,6 +1951,41 @@ async def list_comments(
             "items": items,
             "cursor": str((res or {}).get("cursor") or ""),
             "hasMore": bool((res or {}).get("has_more")),
+        }
+    except Exception as exc:
+        return JSONResponse(status_code=502, content={"code": "E_SPIDER_RISK", "error": str(exc)})
+
+
+@app.get("/comments/context")
+async def get_comment_context(
+    role: str = Query("avatar"),
+    workId: str = Query(...),
+    commentId: str = Query(...),
+):
+    """通过 insert_ids 反查某条评论所属的一级父评论（含父评论正文、配图/Live 图与子回复）。"""
+    _require_modules()
+    auth = _load_or_build_auth(role)
+    cid = str(commentId or "").strip()
+    if not cid:
+        return JSONResponse(status_code=400, content={"ok": False, "code": "E_BAD_ARG", "error": "commentId 必填"})
+    try:
+        res = await asyncio.to_thread(_fetch_comments_page, auth, workId, "0", 5, cid)
+        raw_list = (res or {}).get("comments") or []
+        if not raw_list or not isinstance(raw_list[0], dict):
+            return {"ok": True, "parentComment": None, "targetComment": None, "replies": []}
+        top = _map_comment_item(raw_list[0])
+        if not top:
+            return {"ok": True, "parentComment": None, "targetComment": None, "replies": []}
+        replies = top.get("replies") or []
+        if top["commentId"] == cid:
+            return {"ok": True, "parentComment": None, "targetComment": top, "replies": replies}
+        target_hit = next((r for r in replies if r.get("commentId") == cid), None)
+        # 只有置顶楼确实包含该子评论，或抖音按 insert_ids 明确返回了该楼时，才把 top 记为父评论
+        return {
+            "ok": True,
+            "parentComment": top,
+            "targetComment": target_hit,
+            "replies": replies,
         }
     except Exception as exc:
         return JSONResponse(status_code=502, content={"code": "E_SPIDER_RISK", "error": str(exc)})
@@ -1926,8 +2036,13 @@ async def get_work(role: str = Query("owner"), workId: str = Query(...)):
                 if not isinstance(img, dict):
                     continue
                 img_url = _pick_first_url(img.get("download_url_list") or img.get("url_list"))
-                if img_url:
-                    media.append({"kind": "image", "url": img_url})
+                live_video_url = _extract_video_play_url(img.get("video"))
+                if img_url or live_video_url:
+                    item_ref: Dict[str, Any] = {"kind": "image", "url": img_url or live_video_url}
+                    if live_video_url:
+                        item_ref["isLivePhoto"] = True
+                        item_ref["liveVideoUrl"] = live_video_url
+                    media.append(item_ref)
 
         play_urls = ((video.get("play_addr") or {}).get("url_list")) or []
         if not play_urls and isinstance(video.get("bit_rate"), list):

@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { resolve, sep } from 'node:path'
-import type { ActorRelation, ChannelEvent, SendTarget } from '../types.ts'
+import type { ActorRelation, ChannelEvent, InboundAttachment, SendTarget } from '../types.ts'
 import type { DouyinChannel } from '../channel/contract.ts'
 import type { DouyinConfig } from '../config/schema.ts'
 import { readableScopes, writeScope } from './memory.ts'
@@ -61,6 +61,8 @@ export interface ToolDeps {
     actorId?: string
     actorRelation?: ActorRelation
     workId?: string
+    commentId?: string
+    attachments?: InboundAttachment[]
   }
   now?: () => number
 }
@@ -618,19 +620,32 @@ export function createAgentTools(deps: ToolDeps): AgentTool[] {
           {
             name: 'douyin_send_work_media_dm',
             description:
-              '仅限主人或互关好友在评论区委托时调用：从当前评论所在作品精准提取图集第 N 张图（imageIndices，1-based）或视频第 N 秒画面（seconds），并私信发给评论当事人本人。单次最多 3 张，严禁用于陌生人或发送其他作品。',
+              '仅限主人或互关好友在评论区委托时调用：将当前作品的原视频（sendVideo=true，<=25MB）、图集/实况图/混排视频第 N 项（imageIndices，1-based）、视频第 N 秒截帧（seconds），或父评论/当前评论里的图片与实况图（source="parent_comment"|"current_comment"）私信发给评论当事人本人。单次最多 3 份素材，严禁用于陌生人或发送其他作品。',
             inputSchema: {
               type: 'object',
               properties: {
+                source: {
+                  type: 'string',
+                  enum: ['work', 'parent_comment', 'current_comment'],
+                  description: '素材来源：默认 work（当前作品）；parent_comment（被回复的上级父评论配图/实况图）；current_comment（当前评论配图/实况图）',
+                },
+                sendVideo: {
+                  type: 'boolean',
+                  description: '当 source=work 时，设为 true 直接发送当前作品原视频（.mp4，上限 25MB）',
+                },
                 imageIndices: {
                   type: 'array',
                   items: { type: 'number' },
-                  description: '图集第几张（从 1 开始计数，最多 3 张，例如 [3] 表示第 3 张图）',
+                  description: '图集/混排合集第几项（从 1 开始计数，最多 3 项，例如 [3] 表示第 3 张图/实况图/合集视频）',
                 },
                 seconds: {
                   type: 'array',
                   items: { type: 'number' },
                   description: '视频第几秒截帧（非负秒数，最多 3 个时间点，例如 [12] 表示第 12 秒）',
+                },
+                preferLiveVideo: {
+                  type: 'boolean',
+                  description: '遇到 Live 实况图或合集混排视频时是否优先发送 MP4 动态视频（默认 true；设为 false 则只发静态原图）',
                 },
                 text: {
                   type: 'string',
@@ -656,6 +671,12 @@ export function createAgentTools(deps: ToolDeps): AgentTool[] {
               if (!c.runtime.enabled || c.runtime.emergencyStop || c.runtime.mode !== 'auto') {
                 return { error: '当前运行模式不允许直接发私信（仅 auto 且未急停时可用）' }
               }
+              const rawSource = String(input.source ?? 'work')
+              const source = (
+                rawSource === 'parent_comment' || rawSource === 'current_comment' ? rawSource : 'work'
+              ) as 'work' | 'parent_comment' | 'current_comment'
+              const sendVideo = input.sendVideo === true
+              const preferLiveVideo = input.preferLiveVideo !== false
               const imageIndices = Array.isArray(input.imageIndices)
                 ? [...new Set((input.imageIndices as number[]).map((x) => Math.trunc(Number(x))).filter((n) => Number.isFinite(n) && n >= 1))].slice(0, 3)
                 : []
@@ -663,8 +684,8 @@ export function createAgentTools(deps: ToolDeps): AgentTool[] {
                 ? [...new Set((input.seconds as number[]).map(Number).filter((n) => Number.isFinite(n) && n >= 0))].slice(0, 3)
                 : []
               const text = typeof input.text === 'string' ? input.text.trim().slice(0, 120) : ''
-              if (!imageIndices.length && !seconds.length && !text) {
-                return { error: '请至少指定 imageIndices、seconds 或 text 之一' }
+              if (source === 'work' && !sendVideo && !imageIndices.length && !seconds.length && !text) {
+                return { error: '请至少指定 sendVideo、imageIndices、seconds、source(parent_comment/current_comment) 或 text 之一' }
               }
 
               const conversationId = await resolveDirectDmConversationId(
@@ -677,59 +698,195 @@ export function createAgentTools(deps: ToolDeps): AgentTool[] {
               let failedCount = 0
               const errors: string[] = []
 
-              if (imageIndices.length || seconds.length) {
-                let frames: Array<{ seconds: number; localPath: string; bytes: number }>
-                try {
-                  frames = await deps.channel.extractFrames({
-                    workId: actor.workId,
-                    ...(imageIndices.length ? { imageIndices } : {}),
-                    ...(seconds.length ? { seconds } : {}),
+              const sendMediaPayload = async (
+                payload: { kind: 'image' | 'video'; base64: string; mime: string; filePath?: string; fileName?: string; gif?: boolean },
+                idx: number,
+              ) => {
+                if (sentCount > 0) {
+                  await new Promise<void>((r) => {
+                    const t = setTimeout(r, 600)
+                    t.unref?.()
                   })
-                } catch (e) {
-                  return { ok: false, error: `提取当前作品素材失败：${(e as Error).message}` }
                 }
-                if (!frames.length) {
-                  return { ok: false, error: '未能从当前作品提取到对应图片或视频帧' }
+                const receipt = await deps.channel.send(
+                  {
+                    target: dmTarget,
+                    content: '',
+                    media: payload,
+                  },
+                  `tool-work-dm:${actor.workId}:${actor.actorId}:${now()}:${idx}`,
+                )
+                if (receipt.status === 'confirmed') sentCount += 1
+                else {
+                  failedCount += 1
+                  errors.push(receipt.code || receipt.status)
                 }
-                for (let i = 0; i < Math.min(frames.length, 3); i += 1) {
-                  const frame = frames[i]!
-                  if (!existsSync(frame.localPath)) {
+              }
+
+              // 情况 1：发送父评论或当前评论的配图 / Live 图
+              if (source === 'parent_comment' || source === 'current_comment') {
+                let atts: InboundAttachment[] = []
+                if (source === 'current_comment' && actor.attachments?.length) {
+                  atts = actor.attachments
+                } else if (actor.commentId && typeof deps.channel.getCommentContext === 'function') {
+                  try {
+                    const ctxRes = await deps.channel.getCommentContext({ workId: actor.workId, commentId: actor.commentId })
+                    atts =
+                      source === 'parent_comment'
+                        ? (ctxRes.parentComment?.attachments ?? [])
+                        : (ctxRes.targetComment?.attachments ?? actor.attachments ?? [])
+                  } catch (e) {
+                    return { ok: false, error: `获取评论附件失败：${(e as Error).message}` }
+                  }
+                }
+                const mediaAtts = atts.filter((a) => (a.kind === 'image' || a.kind === 'emoji') && (a.url || a.liveVideoUrl))
+                if (!mediaAtts.length) {
+                  return { ok: false, error: source === 'parent_comment' ? '父评论未包含可发送的图片或实况图' : '当前评论未包含可发送的图片或实况图' }
+                }
+                if (!deps.channel.fetchAttachmentBytes) {
+                  return { ok: false, error: '当前通道不支持拉取评论附件' }
+                }
+                const pickedAtts = imageIndices.length
+                  ? imageIndices.map((i) => mediaAtts[i - 1]).filter((x): x is InboundAttachment => Boolean(x))
+                  : mediaAtts.slice(0, 3)
+                if (!pickedAtts.length) {
+                  return { ok: false, error: `评论共有 ${mediaAtts.length} 张图，指定序号超出范围` }
+                }
+                for (let i = 0; i < Math.min(pickedAtts.length, 3); i += 1) {
+                  const att = pickedAtts[i]!
+                  const wantLive = preferLiveVideo && Boolean(att.liveVideoUrl)
+                  const targetUrl = wantLive ? att.liveVideoUrl! : att.url!
+                  const fetched = await deps.channel.fetchAttachmentBytes({ url: targetUrl, skey: att.skey })
+                  if (!fetched.ok) {
                     failedCount += 1
-                    errors.push(`文件不存在:${frame.localPath}`)
+                    errors.push(fetched.reason)
                     continue
                   }
-                  const buf = readFileSync(frame.localPath)
-                  const mime = detectImageMime(buf)
-                  if (!mime.startsWith('image/')) {
-                    failedCount += 1
-                    errors.push('非有效图片格式')
-                    continue
+                  if (wantLive) {
+                    await sendMediaPayload(
+                      {
+                        kind: 'video',
+                        base64: fetched.data.toString('base64'),
+                        mime: 'video/mp4',
+                        fileName: `comment_live_${i + 1}.mp4`,
+                      },
+                      i,
+                    )
+                  } else {
+                    const mime = detectImageMime(fetched.data)
+                    if (!mime.startsWith('image/')) {
+                      failedCount += 1
+                      errors.push('非有效图片格式')
+                      continue
+                    }
+                    await sendMediaPayload(
+                      {
+                        kind: 'image',
+                        base64: fetched.data.toString('base64'),
+                        mime,
+                        gif: mime === 'image/gif',
+                      },
+                      i,
+                    )
                   }
-                  if (i > 0) {
-                    await new Promise<void>((r) => {
-                      const t = setTimeout(r, 600)
-                      t.unref?.()
+                }
+              } else {
+                // 情况 2：当前作品原视频 / 图集(含实况图与混排视频) / 视频截帧
+                if ((sendVideo || imageIndices.length) && typeof deps.channel.downloadWorkMedia === 'function') {
+                  let downloaded: Array<{ kind: 'image' | 'video'; localPath: string; mime: string; bytes: number }>
+                  try {
+                    downloaded = await deps.channel.downloadWorkMedia({
+                      workId: actor.workId,
+                      sendVideo,
+                      ...(imageIndices.length ? { imageIndices } : {}),
+                      preferLiveVideo,
                     })
+                  } catch (e) {
+                    return { ok: false, error: `获取当前作品媒体失败：${(e as Error).message}` }
                   }
-                  const receipt = await deps.channel.send(
-                    {
-                      target: dmTarget,
-                      content: '',
-                      media: {
+                  for (let i = 0; i < Math.min(downloaded.length, 3); i += 1) {
+                    const item = downloaded[i]!
+                    if (!existsSync(item.localPath)) {
+                      failedCount += 1
+                      errors.push(`文件不存在:${item.localPath}`)
+                      continue
+                    }
+                    const buf = readFileSync(item.localPath)
+                    if (item.kind === 'video') {
+                      await sendMediaPayload(
+                        {
+                          kind: 'video',
+                          base64: buf.toString('base64'),
+                          mime: item.mime || 'video/mp4',
+                          filePath: item.localPath,
+                          fileName: `work_${i + 1}.mp4`,
+                        },
+                        i,
+                      )
+                    } else {
+                      const mime = detectImageMime(buf)
+                      if (!mime.startsWith('image/')) {
+                        failedCount += 1
+                        errors.push('非有效图片格式')
+                        continue
+                      }
+                      await sendMediaPayload(
+                        {
+                          kind: 'image',
+                          base64: buf.toString('base64'),
+                          mime,
+                          filePath: item.localPath,
+                          gif: mime === 'image/gif',
+                        },
+                        i,
+                      )
+                    }
+                  }
+                } else if (sendVideo) {
+                  return { ok: false, error: '当前通道不支持直接下载发送作品原视频' }
+                }
+
+                // 视频截帧（或无 downloadWorkMedia 时的图集降级路径）
+                const needExtractFallback =
+                  seconds.length > 0 || (imageIndices.length > 0 && typeof deps.channel.downloadWorkMedia !== 'function')
+                if (needExtractFallback) {
+                  let frames: Array<{ seconds: number; localPath: string; bytes: number }>
+                  try {
+                    frames = await deps.channel.extractFrames({
+                      workId: actor.workId,
+                      ...(imageIndices.length && typeof deps.channel.downloadWorkMedia !== 'function' ? { imageIndices } : {}),
+                      ...(seconds.length ? { seconds } : {}),
+                    })
+                  } catch (e) {
+                    return { ok: false, error: `提取当前作品素材失败：${(e as Error).message}` }
+                  }
+                  if (!frames.length && sentCount === 0) {
+                    return { ok: false, error: '未能从当前作品提取到对应图片或视频帧' }
+                  }
+                  for (let i = 0; i < Math.min(frames.length, 3); i += 1) {
+                    const frame = frames[i]!
+                    if (!existsSync(frame.localPath)) {
+                      failedCount += 1
+                      errors.push(`文件不存在:${frame.localPath}`)
+                      continue
+                    }
+                    const buf = readFileSync(frame.localPath)
+                    const mime = detectImageMime(buf)
+                    if (!mime.startsWith('image/')) {
+                      failedCount += 1
+                      errors.push('非有效图片格式')
+                      continue
+                    }
+                    await sendMediaPayload(
+                      {
                         kind: 'image',
                         base64: buf.toString('base64'),
                         mime,
                         filePath: frame.localPath,
                         gif: mime === 'image/gif',
                       },
-                    },
-                    `tool-work-dm:${actor.workId}:${actor.actorId}:${now()}:${i}`,
-                  )
-                  if (receipt.status === 'confirmed') {
-                    sentCount += 1
-                  } else {
-                    failedCount += 1
-                    errors.push(receipt.code || receipt.status)
+                      10 + i,
+                    )
                   }
                 }
               }
@@ -774,6 +931,8 @@ export function actorOf(event: ChannelEvent): {
   actorId?: string
   actorRelation?: ActorRelation
   workId?: string
+  commentId?: string
+  attachments?: InboundAttachment[]
 } {
   if (event.type === 'dm.received') {
     return { surface: 'dm', contactUid: event.actorId, actorId: event.actorId, actorRelation: event.actorRelation }
@@ -787,5 +946,12 @@ export function actorOf(event: ChannelEvent): {
       actorRelation: event.actorRelation,
     }
   }
-  return { surface: 'comment', actorId: event.actorId, actorRelation: event.actorRelation, workId: event.workId }
+  return {
+    surface: 'comment',
+    actorId: event.actorId,
+    actorRelation: event.actorRelation,
+    workId: event.workId,
+    commentId: event.commentId,
+    attachments: event.attachments,
+  }
 }

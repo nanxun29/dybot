@@ -133,6 +133,20 @@ export interface UpstreamChannelApi {
   invoke(method: string, args?: Record<string, unknown>): Promise<unknown>
 }
 
+export interface CommentContextResult {
+  parentComment?: CommentNode
+  targetComment?: CommentNode
+  replies?: CommentNode[]
+}
+
+export interface DownloadedWorkMedia {
+  kind: 'image' | 'video'
+  localPath: string
+  mime: string
+  bytes: number
+  label?: string
+}
+
 export interface DouyinChannel {
   readonly backend?: 'upstream' | 'legacy' | 'spider'
   readonly upstream?: UpstreamChannelApi
@@ -144,6 +158,16 @@ export interface DouyinChannel {
   /** 只读能力 */
   listComments(input: { workId: string; cursor?: string; limit?: number }): Promise<CommentPage>
   readThread(input: { workId: string; commentId: string }): Promise<CommentNode[]>
+  /** 通过 insert_ids 反查某条评论所属的一级父评论（含父评论配图/Live 图与子回复） */
+  getCommentContext?(input: { workId: string; commentId: string }): Promise<CommentContextResult>
+  /** 按需下载当前作品原视频（.mp4）或图集/实况图指定项（静图或实况 MP4）供私信发送 */
+  downloadWorkMedia?(input: {
+    workId: string
+    imageIndices?: number[]
+    sendVideo?: boolean
+    preferLiveVideo?: boolean
+    maxVideoBytes?: number
+  }): Promise<DownloadedWorkMedia[]>
   getWork(input: { workId: string }): Promise<WorkMeta>
   getUserProfile?(input: { secUid?: string; userUrl?: string; query?: string }): Promise<UserProfile>
   listUserWorks?(input?: { uid?: string; secUid?: string; userUrl?: string; query?: string; cursor?: string; limit?: number }): Promise<WorkMeta[]>
