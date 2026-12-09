@@ -1,35 +1,59 @@
 # 可选 DouYin_Spider Python Sidecar（DYBO_BROWSER_BACKEND=spider 时启用）
-# 构建参数可锁定 cv-cat/DouYin_Spider 仓库与提交：
+# 默认锁定已核验的 cv-cat/DouYin_Spider 提交，也可通过 --build-arg 覆盖：
 #   docker build -f deploy/spider/Dockerfile.spider -t dsh-aurabot-douyin/spider:local deploy/spider
-FROM registry-1.docker.io/library/python:3.11-slim
+FROM registry-1.docker.io/library/node:24-bookworm-slim AS nodebin
 
-ARG SPIDER_REPO="https://github.com/cv-cat/DouYin_Spider.git"
-ARG SPIDER_REF="master"
+FROM registry-1.docker.io/library/python:3.11-slim-bookworm
+
+ARG SPIDER_REPO="https://github.com/cv-cat/DouYin_Spider"
+ARG SPIDER_REF="d151f9c2980abc304c1ae4918c2272675cd9e4c2"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     SPIDER_HOME=/opt/DouYin_Spider \
+    SPIDER_DATA_DIR=/data/spider \
     PYTHONPATH=/opt/DouYin_Spider
 
-RUN apt-get -o Acquire::Retries=3 -o Acquire::http::Pipeline-Depth=0 update \
-    && apt-get -o Acquire::Retries=3 -o Acquire::http::Pipeline-Depth=0 install -y --no-install-recommends \
-      git curl ca-certificates nodejs npm \
-    && rm -rf /var/lib/apt/lists/*
+# 复用 bookworm 同源单文件 node（供 utils/acrawler.py / challenge_template.py 调用），零 apt 依赖
+COPY --from=nodebin /usr/local/bin/node /usr/local/bin/node
 
 WORKDIR /srv/spider
+RUN mkdir -p "$SPIDER_DATA_DIR" && node -v
 
-# 拉取 DouYin_Spider 上游并安装其依赖（若构建时离线可通过 volume 挂载到 /opt/DouYin_Spider）
-RUN git clone --depth 1 --branch "$SPIDER_REF" "$SPIDER_REPO" "$SPIDER_HOME" \
-    && if [ -f "$SPIDER_HOME/requirements.txt" ]; then pip install --no-cache-dir -r "$SPIDER_HOME/requirements.txt"; fi \
-    && if [ -f "$SPIDER_HOME/package.json" ]; then (cd "$SPIDER_HOME" && npm install --omit=dev --no-audit --no-fund && rm -rf /root/.npm); fi
+# 用 Python 标准库直接下载锁定提交源码包并安装依赖，避免依赖 git/apt；
+# 注意：上游 requirements.txt 中的 blackboxprotobuf 会声明 protobuf==3.10，
+# 因此安装完毕后必须显式重新钉住 protobuf>=5.27，避免 Response_pb2.py 报 runtime_version 缺失。
+RUN python3 -c "import io, os, shutil, tarfile, urllib.request; \
+    repo = os.environ['SPIDER_REPO'].rstrip('/').removesuffix('.git'); \
+    ref = os.environ['SPIDER_REF']; \
+    url = f'{repo}/archive/{ref}.tar.gz'; \
+    req = urllib.request.Request(url, headers={'User-Agent': 'dybot-docker-build'}); \
+    data = urllib.request.urlopen(req, timeout=120).read(); \
+    tf = tarfile.open(fileobj=io.BytesIO(data), mode='r:gz'); \
+    top = tf.getnames()[0].split('/')[0]; \
+    tf.extractall('/opt'); \
+    shutil.move(os.path.join('/opt', top), os.environ['SPIDER_HOME']); \
+    print('extracted', url, '->', os.environ['SPIDER_HOME'])" \
+    && if [ -f "$SPIDER_HOME/requirements.txt" ]; then \
+         grep -viE '^[[:space:]]*blackboxprotobuf' "$SPIDER_HOME/requirements.txt" > /tmp/spider-reqs.txt; \
+         pip install --no-cache-dir -r /tmp/spider-reqs.txt; \
+         rm -f /tmp/spider-reqs.txt; \
+         pip install --no-cache-dir six; \
+         pip install --no-cache-dir --no-deps blackboxprotobuf; \
+       fi \
+    && pip install --no-cache-dir --upgrade "protobuf>=5.27"
 
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY server.py ./
 
+# 构建期自检：确认核心上游模块、protobuf 运行时、node 与 FastAPI 桥接服务均可正常导入
+RUN python3 -c "import server; mods = server._load_spider_modules(); assert isinstance(mods, dict), f'load failed: {mods}'; assert server.app is not None; print('DouYin_Spider sidecar imports verified:', sorted(mods.keys()))"
+
+VOLUME ["/data/spider"]
 EXPOSE 9300
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD ["curl", "-sf", "http://127.0.0.1:9300/health?role=avatar"]
+    CMD ["python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9300/health?role=avatar', timeout=4)"]
 
 CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "9300"]

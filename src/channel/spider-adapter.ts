@@ -209,7 +209,7 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
   startSseLoop()
 
   const channel: DouyinChannel & { push(event: ChannelEvent): void } = {
-    backend: 'legacy',
+    backend: 'spider',
     role: opts.role,
     readOnly: opts.role === 'owner',
 

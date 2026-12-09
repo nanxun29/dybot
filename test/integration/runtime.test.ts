@@ -31,8 +31,9 @@ function withRuntime(fn: (r: ReturnType<typeof createRuntime>, dir: string) => v
   }
 }
 
-test('运行时：24 个管理接口（控制台/草稿/联系人/群/作品/视频/系统/急停）+ 5 个感知器，且不泄漏真实发送', withRuntime(async (r) => {
-  assert.equal(r.routes.length, 24)
+test('运行时：28 个管理接口（含 Spider 扫码/控制台/草稿/联系人/群/作品/视频/系统/急停）+ 5 个感知器，且不泄漏真实发送', withRuntime(async (r) => {
+  assert.equal(r.routes.length, 28)
+  assert.ok(r.routes.some((route) => route.path === '/api/douyin/spider/qr'))
   assert.deepEqual(r.bus.ids, [
     'OwnerNotificationWatcher',
     'OwnerCreatorWatcher',

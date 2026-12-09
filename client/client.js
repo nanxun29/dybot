@@ -1116,7 +1116,26 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
       const [caps, setCaps] = useState([])
       const [upstream, setUpstream] = useState([])
       const [videos, setVideos] = useState([])
+      const [spider, setSpider] = useState(null)
+      const [qrState, setQrState] = useState(null) // { role, sessionId, status, qrImageDataUrl, error, loading }
       const [err, setErr] = useState('')
+      const qrTimerRef = useRef(null)
+
+      const stopQrPoll = useCallback(() => {
+        if (qrTimerRef.current) {
+          clearInterval(qrTimerRef.current)
+          qrTimerRef.current = null
+        }
+      }, [])
+
+      const loadSpider = useCallback(async () => {
+        try {
+          const sp = await api('/spider/status')
+          setSpider(sp || null)
+        } catch (e) {
+          setSpider({ configured: false, reachable: false, error: e.message })
+        }
+      }, [])
 
       const load = useCallback(async () => {
         try {
@@ -1126,8 +1145,87 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
           setUpstream((u && u.items) || [])
           setVideos((v && v.items) || [])
         } catch (e) { setErr(e.message) }
-      }, [])
-      useEffect(() => { load() }, [load])
+        loadSpider()
+      }, [loadSpider])
+      useEffect(() => { load(); return () => stopQrPoll() }, [load, stopQrPoll])
+
+      const QR_STATUS_LABELS = {
+        starting: '正在初始化抖音签名与登录二维码（约需 15–30 秒），请稍候…',
+        pending: '请使用抖音 App 扫一扫上方二维码（每 60 秒自动刷新）',
+        scanned: '已扫码！请在手机抖音 App 上点击确认登录',
+        throttled: '抖音短暂限频中，正在自动退避等待，请勿关闭窗口…',
+        confirmed: '扫码登录成功！凭证已持久化保存',
+        expired: '二维码已超时，请点击按钮重新获取',
+        error: '获取或校验二维码失败',
+        cancelled: '已取消本次扫码',
+      }
+
+      const startQrLogin = async (role) => {
+        stopQrPoll()
+        setQrState({ role, status: 'starting', loading: true })
+        try {
+          const r = await api('/spider/qr', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ role }),
+          })
+          if (!r || !r.ok) {
+            const msg = (r && r.error) || '获取二维码失败'
+            setQrState({ role, status: 'error', error: msg, loading: false })
+            toast(msg, 'err')
+            return
+          }
+          const sid = r.sessionId || ''
+          setQrState({
+            role,
+            sessionId: sid,
+            status: r.status || 'pending',
+            qrImageDataUrl: r.qrImageDataUrl || '',
+            qrUrl: r.qrUrl || '',
+            loading: false,
+          })
+          qrTimerRef.current = setInterval(async () => {
+            try {
+              const st = await api('/spider/qr/status?role=' + encodeURIComponent(role) + '&sessionId=' + encodeURIComponent(sid))
+              if (!st) return
+              setQrState((prev) => ({
+                ...(prev || { role, sessionId: sid }),
+                status: st.status || (prev && prev.status) || 'pending',
+                qrImageDataUrl: st.qrImageDataUrl || (prev && prev.qrImageDataUrl) || '',
+                qrUrl: st.qrUrl || (prev && prev.qrUrl) || '',
+                uid: st.uid || '',
+                error: st.error || '',
+                loading: false,
+              }))
+              if (st.status === 'confirmed') {
+                stopQrPoll()
+                toast((role === 'owner' ? '大号' : '小号') + '扫码登录成功' + (st.uid ? '（UID ' + st.uid + '）' : ''), 'ok')
+                loadSpider()
+              } else if (st.status === 'expired' || st.status === 'error' || st.status === 'cancelled') {
+                stopQrPoll()
+              }
+            } catch {
+              // 轮询瞬时错误不打断，下周期重试
+            }
+          }, 2500)
+        } catch (e) {
+          setQrState({ role, status: 'error', error: e.message, loading: false })
+          toast('发起扫码失败：' + e.message, 'err')
+        }
+      }
+
+      const logoutSpider = async (role) => {
+        if (typeof window !== 'undefined' && !window.confirm('确认退出' + (role === 'owner' ? '大号' : '小号') + '的 DouYin_Spider 登录态并清除本地保存的凭证？')) return
+        try {
+          await api('/spider/session?role=' + encodeURIComponent(role), { method: 'DELETE' })
+          if (qrState && qrState.role === role) {
+            stopQrPoll()
+            setQrState(null)
+          }
+          toast('已清除' + (role === 'owner' ? '大号' : '小号') + ' Spider 登录凭证', 'ok')
+          loadSpider()
+        } catch (e) { toast(e.message, 'err') }
+      }
 
       const delVideo = async (workId) => {
         try {
@@ -1135,6 +1233,40 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
           toast('已清除视频缓存', 'ok')
           load()
         } catch (e) { toast(e.message, 'err') }
+      }
+
+      const renderSpiderAccount = (role, label, info) => {
+        const logged = Boolean(info && info.loggedIn)
+        return h(
+          'div',
+          { key: role, className: 'dy-flex', style: { justifyContent: 'space-between', padding: '10px 0', borderTop: '1px solid var(--dy-line)' } },
+          h(
+            'div',
+            { className: 'dy-flex' },
+            h('strong', null, label),
+            logged
+              ? h('span', { className: 'dy-pill ok' }, '已登录' + (info.uid ? ' · UID ' + info.uid : ''))
+              : h('span', { className: 'dy-pill warn' }, '未登录'),
+            logged && info.source ? h('span', { className: 'dy-pill' }, info.source === 'qrcode' ? '扫码持久化' : '环境变量') : null,
+            logged && info.hasTicket && info.hasDtrait ? h('span', { className: 'dy-pill ok' }, '含完整发评票据') : null,
+            role === 'avatar' && logged
+              ? h('span', { className: cx('dy-pill', info.wsConnected ? 'ok' : 'warn') }, info.wsConnected ? 'WS 实时推送在线' : 'WS 连接中')
+              : null,
+          ),
+          h(
+            'div',
+            { className: 'dy-flex' },
+            h('button', {
+              type: 'button',
+              className: 'dy-btn sm primary',
+              disabled: !spider || !spider.reachable || Boolean(qrState && qrState.loading),
+              onClick: () => startQrLogin(role),
+            }, logged ? '重新扫码' : '扫码登录'),
+            logged
+              ? h('button', { type: 'button', className: 'dy-btn sm danger', onClick: () => logoutSpider(role) }, '退出登录')
+              : null,
+          ),
+        )
       }
 
       return h(
@@ -1150,10 +1282,67 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
             { className: 'dy-flex' },
             upstream.length
               ? upstream.map((u) =>
-                  h('span', { key: u.role, className: 'dy-pill ok' }, u.role, ' · backend=', u.backend, ' · ', (u.methods || []).length, ' 方法 / ', (u.commands || []).length, ' 命令'),
+                  h('span', { key: u.role, className: 'dy-pill ok' }, labelOf(ROLE_LABELS, u.role), ' · 后端=', u.backend, ' · ', (u.methods || []).length, ' 方法 / ', (u.commands || []).length, ' 命令'),
                 )
               : h('span', { className: 'dy-sub' }, '未检测到通道'),
           ),
+        ),
+        h(
+          'div',
+          { className: 'dy-card' },
+          h(
+            'h3',
+            null,
+            '轻量协议后端（DouYin_Spider）与扫码登录',
+            h('button', { type: 'button', className: 'dy-btn sm', onClick: loadSpider }, '刷新状态'),
+          ),
+          h(
+            'div',
+            { className: 'dy-flex', style: { marginBottom: 10 } },
+            h('span', { className: 'dy-pill' }, '当前生效后端：', (spider && spider.activeBackend === 'spider') ? 'DouYin_Spider 轻量协议' : '浏览器 CDP（默认）'),
+            spider && spider.reachable
+              ? h('span', { className: 'dy-pill ok' }, 'Sidecar 服务在线')
+              : h('span', { className: 'dy-pill warn' }, 'Sidecar 未启动'),
+          ),
+          spider && spider.reachable
+            ? h(
+                'div',
+                null,
+                renderSpiderAccount('owner', '大号（只读 · owner）', spider.owner),
+                renderSpiderAccount('avatar', '小号（读写 · avatar）', spider.avatar),
+                qrState
+                  ? h(
+                      'div',
+                      { className: 'dy-note', style: { marginTop: 12, display: 'flex', gap: 16, alignItems: 'center', flexWrap: 'wrap' } },
+                      qrState.qrImageDataUrl
+                        ? h('img', {
+                            src: qrState.qrImageDataUrl,
+                            alt: '抖音登录二维码',
+                            style: { width: 176, height: 176, borderRadius: 8, background: '#fff', padding: 6, border: '1px solid var(--dy-line)' },
+                          })
+                        : null,
+                      h(
+                        'div',
+                        { style: { flex: 1, minWidth: 220 } },
+                        h('div', { style: { fontWeight: 600, marginBottom: 6 } }, (qrState.role === 'owner' ? '大号（只读）' : '小号（读写）') + '扫码登录'),
+                        h('div', { className: 'dy-sub' }, QR_STATUS_LABELS[qrState.status] || qrState.status),
+                        qrState.error ? h('div', { style: { color: 'var(--dy-err)', marginTop: 6 } }, qrState.error) : null,
+                        h(
+                          'div',
+                          { className: 'dy-flex', style: { marginTop: 10 } },
+                          h('button', { type: 'button', className: 'dy-btn sm', onClick: () => startQrLogin(qrState.role) }, '刷新二维码'),
+                          h('button', { type: 'button', className: 'dy-btn sm', onClick: () => { stopQrPoll(); setQrState(null) } }, '关闭'),
+                        ),
+                      ),
+                    )
+                  : null,
+              )
+            : h(
+                'div',
+                { className: 'dy-sub' },
+                '当前未运行 DouYin_Spider sidecar（', (spider && spider.error) || '默认使用浏览器 CDP 后端', '）。如需启用轻量协议后端并在此处直接扫码登录，请运行：',
+                h('code', { className: 'dy-code', style: { marginLeft: 4 } }, 'docker compose -f deploy/docker-compose.yml --profile spider --profile app up -d'),
+              ),
         ),
         h(
           'div',

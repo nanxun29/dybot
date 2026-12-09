@@ -1,21 +1,33 @@
 """
 可选 DouYin_Spider Python Sidecar（供 dybot DYBO_BROWSER_BACKEND=spider 接入）。
 
-设计原则：
-1. 严格区分双账号：owner 强制只读，任何 /send 请求直接 403 E_OWNER_READONLY；
-2. 凭证通过环境变量注入（OWNER_DY_COOKIES / AVATAR_DY_COOKIES 等），绝不硬编码或打印；
-3. 只暴露内网 REST + SSE 接口，不映射公网端口；
-4. 若 cv-cat/DouYin_Spider 某个接口变更或未配凭证，返回清晰结构化错误码，不静默伪造数据。
+直接复用上游 cv-cat/DouYin_Spider（固定提交 d151f9c2980abc304c1ae4918c2272675cd9e4c2）能力：
+1. 双账号独立凭证与持久化：支持在 DSH 面板内直接扫码登录大号（owner）与小号（avatar），
+   完整凭证（Cookie + ticket + ts_sign + client_cert + private_key + dtrait_blob）落盘到
+   SPIDER_DATA_DIR/{role}.json（权限 0600），也兼容通过环境变量注入（OWNER_DY_COOKIES 等）；
+2. 严格区分双账号：owner 强制只读，任何 /send 请求直接 403 E_OWNER_READONLY；
+3. 实时消息推送：小号登录后自动启动上游 DouyinRecvMsg 长连接线程，将私信/群聊 protobuf
+   消息写入内存会话缓存并实时推送到 SSE /events；
+4. 全部 REST 接口对齐上游真实签名（get_work_out_comment / get_work_inner_comment /
+   get_notice_list / get_work_info / get_user_work_info / publish_comment /
+   create_conversation / send_msg），绝不打印或回传敏感凭证原文。
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
 import os
 import sys
+import threading
 import time
-from typing import Any, Dict, List, Optional
+import uuid
+from collections import deque
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -24,66 +36,758 @@ SPIDER_HOME = os.environ.get("SPIDER_HOME", "/opt/DouYin_Spider")
 if SPIDER_HOME and os.path.isdir(SPIDER_HOME) and SPIDER_HOME not in sys.path:
     sys.path.insert(0, SPIDER_HOME)
 
-app = FastAPI(title="dybot DouYin_Spider Sidecar", version="0.1.0")
+SPIDER_DATA_DIR = os.environ.get("SPIDER_DATA_DIR", "/data/spider")
+VALID_ROLES = ("owner", "avatar")
 
 _event_queues: Dict[str, List[asyncio.Queue[str]]] = {"owner": [], "avatar": []}
+_main_loop: Optional[asyncio.AbstractEventLoop] = None
+_state_lock = threading.RLock()
+_auth_cache: Dict[str, Any] = {}
+_auth_meta: Dict[str, Dict[str, Any]] = {}
 
 
-def _cookies_for(role: str) -> str:
-    if role == "owner":
-        return os.environ.get("OWNER_DY_COOKIES", "").strip()
-    if role == "avatar":
-        return os.environ.get("AVATAR_DY_COOKIES", "").strip()
-    raise HTTPException(status_code=400, detail="invalid role")
+# ---------------------------------------------------------------------------
+# 上游模块按需导入
+# ---------------------------------------------------------------------------
 
-
-def _load_spider_api():
+def _load_spider_modules():
     try:
+        # 必须先导入 dy_apis.douyin_api 再导入 builder.auth，避免上游两者的循环导入顺序报错
         from dy_apis.douyin_api import DouyinAPI  # type: ignore
-        return DouyinAPI
+        from builder.auth import DouyinAuth  # type: ignore
+        from dy_apis.douyin_recv_msg import DouyinRecvMsg  # type: ignore
+        from dy_apis.login_api import DYLoginApi  # type: ignore
+        from static import Live_pb2, Response_pb2  # type: ignore
+
+        return {
+            "DouyinAuth": DouyinAuth,
+            "DouyinAPI": DouyinAPI,
+            "DYLoginApi": DYLoginApi,
+            "DouyinRecvMsg": DouyinRecvMsg,
+            "Live_pb2": Live_pb2,
+            "Response_pb2": Response_pb2,
+        }
     except Exception as exc:
         return exc
 
 
-def _build_auth(role: str):
-    cookies = _cookies_for(role)
-    if not cookies:
-        raise HTTPException(status_code=401, detail={"code": "E_COOKIE_EXPIRED", "error": f"{role} 未配置 DY_COOKIES"})
-    if "UIFID" not in cookies:
-        raise HTTPException(status_code=401, detail={"code": "E_COOKIE_EXPIRED", "error": f"{role} Cookie 缺少必需字段 UIFID"})
-    try:
-        from builder.auth import DouyinAuth  # type: ignore
+def _require_modules() -> Dict[str, Any]:
+    mods = _load_spider_modules()
+    if isinstance(mods, Exception):
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "E_SPIDER_UNAVAILABLE", "error": f"DouYin_Spider 模块不可用: {mods}"},
+        )
+    return mods
 
-        auth = DouyinAuth()
-        auth.perepare_auth(cookies, "", "")
-        return auth
+
+def _validate_role(role: str) -> str:
+    r = (role or "").strip().lower()
+    if r not in VALID_ROLES:
+        raise HTTPException(status_code=400, detail={"code": "E_BAD_ROLE", "error": f"无效角色: {role}"})
+    return r
+
+
+# ---------------------------------------------------------------------------
+# 持久化凭证管理（绝不向日志或 HTTP 响应输出明文 Cookie / 私钥 / ticket）
+# ---------------------------------------------------------------------------
+
+def _cred_path(role: str) -> str:
+    return os.path.join(SPIDER_DATA_DIR, f"{role}.json")
+
+
+def _read_saved_cred(role: str) -> Optional[Dict[str, Any]]:
+    path = _cred_path(role)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict) and str(data.get("cookies") or "").strip():
+            return data
+    except Exception:
+        return None
+    return None
+
+
+def _env_cred(role: str) -> Optional[Dict[str, Any]]:
+    prefix = "OWNER_DY_" if role == "owner" else "AVATAR_DY_"
+    cookies = os.environ.get(f"{prefix}COOKIES", "").strip()
+    if not cookies:
+        return None
+    return {
+        "cookies": cookies,
+        "ticket": os.environ.get(f"{prefix}TICKET", "").strip() or None,
+        "ts_sign": os.environ.get(f"{prefix}TS_SIGN", "").strip() or None,
+        "client_cert": os.environ.get(f"{prefix}CLIENT_CERT", "").strip() or None,
+        "private_key": os.environ.get(f"{prefix}PRIVATE_KEY", "").strip() or None,
+        "dtrait_blob": os.environ.get(f"{prefix}DTRAIT_BLOB", "").strip() or None,
+        "session_dtrait": os.environ.get(f"{prefix}SESSION_DTRAIT", "").strip() or None,
+        "source": "env",
+    }
+
+
+def _extract_auth_record(auth: Any, source: str, uid: str = "", sec_uid: str = "") -> Dict[str, Any]:
+    cookie_dict = getattr(auth, "cookie", None) or {}
+    cookie_str = "; ".join(f"{k}={v}" for k, v in cookie_dict.items()) if isinstance(cookie_dict, dict) and cookie_dict else str(getattr(auth, "cookie_str", "") or "")
+    return {
+        "cookies": cookie_str,
+        "ticket": getattr(auth, "ticket", None) or "",
+        "ts_sign": getattr(auth, "ts_sign", None) or "",
+        "client_cert": getattr(auth, "client_cert", None) or "",
+        "private_key": getattr(auth, "private_key", None) or "",
+        "dtrait_blob": getattr(auth, "dtrait_blob", None) or "",
+        "session_dtrait": getattr(auth, "session_dtrait", None) or "",
+        "uid": uid or "",
+        "sec_uid": sec_uid or "",
+        "source": source,
+        "updated_at": int(time.time() * 1000),
+    }
+
+
+def _save_cred(role: str, record: Dict[str, Any]) -> None:
+    os.makedirs(SPIDER_DATA_DIR, exist_ok=True)
+    path = _cred_path(role)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(record, fh, ensure_ascii=False, indent=2)
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def _delete_cred(role: str) -> None:
+    path = _cred_path(role)
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def _resolve_identity(mods: Dict[str, Any], auth: Any) -> Tuple[str, str]:
+    api = mods["DouyinAPI"]
+    uid = ""
+    sec_uid = ""
+    try:
+        raw_uid = api.get_my_uid(auth)
+        if raw_uid:
+            uid = str(raw_uid)
+    except Exception:
+        pass
+    try:
+        raw_sec = api.get_my_sec_uid(auth)
+        if raw_sec:
+            sec_uid = str(raw_sec)
+    except Exception:
+        pass
+    return uid, sec_uid
+
+
+def _summarize_auth(role: str, auth: Any, meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    meta = meta or {}
+    cookie_dict = getattr(auth, "cookie", None) or {}
+    cookie_str = getattr(auth, "cookie_str", "") or ""
+    has_cookie = bool(cookie_dict or cookie_str)
+    has_uifid = bool((isinstance(cookie_dict, dict) and cookie_dict.get("UIFID")) or ("UIFID=" in cookie_str))
+    has_session = bool((isinstance(cookie_dict, dict) and cookie_dict.get("sessionid")) or ("sessionid=" in cookie_str))
+    has_ticket = bool(getattr(auth, "ticket", None) and getattr(auth, "ts_sign", None))
+    has_dtrait = bool(getattr(auth, "dtrait_blob", None) or getattr(auth, "dtrait_profile", None))
+    return {
+        "role": role,
+        "loggedIn": has_cookie and (has_uifid or has_session),
+        "hasCookie": has_cookie,
+        "hasUifid": has_uifid,
+        "hasSession": has_session,
+        "hasTicket": has_ticket,
+        "hasDtrait": has_dtrait,
+        "uid": meta.get("uid") or "",
+        "secUid": meta.get("sec_uid") or "",
+        "source": meta.get("source") or "",
+        "updatedAt": meta.get("updated_at"),
+    }
+
+
+def _load_or_build_auth(role: str, *, allow_missing: bool = False) -> Optional[Any]:
+    role = _validate_role(role)
+    with _state_lock:
+        if role in _auth_cache:
+            return _auth_cache[role]
+
+    mods = _load_spider_modules()
+    if isinstance(mods, Exception):
+        if allow_missing:
+            return None
+        raise HTTPException(status_code=503, detail={"code": "E_SPIDER_UNAVAILABLE", "error": str(mods)})
+
+    record = _read_saved_cred(role) or _env_cred(role)
+    if not record:
+        if allow_missing:
+            return None
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "E_COOKIE_EXPIRED", "error": f"{role} 尚未登录（请在 DSH 面板扫码登录或配置 {role.upper()}_DY_COOKIES）"},
+        )
+
+    DouyinAuth = mods["DouyinAuth"]
+    try:
+        auth = DouyinAuth.from_cookie(
+            record["cookies"],
+            ticket=record.get("ticket") or None,
+            ts_sign=record.get("ts_sign") or None,
+            client_cert=record.get("client_cert") or None,
+            private_key=record.get("private_key") or None,
+            dtrait_blob=record.get("dtrait_blob") or None,
+            session_dtrait=record.get("session_dtrait") or None,
+            bootstrap_creator=False,
+        )
     except Exception as exc:
+        if allow_missing:
+            return None
         raise HTTPException(status_code=503, detail={"code": "E_SPIDER_INIT", "error": f"DouyinAuth 初始化失败: {exc}"})
+
+    uid = str(record.get("uid") or "")
+    sec_uid = str(record.get("sec_uid") or "")
+    meta = {
+        "uid": uid,
+        "sec_uid": sec_uid,
+        "source": record.get("source") or "file",
+        "updated_at": record.get("updated_at"),
+    }
+    with _state_lock:
+        _auth_cache[role] = auth
+        _auth_meta[role] = meta
+    return auth
+
+
+# ---------------------------------------------------------------------------
+# 实时私信/群聊缓存与上游 DouyinRecvMsg 长连接桥接（仅 avatar）
+# ---------------------------------------------------------------------------
+
+@dataclass
+class _ConvState:
+    conversation_id: str
+    conversation_short_id: int = 0
+    conversation_type: int = 1
+    ticket: str = ""
+    is_group: bool = False
+    name: str = ""
+    last_message_id: str = ""
+    last_sender_id: str = ""
+    updated_at: int = 0
+    messages: Deque[Dict[str, Any]] = field(default_factory=lambda: deque(maxlen=60))
+
+
+_conv_cache: Dict[str, _ConvState] = {}
+_ws_receiver: Optional[Any] = None
+_ws_thread: Optional[threading.Thread] = None
+_ws_connected: bool = False
+_ws_last_error: str = ""
+
+
+def _broadcast_event(role: str, payload: Dict[str, Any]) -> None:
+    encoded = json.dumps(payload, ensure_ascii=False)
+    loop = _main_loop
+    if loop is None or loop.is_closed():
+        return
+
+    def _enqueue() -> None:
+        for q in list(_event_queues.get(role, [])):
+            try:
+                q.put_nowait(encoded)
+            except asyncio.QueueFull:
+                pass
+
+    loop.call_soon_threadsafe(_enqueue)
+
+
+def _extract_im_text(msg_type: int, content: Dict[str, Any]) -> Tuple[str, Optional[str], Optional[str], List[str]]:
+    """从 IM 消息 JSON 中提取可读文本、媒体类型、作品 ID 与 @UID 列表。"""
+    mentions: List[str] = []
+    for item in content.get("richTextInfos") or []:
+        if isinstance(item, dict):
+            uid = str(item.get("mentioned_uid") or item.get("uid") or item.get("user_id") or "").strip()
+            if uid:
+                mentions.append(uid)
+    for uid in content.get("mentioned_users") or []:
+        s = str(uid).strip()
+        if s and s not in mentions:
+            mentions.append(s)
+
+    work_id: Optional[str] = None
+    for key in ("itemId", "aweme_id", "awemeId"):
+        val = content.get(key)
+        if val:
+            work_id = str(val).strip()
+            break
+
+    if msg_type == 7:
+        return str(content.get("text") or "").strip(), None, work_id, mentions
+    if msg_type == 5:
+        return "[表情]", "emoji", work_id, mentions
+    if msg_type == 17:
+        return "[语音]", "voice", work_id, mentions
+    if msg_type == 27:
+        return "[图片]", "image", work_id, mentions
+    if msg_type in (8, 110):
+        title = str(content.get("title") or content.get("content_name") or "").strip()
+        return (f"[视频分享] {title}".strip() if title else "[视频分享]"), "video-card", work_id, mentions
+    text = str(content.get("text") or content.get("hint") or "").strip()
+    return text, None, work_id, mentions
+
+
+def _stop_ws_receiver() -> None:
+    global _ws_receiver, _ws_thread, _ws_connected
+    with _state_lock:
+        recv = _ws_receiver
+        _ws_receiver = None
+        _ws_thread = None
+        _ws_connected = False
+    if recv is not None:
+        try:
+            recv.stop()
+        except Exception:
+            pass
+
+
+def _start_ws_receiver(auth: Any) -> None:
+    global _ws_receiver, _ws_thread, _ws_connected, _ws_last_error
+    mods = _load_spider_modules()
+    if isinstance(mods, Exception):
+        return
+    cookie = getattr(auth, "cookie", None) or {}
+    if not cookie.get("sessionid"):
+        return
+
+    _stop_ws_receiver()
+    DouyinRecvMsg = mods["DouyinRecvMsg"]
+    Live_pb2 = mods["Live_pb2"]
+    Response_pb2 = mods["Response_pb2"]
+
+    class _BridgeRecvMsg(DouyinRecvMsg):
+        def on_open(self, ws):
+            global _ws_connected, _ws_last_error
+            self._opened = True
+            _ws_connected = True
+            _ws_last_error = ""
+
+        def on_close(self, ws, close_status_code, close_msg):
+            global _ws_connected
+            _ws_connected = False
+
+        def on_error(self, ws, error):
+            global _ws_connected, _ws_last_error
+            _ws_connected = False
+            _ws_last_error = str(error)
+            super().on_error(ws, error)
+
+        def on_message(self, ws, message):
+            try:
+                frame = Live_pb2.PushFrame()
+                frame.ParseFromString(message)
+                if frame.payloadType != "pb":
+                    return
+                response = Response_pb2.Response()
+                response.ParseFromString(frame.payload)
+                notify = response.body.new_message_notify
+                msg = notify.message
+                conv_id = str(msg.conversation_id or notify.conversation_id or "").strip()
+                if not conv_id:
+                    return
+                msg_type = int(msg.message_type or 0)
+                if msg_type == 50001:
+                    return  # 已读回执不作为新消息
+                try:
+                    content_obj = json.loads(msg.content) if msg.content else {}
+                except Exception:
+                    content_obj = {"text": str(msg.content or "")}
+                if not isinstance(content_obj, dict):
+                    content_obj = {"text": str(content_obj)}
+
+                text, media_kind, work_id, mentions = _extract_im_text(msg_type, content_obj)
+                if not text:
+                    return
+
+                conv_type = int(msg.conversation_type or notify.conversation_type or 1)
+                is_group = conv_type == 2 or conv_id.startswith("0:2:") or conv_id.startswith("2:")
+                short_id = int(msg.conversation_short_id or 0)
+                seq = str(msg.server_message_id or msg.index_in_conversation or int(time.time() * 1000))
+                sender_id = str(msg.sender or "").strip()
+                now_ms = int(time.time() * 1000)
+
+                msg_row: Dict[str, Any] = {
+                    "seq": seq,
+                    "at": now_ms,
+                    "senderId": sender_id or None,
+                    "text": text,
+                }
+                if mentions:
+                    msg_row["mentionedUserIds"] = mentions
+                if media_kind:
+                    msg_row["mediaKind"] = media_kind
+
+                with _state_lock:
+                    st = _conv_cache.get(conv_id)
+                    if st is None:
+                        st = _ConvState(
+                            conversation_id=conv_id,
+                            conversation_short_id=short_id,
+                            conversation_type=conv_type,
+                            is_group=is_group,
+                        )
+                        _conv_cache[conv_id] = st
+                    if short_id:
+                        st.conversation_short_id = short_id
+                    st.conversation_type = conv_type
+                    st.is_group = is_group
+                    st.last_message_id = seq
+                    st.last_sender_id = sender_id
+                    st.updated_at = now_ms
+                    st.messages.append(msg_row)
+
+                _broadcast_event(
+                    "avatar",
+                    {
+                        "type": "group" if is_group else "dm",
+                        "conversationId": conv_id,
+                        "groupId": conv_id if is_group else None,
+                        "isGroup": is_group,
+                        "seq": seq,
+                        "senderId": sender_id,
+                        "text": text,
+                        "mentionedUserIds": mentions or None,
+                        "workId": work_id,
+                        "at": now_ms,
+                    },
+                )
+            except Exception as exc:
+                global _ws_last_error
+                _ws_last_error = f"parse_error: {exc}"
+
+    try:
+        receiver = _BridgeRecvMsg(auth, auto_reconnect=True)
+    except Exception as exc:
+        _ws_last_error = f"init_error: {exc}"
+        return
+
+    t = threading.Thread(target=receiver.start, name="douyin-spider-ws-avatar", daemon=True)
+    with _state_lock:
+        _ws_receiver = receiver
+        _ws_thread = t
+    t.start()
+
+
+# ---------------------------------------------------------------------------
+# 扫码登录会话（直接调用上游 DYLoginApi.qrcode_login，支持 60s 自动刷新换码）
+# ---------------------------------------------------------------------------
+
+class _QrCancelled(Exception):
+    pass
+
+
+@dataclass
+class _QrSession:
+    session_id: str
+    role: str
+    status: str = "starting"  # starting | pending | scanned | throttled | confirmed | expired | error | cancelled
+    qr_url: str = ""
+    qr_image_data_url: str = ""
+    uid: str = ""
+    error: str = ""
+    created_at: int = field(default_factory=lambda: int(time.time() * 1000))
+    updated_at: int = field(default_factory=lambda: int(time.time() * 1000))
+    ready_event: threading.Event = field(default_factory=threading.Event)
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+
+
+_qr_sessions: Dict[str, _QrSession] = {}
+
+
+def _render_qr_data_url(qr_url: str) -> str:
+    import qrcode  # type: ignore
+
+    qr = qrcode.QRCode(border=2, box_size=8)
+    qr.add_data(qr_url)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="black", back_color="white")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/png;base64,{b64}"
+
+
+def _start_qr_session(role: str, timeout: int = 240) -> _QrSession:
+    mods = _require_modules()
+    DYLoginApi = mods["DYLoginApi"]
+
+    with _state_lock:
+        prev = _qr_sessions.get(role)
+        if prev is not None and prev.status in ("starting", "pending", "scanned", "throttled"):
+            prev.status = "cancelled"
+            prev.cancel_event.set()
+            prev.ready_event.set()
+        session = _QrSession(session_id=uuid.uuid4().hex[:16], role=role)
+        _qr_sessions[role] = session
+
+    class _BridgeLoginApi(DYLoginApi):
+        def get_qrcode(self, auth):
+            if session.cancel_event.is_set():
+                raise _QrCancelled("qr session cancelled")
+            return super().get_qrcode(auth)
+
+        def check_qrcode(self, auth, token):
+            if session.cancel_event.is_set():
+                raise _QrCancelled("qr session cancelled")
+            res = super().check_qrcode(auth, token)
+            data = (res or {}).get("data") or {}
+            if data.get("error_code") == 7:
+                session.status = "throttled"
+                session.updated_at = int(time.time() * 1000)
+            else:
+                st = data.get("status")
+                if st == "scanned":
+                    session.status = "scanned"
+                    session.updated_at = int(time.time() * 1000)
+                elif st == "new" and session.status not in ("scanned", "confirmed"):
+                    session.status = "pending"
+            return res
+
+    def _on_qrcode(qr_url: str) -> None:
+        if session.cancel_event.is_set():
+            return
+        try:
+            data_url = _render_qr_data_url(qr_url)
+        except Exception:
+            data_url = ""
+        session.qr_url = qr_url
+        session.qr_image_data_url = data_url
+        session.status = "pending"
+        session.updated_at = int(time.time() * 1000)
+        session.ready_event.set()
+
+    def _worker() -> None:
+        try:
+            api = _BridgeLoginApi()
+            auth = api.qrcode_login(
+                timeout=timeout,
+                show_qr=False,
+                on_qrcode=_on_qrcode,
+            )
+            if session.cancel_event.is_set():
+                return
+            # 补齐 web_sign_token / UIFID（与 DouyinAuth.from_cookie 保持一致）
+            if not auth.cookie.get("web_sign_token") or not auth.cookie.get("UIFID"):
+                try:
+                    DYLoginApi._collect_web_sign_token(auth)
+                except Exception:
+                    pass
+            auth.ensure_http_session()
+            uid, sec_uid = _resolve_identity(mods, auth)
+            record = _extract_auth_record(auth, source="qrcode", uid=uid, sec_uid=sec_uid)
+            _save_cred(role, record)
+            with _state_lock:
+                _auth_cache[role] = auth
+                _auth_meta[role] = {
+                    "uid": uid,
+                    "sec_uid": sec_uid,
+                    "source": "qrcode",
+                    "updated_at": record["updated_at"],
+                }
+            if role == "avatar":
+                _start_ws_receiver(auth)
+            session.uid = uid
+            session.status = "confirmed"
+            session.updated_at = int(time.time() * 1000)
+            session.ready_event.set()
+        except _QrCancelled:
+            session.status = "cancelled"
+            session.updated_at = int(time.time() * 1000)
+            session.ready_event.set()
+        except TimeoutError:
+            session.status = "expired"
+            session.error = "扫码超时，请重新获取二维码"
+            session.updated_at = int(time.time() * 1000)
+            session.ready_event.set()
+        except Exception as exc:
+            session.status = "error"
+            session.error = str(exc)
+            session.updated_at = int(time.time() * 1000)
+            session.ready_event.set()
+
+    threading.Thread(target=_worker, name=f"douyin-qr-{role}-{session.session_id}", daemon=True).start()
+    return session
+
+
+# ---------------------------------------------------------------------------
+# FastAPI 生命周期
+# ---------------------------------------------------------------------------
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    global _main_loop
+    _main_loop = asyncio.get_running_loop()
+    # 启动时如果已有落盘或环境变量中的 avatar 凭证，自动恢复长连接
+    avatar_auth = _load_or_build_auth("avatar", allow_missing=True)
+    if avatar_auth is not None:
+        _start_ws_receiver(avatar_auth)
+    _load_or_build_auth("owner", allow_missing=True)
+    yield
+    _stop_ws_receiver()
+
+
+app = FastAPI(title="dybot DouYin_Spider Sidecar", version="0.2.0", lifespan=_lifespan)
+
+
+# ---------------------------------------------------------------------------
+# 鉴权与扫码登录接口
+# ---------------------------------------------------------------------------
+
+def _role_status(role: str) -> Dict[str, Any]:
+    mods = _load_spider_modules()
+    spider_loaded = not isinstance(mods, Exception)
+    auth = _load_or_build_auth(role, allow_missing=True) if spider_loaded else None
+    with _state_lock:
+        meta = dict(_auth_meta.get(role) or {})
+        qr = _qr_sessions.get(role)
+    if auth is not None:
+        summary = _summarize_auth(role, auth, meta)
+    else:
+        summary = {
+            "role": role,
+            "loggedIn": False,
+            "hasCookie": False,
+            "hasUifid": False,
+            "hasSession": False,
+            "hasTicket": False,
+            "hasDtrait": False,
+            "uid": "",
+            "secUid": "",
+            "source": "",
+            "updatedAt": None,
+        }
+    summary["spiderLoaded"] = spider_loaded
+    summary["qrStatus"] = qr.status if qr else "idle"
+    if role == "avatar":
+        summary["wsConnected"] = _ws_connected
+        if _ws_last_error:
+            summary["wsLastError"] = _ws_last_error
+    return summary
 
 
 @app.get("/health")
 async def health(role: str = Query("avatar")):
-    cookies = _cookies_for(role)
-    api_or_err = _load_spider_api()
-    spider_loaded = not isinstance(api_or_err, Exception)
-    has_cookie = bool(cookies)
-    has_uifid = "UIFID" in cookies if cookies else False
+    role = _validate_role(role)
+    st = _role_status(role)
     return {
-        "ok": spider_loaded,
+        "ok": st["spiderLoaded"],
         "role": role,
-        "loggedIn": spider_loaded and has_cookie and has_uifid,
-        "hasCookie": has_cookie,
-        "hasUifid": has_uifid,
+        "loggedIn": st["loggedIn"],
+        "uid": st["uid"],
+        "hasCookie": st["hasCookie"],
+        "hasUifid": st["hasUifid"],
+        "hasTicket": st["hasTicket"],
+        "hasDtrait": st["hasDtrait"],
+        "wsConnected": st.get("wsConnected", False),
+        "source": st["source"],
         "note": (
-            "DouYin_Spider sidecar ready"
-            if (spider_loaded and has_cookie and has_uifid)
-            else f"spider_loaded={spider_loaded}, has_cookie={has_cookie}, has_uifid={has_uifid}"
+            f"DouYin_Spider ready (source={st['source'] or 'unknown'}, uid={st['uid'] or '-'})"
+            if st["loggedIn"]
+            else f"未登录（可在 DSH 面板点击扫码登录；spider_loaded={st['spiderLoaded']}）"
         ),
     }
 
 
+@app.get("/auth/status")
+async def auth_status():
+    mods = _load_spider_modules()
+    return {
+        "ok": not isinstance(mods, Exception),
+        "spiderLoaded": not isinstance(mods, Exception),
+        "spiderError": str(mods) if isinstance(mods, Exception) else None,
+        "owner": _role_status("owner"),
+        "avatar": _role_status("avatar"),
+    }
+
+
+@app.post("/auth/qr")
+async def start_qr_login(role: str = Query("avatar"), timeout: int = Query(240)):
+    role = _validate_role(role)
+    session = _start_qr_session(role, timeout=max(60, min(600, timeout)))
+    # 最多短等 3 秒；bootstrap_auth() + challenge_template 通常需要 15-30 秒，
+    # 立即返回 status=starting 交由前端每 2 秒轮询 /auth/qr/status，避免网关长连接超时。
+    await asyncio.to_thread(session.ready_event.wait, 3.0)
+    if session.status == "error":
+        return JSONResponse(
+            status_code=502,
+            content={"ok": False, "role": role, "sessionId": session.session_id, "status": "error", "error": session.error},
+        )
+    return {
+        "ok": True,
+        "role": role,
+        "sessionId": session.session_id,
+        "status": session.status,
+        "qrUrl": session.qr_url,
+        "qrImageDataUrl": session.qr_image_data_url,
+        "updatedAt": session.updated_at,
+    }
+
+
+@app.get("/auth/qr/status")
+async def get_qr_status(role: str = Query("avatar"), sessionId: Optional[str] = Query(None)):
+    role = _validate_role(role)
+    with _state_lock:
+        session = _qr_sessions.get(role)
+    if session is None or (sessionId and session.session_id != sessionId):
+        st = _role_status(role)
+        return {
+            "ok": True,
+            "role": role,
+            "sessionId": sessionId or "",
+            "status": "idle",
+            "loggedIn": st["loggedIn"],
+            "uid": st["uid"],
+        }
+    return {
+        "ok": True,
+        "role": role,
+        "sessionId": session.session_id,
+        "status": session.status,
+        "qrUrl": session.qr_url,
+        "qrImageDataUrl": session.qr_image_data_url,
+        "uid": session.uid,
+        "error": session.error or None,
+        "updatedAt": session.updated_at,
+        "loggedIn": session.status == "confirmed" or _role_status(role)["loggedIn"],
+    }
+
+
+@app.delete("/auth/session")
+async def logout_session(role: str = Query("avatar")):
+    role = _validate_role(role)
+    with _state_lock:
+        qr = _qr_sessions.get(role)
+        if qr is not None:
+            qr.status = "cancelled"
+            qr.cancel_event.set()
+        _auth_cache.pop(role, None)
+        _auth_meta.pop(role, None)
+    if role == "avatar":
+        _stop_ws_receiver()
+        with _state_lock:
+            _conv_cache.clear()
+    _delete_cred(role)
+    return {"ok": True, "role": role, "loggedIn": False}
+
+
+# ---------------------------------------------------------------------------
+# SSE 实时事件流 + 内部推送
+# ---------------------------------------------------------------------------
+
 @app.get("/events")
 async def events(request: Request, role: str = Query("avatar")):
+    role = _validate_role(role)
     q: asyncio.Queue[str] = asyncio.Queue(maxsize=256)
     _event_queues.setdefault(role, []).append(q)
 
@@ -107,8 +811,7 @@ async def events(request: Request, role: str = Query("avatar")):
 
 @app.post("/internal/push")
 async def internal_push(body: Dict[str, Any]):
-    """供同容器内 douyin_recv_msg.py 回调写入实时私信事件。"""
-    role = str(body.get("role") or "avatar")
+    role = _validate_role(str(body.get("role") or "avatar"))
     encoded = json.dumps(body, ensure_ascii=False)
     delivered = 0
     for q in list(_event_queues.get(role, [])):
@@ -120,34 +823,174 @@ async def internal_push(body: Dict[str, Any]):
     return {"ok": True, "delivered": delivered}
 
 
-@app.get("/comments")
-async def list_comments(role: str = Query("owner"), workId: str = Query(...), cursor: str = Query("0"), limit: int = Query(20)):
-    api = _load_spider_api()
-    if isinstance(api, Exception):
-        return JSONResponse(status_code=503, content={"code": "E_SPIDER_UNAVAILABLE", "error": str(api)})
-    auth = _build_auth(role)
-    try:
-        res = api.get_work_outcomment(auth, workId, cursor=cursor)
-        raw_list = (res or {}).get("comments") or []
-        items = []
-        for c in raw_list[: max(1, min(100, limit))]:
-            user = c.get("user") or {}
-            mentions = [str(t.get("user_id") or t.get("uid") or "") for t in (c.get("text_extra") or [])]
-            mentions = [m for m in mentions if m]
-            items.append(
+# ---------------------------------------------------------------------------
+# 评论 / 作品 / 通知 / 会话（全部对齐 cv-cat/DouYin_Spider 真实方法签名）
+# ---------------------------------------------------------------------------
+
+def _map_comment_item(c: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    cid = str(c.get("cid") or "").strip()
+    if not cid:
+        return None
+    user = c.get("user") or {}
+    mentions = [
+        str(t.get("user_id") or t.get("uid") or "").strip()
+        for t in (c.get("text_extra") or [])
+        if isinstance(t, dict)
+    ]
+    mentions = [m for m in mentions if m]
+    raw_replies = c.get("reply_comment") or []
+    replies = []
+    replied_authors = []
+    if isinstance(raw_replies, list):
+        for r in raw_replies:
+            if isinstance(r, dict):
+                mapped = _map_comment_item(r)
+                if mapped:
+                    replies.append(mapped)
+                    if mapped["authorId"] and mapped["authorId"] not in replied_authors:
+                        replied_authors.append(mapped["authorId"])
+    node: Dict[str, Any] = {
+        "commentId": cid,
+        "authorId": str(user.get("uid") or "").strip(),
+        "authorName": user.get("nickname"),
+        "text": str(c.get("text") or ""),
+        "at": int(c["create_time"]) * 1000 if isinstance(c.get("create_time"), (int, float)) else None,
+        "replyCount": c.get("reply_comment_total"),
+        "mentionIds": mentions or None,
+    }
+    if replies:
+        node["replies"] = replies
+    if replied_authors:
+        node["repliedAuthorIds"] = replied_authors
+    return node
+
+
+def _map_notices(res: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
+    raw_items: List[Any] = []
+    if isinstance(res.get("notice_list"), list):
+        raw_items.extend(res["notice_list"])
+    elif isinstance(res.get("notice_list_v2"), list):
+        raw_items.extend(res["notice_list_v2"])
+    if isinstance(res.get("notice_lists"), list):
+        for grp in res["notice_lists"]:
+            if isinstance(grp, dict) and isinstance(grp.get("notice_list"), list):
+                raw_items.extend(grp["notice_list"])
+
+    out: List[Dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        create_time = int(item["create_time"]) * 1000 if isinstance(item.get("create_time"), (int, float)) else None
+        at_obj = item.get("at")
+        comment_obj = item.get("comment")
+        follow_obj = item.get("follow")
+        digg_obj = item.get("digg")
+
+        if isinstance(at_obj, dict):
+            user = at_obj.get("user_info") or at_obj.get("user") or {}
+            aweme = at_obj.get("aweme") or {}
+            cmt = at_obj.get("comment") or {}
+            work_id = str(aweme.get("aweme_id") or at_obj.get("aweme_id") or "").strip() or None
+            comment_id = str(cmt.get("cid") or at_obj.get("comment_id") or "").strip() or None
+            parent_id = str(cmt.get("reply_id") or cmt.get("reply_to_reply_id") or "").strip()
+            out.append(
                 {
-                    "commentId": str(c.get("cid") or ""),
-                    "authorId": str(user.get("uid") or ""),
-                    "authorName": user.get("nickname"),
-                    "text": str(c.get("text") or ""),
-                    "at": int(c["create_time"]) * 1000 if isinstance(c.get("create_time"), (int, float)) else None,
-                    "replyCount": c.get("reply_comment_total"),
-                    "mentionIds": mentions or None,
+                    "kind": "mention",
+                    "at": create_time,
+                    "actorId": str(user.get("uid") or "").strip() or None,
+                    "actorName": user.get("nickname"),
+                    "workId": work_id,
+                    "commentId": comment_id,
+                    "parentCommentId": parent_id if parent_id and parent_id != "0" else None,
+                    "text": str(at_obj.get("content") or cmt.get("text") or "").strip() or None,
+                    "hasLocator": bool(work_id and comment_id),
                 }
             )
+            continue
+
+        if isinstance(comment_obj, dict):
+            cmt = comment_obj.get("comment") if isinstance(comment_obj.get("comment"), dict) else comment_obj
+            user = (cmt or {}).get("user") or {}
+            aweme = comment_obj.get("aweme") or {}
+            work_id = str(aweme.get("aweme_id") or (cmt or {}).get("aweme_id") or "").strip() or None
+            comment_id = str((cmt or {}).get("cid") or "").strip() or None
+            parent_id = str((cmt or {}).get("reply_id") or (cmt or {}).get("reply_to_reply_id") or "").strip()
+            out.append(
+                {
+                    "kind": "comment_reply",
+                    "at": create_time,
+                    "actorId": str(user.get("uid") or "").strip() or None,
+                    "actorName": user.get("nickname"),
+                    "workId": work_id,
+                    "commentId": comment_id,
+                    "parentCommentId": parent_id if parent_id and parent_id != "0" else None,
+                    "text": str((cmt or {}).get("text") or "").strip() or None,
+                    "hasLocator": bool(work_id and comment_id),
+                }
+            )
+            continue
+
+        if isinstance(follow_obj, dict):
+            user = follow_obj.get("from_user") or follow_obj.get("user") or {}
+            out.append(
+                {
+                    "kind": "follow",
+                    "at": create_time,
+                    "actorId": str(user.get("uid") or "").strip() or None,
+                    "actorName": user.get("nickname"),
+                    "hasLocator": False,
+                }
+            )
+            continue
+
+        if isinstance(digg_obj, dict):
+            users = digg_obj.get("from_user") or []
+            user = users[0] if isinstance(users, list) and users else (users if isinstance(users, dict) else {})
+            aweme = digg_obj.get("aweme") or {}
+            work_id = str(aweme.get("aweme_id") or "").strip() or None
+            out.append(
+                {
+                    "kind": "like",
+                    "at": create_time,
+                    "actorId": str(user.get("uid") or "").strip() or None,
+                    "actorName": user.get("nickname"),
+                    "workId": work_id,
+                    "hasLocator": bool(work_id),
+                }
+            )
+
+    return out[: max(1, min(100, limit))]
+
+
+@app.get("/comments")
+async def list_comments(
+    role: str = Query("owner"),
+    workId: str = Query(...),
+    cursor: str = Query("0"),
+    limit: int = Query(20),
+):
+    mods = _require_modules()
+    auth = _load_or_build_auth(role)
+    api = mods["DouyinAPI"]
+    try:
+        url = workId if "://" in workId else f"https://www.douyin.com/video/{workId}"
+        res = await asyncio.to_thread(api.get_work_out_comment, auth, url, cursor)
+        raw_list = (res or {}).get("comments") or []
+        seen = set()
+        items = []
+        for c in raw_list:
+            if not isinstance(c, dict):
+                continue
+            mapped = _map_comment_item(c)
+            if not mapped or mapped["commentId"] in seen:
+                continue
+            seen.add(mapped["commentId"])
+            items.append(mapped)
+            if len(items) >= max(1, min(100, limit)):
+                break
         return {
             "ok": True,
-            "items": [x for x in items if x["commentId"]],
+            "items": items,
             "cursor": str((res or {}).get("cursor") or ""),
             "hasMore": bool((res or {}).get("has_more")),
         }
@@ -156,39 +999,38 @@ async def list_comments(role: str = Query("owner"), workId: str = Query(...), cu
 
 
 @app.get("/comments/replies")
-async def list_comment_replies(role: str = Query("owner"), workId: str = Query(...), commentId: str = Query(...)):
-    api = _load_spider_api()
-    if isinstance(api, Exception):
-        return JSONResponse(status_code=503, content={"code": "E_SPIDER_UNAVAILABLE", "error": str(api)})
-    auth = _build_auth(role)
+async def list_comment_replies(
+    role: str = Query("owner"),
+    workId: str = Query(...),
+    commentId: str = Query(...),
+    limit: int = Query(20),
+):
+    mods = _require_modules()
+    auth = _load_or_build_auth(role)
+    api = mods["DouyinAPI"]
     try:
-        res = api.get_work_inner_comment(auth, {"aweme_id": workId, "cid": commentId}, cursor="0", count="20")
+        res = await asyncio.to_thread(
+            api.get_work_inner_comment,
+            auth,
+            {"aweme_id": workId, "cid": commentId},
+            "0",
+            str(max(1, min(50, limit))),
+        )
         raw_list = (res or {}).get("comments") or []
-        items = []
-        for c in raw_list:
-            user = c.get("user") or {}
-            items.append(
-                {
-                    "commentId": str(c.get("cid") or ""),
-                    "authorId": str(user.get("uid") or ""),
-                    "authorName": user.get("nickname"),
-                    "text": str(c.get("text") or ""),
-                    "at": int(c["create_time"]) * 1000 if isinstance(c.get("create_time"), (int, float)) else None,
-                }
-            )
-        return {"ok": True, "items": [x for x in items if x["commentId"]]}
+        items = [m for c in raw_list if isinstance(c, dict) and (m := _map_comment_item(c))]
+        return {"ok": True, "items": items}
     except Exception as exc:
         return JSONResponse(status_code=502, content={"code": "E_SPIDER_RISK", "error": str(exc)})
 
 
 @app.get("/work")
 async def get_work(role: str = Query("owner"), workId: str = Query(...)):
-    api = _load_spider_api()
-    if isinstance(api, Exception):
-        return JSONResponse(status_code=503, content={"code": "E_SPIDER_UNAVAILABLE", "error": str(api)})
-    auth = _build_auth(role)
+    mods = _require_modules()
+    auth = _load_or_build_auth(role)
+    api = mods["DouyinAPI"]
     try:
-        res = api.get_work_info(auth, f"https://www.douyin.com/video/{workId}")
+        url = workId if "://" in workId else f"https://www.douyin.com/video/{workId}"
+        res = await asyncio.to_thread(api.get_work_info, auth, url)
         detail = (res or {}).get("aweme_detail") or {}
         author = detail.get("author") or {}
         video = detail.get("video") or {}
@@ -211,14 +1053,22 @@ async def get_work(role: str = Query("owner"), workId: str = Query(...)):
 
 @app.get("/works")
 async def list_user_works(role: str = Query("owner"), secUid: Optional[str] = Query(None), limit: int = Query(20)):
-    api = _load_spider_api()
-    if isinstance(api, Exception):
-        return JSONResponse(status_code=503, content={"code": "E_SPIDER_UNAVAILABLE", "error": str(api)})
-    if not secUid:
+    mods = _require_modules()
+    auth = _load_or_build_auth(role)
+    api = mods["DouyinAPI"]
+    target_sec = (secUid or "").strip()
+    if not target_sec:
+        with _state_lock:
+            target_sec = str((_auth_meta.get(role) or {}).get("sec_uid") or "")
+        if not target_sec:
+            try:
+                target_sec = str(await asyncio.to_thread(api.get_my_sec_uid, auth) or "")
+            except Exception:
+                target_sec = ""
+    if not target_sec:
         return {"ok": True, "items": []}
-    auth = _build_auth(role)
     try:
-        res = api.get_user_work_info(auth, f"https://www.douyin.com/user/{secUid}", max_cursor="0")
+        res = await asyncio.to_thread(api.get_user_work_info, auth, f"https://www.douyin.com/user/{target_sec}", "0")
         raw_list = (res or {}).get("aweme_list") or []
         items = [
             {
@@ -227,7 +1077,7 @@ async def list_user_works(role: str = Query("owner"), secUid: Optional[str] = Qu
                 "authorId": str((w.get("author") or {}).get("uid") or ""),
             }
             for w in raw_list[: max(1, min(50, limit))]
-            if w.get("aweme_id")
+            if isinstance(w, dict) and w.get("aweme_id")
         ]
         return {"ok": True, "items": items}
     except Exception as exc:
@@ -236,35 +1086,71 @@ async def list_user_works(role: str = Query("owner"), secUid: Optional[str] = Qu
 
 @app.get("/notices")
 async def list_notices(role: str = Query("owner"), limit: int = Query(20)):
-    # 通知接口按上游具体方法动态调用；未适配时明确返回空列表与说明
-    api = _load_spider_api()
-    if isinstance(api, Exception):
-        return JSONResponse(status_code=503, content={"code": "E_SPIDER_UNAVAILABLE", "error": str(api)})
-    _build_auth(role)
-    return {"ok": True, "items": [], "note": "notice endpoint awaiting upstream binding"}
+    mods = _require_modules()
+    auth = _load_or_build_auth(role)
+    api = mods["DouyinAPI"]
+    try:
+        res = await asyncio.to_thread(api.get_notice_list, auth, "0", "0", str(max(1, min(50, limit))), "700")
+        items = _map_notices(res or {}, limit)
+        return {"ok": True, "items": items}
+    except Exception as exc:
+        return JSONResponse(status_code=502, content={"code": "E_SPIDER_RISK", "error": str(exc)})
 
 
 @app.get("/conversations")
 async def list_conversations(role: str = Query("avatar"), limit: int = Query(30)):
-    _build_auth(role)
-    return {"ok": True, "items": []}
+    _load_or_build_auth(role)
+    with _state_lock:
+        rows = sorted(_conv_cache.values(), key=lambda s: s.updated_at, reverse=True)[: max(1, min(100, limit))]
+        items = [
+            {
+                "conversationId": s.conversation_id,
+                "name": s.name or None,
+                "isGroup": s.is_group,
+                "lastMessageId": s.last_message_id or None,
+                "lastSenderId": s.last_sender_id or None,
+            }
+            for s in rows
+        ]
+    return {"ok": True, "items": items}
 
 
 @app.get("/conversations/messages")
 async def read_messages(role: str = Query("avatar"), conversationId: str = Query(...), limit: int = Query(20)):
-    _build_auth(role)
-    return {"ok": True, "items": []}
+    _load_or_build_auth(role)
+    with _state_lock:
+        st = _conv_cache.get(conversationId)
+        msgs = list(st.messages)[-max(1, min(60, limit)) :] if st else []
+    return {"ok": True, "items": msgs}
+
+
+# ---------------------------------------------------------------------------
+# 写接口（Owner 强制 403 E_OWNER_READONLY）
+# ---------------------------------------------------------------------------
+
+def _peer_uid_from_conv_id(conv_id: str, self_uid: str) -> Optional[int]:
+    # 私信会话 ID 形如 0:1:<uidA>:<uidB>
+    parts = conv_id.split(":")
+    if len(parts) == 4 and parts[0] == "0" and parts[1] == "1":
+        candidates = [p for p in (parts[2], parts[3]) if p.isdigit() and p != self_uid]
+        if candidates:
+            return int(candidates[0])
+    if conv_id.isdigit() and conv_id != self_uid:
+        return int(conv_id)
+    return None
 
 
 @app.post("/send")
 async def send_message(body: Dict[str, Any]):
-    role = str(body.get("role") or "")
+    role = str(body.get("role") or "").strip().lower()
     if role == "owner":
         return JSONResponse(status_code=403, content={"ok": False, "code": "E_OWNER_READONLY", "error": "Owner 通道强制只读"})
-    api = _load_spider_api()
-    if isinstance(api, Exception):
-        return JSONResponse(status_code=503, content={"ok": False, "code": "E_SPIDER_UNAVAILABLE", "error": str(api)})
-    auth = _build_auth("avatar")
+    if role != "avatar":
+        return JSONResponse(status_code=400, content={"ok": False, "code": "E_BAD_ROLE", "error": f"无效角色: {role}"})
+
+    mods = _require_modules()
+    api = mods["DouyinAPI"]
+    auth = _load_or_build_auth("avatar")
     target = body.get("target") or {}
     content = str(body.get("content") or "").strip()
     kind = target.get("kind")
@@ -272,27 +1158,87 @@ async def send_message(body: Dict[str, Any]):
         return JSONResponse(status_code=400, content={"ok": False, "code": "E_EMPTY_CONTENT", "error": "发送内容为空"})
 
     try:
-        if kind == "comment" and hasattr(api, "publish_comment"):
-            res = api.publish_comment(
+        if kind == "comment":
+            work_id = str(target.get("workId") or "").strip()
+            reply_id = str(target.get("commentId") or "").strip()
+            if not work_id:
+                return JSONResponse(status_code=400, content={"ok": False, "code": "E_BAD_TARGET", "error": "评论缺少 workId"})
+            res = await asyncio.to_thread(
+                api.publish_comment,
                 auth,
-                aweme_id=str(target.get("workId") or ""),
-                text=content,
-                reply_id=str(target.get("commentId") or ""),
+                work_id,
+                content,
+                reply_id,
             )
             cid = str(((res or {}).get("comment") or {}).get("cid") or "")
             if cid or (res or {}).get("status_code") == 0:
                 return {"ok": True, "status": "confirmed", "messageId": cid or f"spider-{int(time.time()*1000)}"}
             return JSONResponse(status_code=502, content={"ok": False, "code": "E_SPIDER_RISK", "error": str(res)})
 
-        if kind == "dm" and hasattr(api, "send_msg"):
-            res = api.send_msg(auth, conversation_id=str(target.get("conversationId") or ""), text=content)
-            if (res or {}).get("status_code") == 0 or (res or {}).get("ok") is True:
-                return {"ok": True, "status": "confirmed", "messageId": str((res or {}).get("server_message_id") or "")}
-            return JSONResponse(status_code=502, content={"ok": False, "code": "E_SPIDER_RISK", "error": str(res)})
+        if kind in ("dm", "group"):
+            conv_id = str(target.get("conversationId") or target.get("groupId") or "").strip()
+            user_id = str(target.get("userId") or "").strip()
+            with _state_lock:
+                st = _conv_cache.get(conv_id) if conv_id else None
+                self_uid = str((_auth_meta.get("avatar") or {}).get("uid") or "")
+            short_id = st.conversation_short_id if st else 0
+            ticket = st.ticket if st else ""
+
+            if (not short_id or not ticket) and kind == "dm":
+                peer_uid = int(user_id) if user_id.isdigit() else _peer_uid_from_conv_id(conv_id, self_uid)
+                if peer_uid:
+                    created_id, created_short, created_ticket = await asyncio.to_thread(
+                        api.create_conversation, auth, peer_uid
+                    )
+                    conv_id = conv_id or str(created_id)
+                    short_id = int(created_short)
+                    ticket = str(created_ticket or "")
+                    with _state_lock:
+                        cached = _conv_cache.setdefault(
+                            conv_id,
+                            _ConvState(
+                                conversation_id=conv_id,
+                                conversation_short_id=short_id,
+                                conversation_type=1,
+                                ticket=ticket,
+                                is_group=False,
+                            ),
+                        )
+                        cached.conversation_short_id = short_id
+                        cached.ticket = ticket
+
+            if not conv_id or not short_id or not ticket:
+                return JSONResponse(
+                    status_code=501,
+                    content={
+                        "ok": False,
+                        "code": "E_CONVERSATION_CONTEXT_MISSING",
+                        "error": f"缺少会话短 ID 或 ticket（kind={kind}, conv={conv_id or '-'}）；群聊发信需等待上游补充群 ticket 或切回浏览器后端",
+                    },
+                )
+
+            ok_sent = await asyncio.to_thread(
+                api.send_msg,
+                auth,
+                conv_id,
+                short_id,
+                ticket,
+                content,
+            )
+            if ok_sent is True or (isinstance(ok_sent, dict) and (ok_sent.get("status_code") == 0 or ok_sent.get("ok") is True)):
+                msg_id = str(ok_sent.get("server_message_id") or "") if isinstance(ok_sent, dict) else f"spider-im-{int(time.time()*1000)}"
+                return {"ok": True, "status": "confirmed", "messageId": msg_id}
+            return JSONResponse(status_code=502, content={"ok": False, "code": "E_SPIDER_RISK", "error": f"send_msg 返回: {ok_sent}"})
 
         return JSONResponse(
             status_code=501,
             content={"ok": False, "code": "E_NOT_SUPPORTED", "error": f"DouYin_Spider 尚未适配 target.kind={kind}"},
         )
     except Exception as exc:
-        return JSONResponse(status_code=502, content={"ok": False, "code": "E_SPIDER_RISK", "error": str(exc)})
+        msg = str(exc)
+        code = (
+            "E_CHALLENGE_REQUIRED"
+            if any(k in msg for k in ("人机验证", "二次身份验证", "bdturing", "captcha"))
+            else ("E_COOKIE_EXPIRED" if any(k in msg for k in ("ticket", "dtrait", "Cookie", "session")) else "E_SPIDER_RISK")
+        )
+        return JSONResponse(status_code=502, content={"ok": False, "code": code, "error": msg})

@@ -63,6 +63,10 @@ services:
     env_file:
       - path: .env
         required: false
+    environment:
+      SPIDER_DATA_DIR: /data/spider
+    volumes:
+      - spider-data:/data/spider
     networks: [internal]
     security_opt:
       - no-new-privileges:true
@@ -94,6 +98,9 @@ services:
       # 两个账号各自的 CDP 端点（容器内域名，不经过公网）
       DOUYIN_OWNER_CDP: http://browser-owner:9222
       DOUYIN_AVATAR_CDP: http://browser-avatar:9222
+      # 可选 DouYin_Spider sidecar 地址（启用 --profile spider 时供扫码登录与切换后端使用）
+      DYBO_BROWSER_BACKEND: ${DYBO_BROWSER_BACKEND:-upstream}
+      DOUYIN_SPIDER_ENDPOINT: ${DOUYIN_SPIDER_ENDPOINT:-http://douyin-spider:9300}
     networks: [internal]
     ports:
       - "127.0.0.1:8080:8080" # Web 管理界面（P5）
@@ -105,5 +112,6 @@ networks:
 volumes:
   profile-owner:
   profile-avatar:
+  spider-data:
   dsh-home:
   media:

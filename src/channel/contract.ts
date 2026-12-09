@@ -96,7 +96,7 @@ export interface UpstreamChannelApi {
 }
 
 export interface DouyinChannel {
-  readonly backend?: 'upstream' | 'legacy'
+  readonly backend?: 'upstream' | 'legacy' | 'spider'
   readonly upstream?: UpstreamChannelApi
   readonly role: AccountRole
   readonly readOnly: boolean

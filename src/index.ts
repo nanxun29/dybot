@@ -284,6 +284,8 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
     },
     capabilitiesProvider: () => capabilitiesRef,
     adminToken: () => process.env.DYBO_ADMIN_TOKEN || undefined,
+    spiderEndpoint: () => process.env.DOUYIN_SPIDER_ENDPOINT || undefined,
+    activeBackend: () => process.env.DYBO_BROWSER_BACKEND || 'upstream',
     sendDraft: (id) => pipeline.sendDraft(id),
     setEmergencyStop: (on) => {
       const next: DouyinConfig = { ...config, runtime: { ...config.runtime, emergencyStop: on } }

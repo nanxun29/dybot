@@ -52,6 +52,12 @@ export interface WebDeps {
   /** 批准草稿后的真实发送（重新过闸门，不信任草稿生成时的判断） */
   draftEvent?: (id: string) => Promise<{ status: string; reason: string }>
   sendDraft?: (id: string) => Promise<{ status: string; reason: string }>
+  /** 可选 DouYin_Spider sidecar 地址（用于 DSH 面板扫码登录与状态查看） */
+  spiderEndpoint?: () => string | undefined
+  /** 当前生效的通道后端名（upstream / spider / legacy） */
+  activeBackend?: () => string
+  /** 测试可注入假 fetch，生产默认使用全局 fetch */
+  spiderFetch?: typeof fetch
   now?: () => number
 }
 
@@ -62,6 +68,41 @@ export function createRoutes(deps: WebDeps): Route[] {
   const now = deps.now ?? (() => Date.now())
   const memory = createMemoryStore(deps.db)
   const persona = createPersonaStore(deps.db)
+  const spiderFetch = deps.spiderFetch ?? globalThis.fetch
+
+  const resolveSpiderEndpoint = (): string | undefined => {
+    const raw = (deps.spiderEndpoint?.() ?? '').trim()
+    return raw ? raw.replace(/\/+$/, '') : undefined
+  }
+
+  const proxySpider = async (
+    path: string,
+    init?: { method?: string; timeoutMs?: number },
+  ): Promise<{ ok: true; status: number; body: Record<string, unknown> } | { ok: false; status: number; error: string }> => {
+    const endpoint = resolveSpiderEndpoint()
+    if (!endpoint) return { ok: false, status: 503, error: '未配置 DOUYIN_SPIDER_ENDPOINT（请先以 --profile spider 启动轻量协议服务）' }
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), init?.timeoutMs ?? 8_000)
+    try {
+      const res = await spiderFetch(`${endpoint}${path}`, {
+        method: init?.method ?? 'GET',
+        signal: controller.signal,
+      })
+      const text = await res.text()
+      let body: Record<string, unknown> = {}
+      try {
+        body = text ? (JSON.parse(text) as Record<string, unknown>) : {}
+      } catch {
+        return { ok: false, status: 502, error: `Spider 服务返回非 JSON（HTTP ${res.status}）` }
+      }
+      return { ok: true, status: res.status, body }
+    } catch (e) {
+      const msg = (e as Error)?.name === 'AbortError' ? '连接 Spider 服务超时' : String((e as Error)?.message ?? e)
+      return { ok: false, status: 503, error: msg }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
 
   const guard = (req: WebRequest): WebResponse | undefined => {
     if (req.dshAuthenticated === true) return undefined // 已通过 DSH 宿主认证的 Peer，免输第二遍令牌
@@ -446,6 +487,8 @@ export function createRoutes(deps: WebDeps): Route[] {
             avatar: { uid: cfg.accounts.avatar.uid, profile: cfg.accounts.avatar.profile },
           },
           channel: {
+            activeBackend: deps.activeBackend?.() || 'upstream',
+            spiderEndpointConfigured: Boolean(resolveSpiderEndpoint()),
             deployMode: cfg.channel.browser.deployMode,
             cdpEndpoint: cfg.channel.browser.cdpEndpoint,
             passiveListen: cfg.channel.browser.passiveListen,
@@ -472,6 +515,77 @@ export function createRoutes(deps: WebDeps): Route[] {
         if (typeof on !== 'boolean') return bad('需要 { on: boolean }')
         const res = deps.setEmergencyStop(on)
         return res.ok ? ok({ emergencyStop: on }) : { status: 400, body: { errors: res.errors } }
+      },
+    },
+    {
+      method: 'GET',
+      path: '/api/douyin/spider/status',
+      handler: async () => {
+        const endpoint = resolveSpiderEndpoint()
+        const activeBackend = deps.activeBackend?.() || 'upstream'
+        if (!endpoint) {
+          return ok({
+            configured: false,
+            reachable: false,
+            activeBackend,
+            error: '未配置 DOUYIN_SPIDER_ENDPOINT',
+          })
+        }
+        const res = await proxySpider('/auth/status', { timeoutMs: 6_000 })
+        if (!res.ok) {
+          return ok({
+            configured: true,
+            reachable: false,
+            activeBackend,
+            error: res.error,
+          })
+        }
+        return ok({
+          configured: true,
+          reachable: res.status >= 200 && res.status < 300,
+          activeBackend,
+          ...res.body,
+        })
+      },
+    },
+    {
+      method: 'POST',
+      path: '/api/douyin/spider/qr',
+      handler: async (req) => {
+        const body = (req.body ?? {}) as { role?: string; timeout?: number }
+        const role = String(body.role ?? req.query?.role ?? '').trim().toLowerCase()
+        if (role !== 'owner' && role !== 'avatar') return bad('需要 role=owner 或 avatar')
+        const qs = new URLSearchParams({ role })
+        if (typeof body.timeout === 'number' && Number.isFinite(body.timeout)) {
+          qs.set('timeout', String(Math.round(body.timeout)))
+        }
+        const res = await proxySpider(`/auth/qr?${qs}`, { method: 'POST', timeoutMs: 25_000 })
+        if (!res.ok) return { status: res.status, body: { ok: false, error: res.error } }
+        return { status: res.status, body: res.body }
+      },
+    },
+    {
+      method: 'GET',
+      path: '/api/douyin/spider/qr/status',
+      handler: async (req) => {
+        const role = String(req.query?.role ?? '').trim().toLowerCase()
+        if (role !== 'owner' && role !== 'avatar') return bad('需要 role=owner 或 avatar')
+        const qs = new URLSearchParams({ role })
+        if (req.query?.sessionId) qs.set('sessionId', req.query.sessionId)
+        const res = await proxySpider(`/auth/qr/status?${qs}`, { timeoutMs: 8_000 })
+        if (!res.ok) return { status: res.status, body: { ok: false, error: res.error } }
+        return { status: res.status, body: res.body }
+      },
+    },
+    {
+      method: 'DELETE',
+      path: '/api/douyin/spider/session',
+      handler: async (req) => {
+        const role = String(req.query?.role ?? '').trim().toLowerCase()
+        if (role !== 'owner' && role !== 'avatar') return bad('需要 role=owner 或 avatar')
+        const res = await proxySpider(`/auth/session?role=${encodeURIComponent(role)}`, { method: 'DELETE', timeoutMs: 8_000 })
+        if (!res.ok) return { status: res.status, body: { ok: false, error: res.error } }
+        return { status: res.status, body: res.body }
       },
     },
   ]

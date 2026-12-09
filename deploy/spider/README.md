@@ -1,25 +1,32 @@
-# 可选 `DouYin_Spider` Python Sidecar（`DYBO_BROWSER_BACKEND=spider`）
+# DouYin_Spider 可选协议 Sidecar
 
-本目录提供与 `dybot` 默认 Chrome CDP 通道并列的可选协议后端，用于低资源对照实测（约 200 MB 内存）。
+本目录提供可选的 `cv-cat/DouYin_Spider`（默认锁定已验证提交 `d151f9c2980abc304c1ae4918c2272675cd9e4c2`）Python 协议侧车，与默认浏览器方案（Chrome CDP + Web 内存 Store + Network Tap）解耦共存。
 
-## 启用方式
+## 1. 推荐登录方式：DSH 管理面板内直接扫码（免手动导 Cookie）
 
-1. 在 `deploy/.env` 中配置双账号凭证（务必包含浏览器登录后拿到的 `UIFID` 字段）：
+1. 启动 sidecar 与应用宿主：
+   ```bash
+   docker compose -f deploy/docker-compose.yml --profile spider --profile app up -d
+   ```
+2. 打开 DSH 管理面板 → **抖音分身** → **系统与能力** → **「轻量协议后端（DouYin_Spider）与扫码登录」** 卡片：
+   - 点击 **「大号扫码登录」**（仅只读监控，服务端强制拒绝任何写操作）
+   - 点击 **「小号扫码登录」**（登录后自动建立 `DouyinRecvMsg` 实时 WebSocket 推送）
+3. 扫码确认后，完整会话凭证（Cookie、`ticket`、`ts_sign`、`client_cert`、`private_key`、`dtrait_blob`）会自动持久化到 Docker 命名卷 `spider-data`（`/data/spider/{owner,avatar}.json`，权限 `0600`），容器重启无需重复扫码。
+4. 确认双账号登录完成后，若希望将运行时通道切换为轻量协议后端，在 `deploy/.env` 中设置：
    ```env
    DYBO_BROWSER_BACKEND=spider
    DOUYIN_SPIDER_ENDPOINT=http://douyin-spider:9300
-   OWNER_DY_COOKIES=...
-   AVATAR_DY_COOKIES=...
-   AVATAR_DY_TICKET=...
-   AVATAR_DY_CLIENT_CERT=...
-   AVATAR_DY_PRIVATE_KEY=...
    ```
-2. 启动 sidecar 与应用容器：
-   ```bash
-   docker compose -f deploy/docker-compose.yml --profile spider --profile app up -d --build
-   ```
-3. 如需随时切回默认浏览器 CDP 架构，删除/注释 `DYBO_BROWSER_BACKEND=spider` 并重启 `app` 即可。
+   然后重启 `app` 容器即可。如需切回默认浏览器后端，将 `DYBO_BROWSER_BACKEND` 改回 `upstream`（或删除该行）即可一键回滚。
 
-## 注意事项
-- `owner` 角色在 sidecar 与 `SpiderChannel` 两层均强制只读（任何写请求返回 `403 E_OWNER_READONLY`）；
-- 群聊（`conversation_type=2`）与实时私信 WS 需配合有效 `DY_TICKET` / 证书使用，触发滑块或 Cookie 失效时需回浏览器重新登录后更新 `.env`。
+## 2. 备选方式：通过环境变量注入凭证
+
+如不方便扫码，也可在 `deploy/.env` 中手动提供（持久化文件优先级高于环境变量）：
+- `OWNER_DY_COOKIES`（可选配套 `OWNER_DY_TICKET`、`OWNER_DY_TS_SIGN`、`OWNER_DY_CLIENT_CERT`、`OWNER_DY_PRIVATE_KEY`、`OWNER_DY_DTRAIT_BLOB`）
+- `AVATAR_DY_COOKIES`（及同会话配套 `AVATAR_DY_*` 字段，评论发布需完整同会话 `ticket/ts_sign/dtrait_blob`）
+
+## 3. 安全红线与边界说明
+
+- **Owner 绝对只读**：`POST /send` 与 `SpiderChannel.send` 双重拦截 `role=owner`（直接返回 `403 E_OWNER_READONLY`）。
+- **无公网暴露**：sidecar 仅监听 `internal` Docker 网络 `9300` 端口，扫码与状态接口均通过 DSH 鉴权路由 `/api/douyin/spider/*` 代理。
+- **风控提醒**：协议后端不经过真实浏览器渲染，遇到滑块/二次验证（`E_CHALLENGE_REQUIRED`）或凭证过期（`E_COOKIE_EXPIRED`）会立刻停止发送并在面板报错，可随时切回默认浏览器后端（`DYBO_BROWSER_BACKEND=upstream`）。

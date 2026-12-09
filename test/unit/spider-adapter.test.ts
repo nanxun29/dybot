@@ -6,6 +6,9 @@ import { createSpiderChannel, mapSpiderSseEvent } from '../../src/channel/spider
 import { OwnerReadOnlyError } from '../../src/channel/contract.ts'
 import { createUpstreamChannel } from '../../src/channel/upstream/channel.ts'
 import type { FullUpstreamRuntime } from '../../src/channel/upstream/runtime.ts'
+import { createRoutes } from '../../src/web/routes.ts'
+import { openDb } from '../../src/store/db.ts'
+import { DEFAULT_CONFIG } from '../../src/config/schema.ts'
 import type { ChannelEvent } from '../../src/types.ts'
 
 test('SpiderChannel：Owner 强制只读拦截、评论/私信读写、风控错误码映射与 SSE 实时推送', async () => {
@@ -156,4 +159,89 @@ test('createUpstreamChannel：动态重取存活 Page（旧页关闭不报错）
   assert.equal(receipt.status, 'confirmed')
   assert.equal(typed, '第一行 第二行')
   assert.deepEqual(clickedPoints, [{ x: 376, y: 660 }, { x: 1290, y: 720 }])
+})
+
+test('Web Routes /api/douyin/spider/*：状态查询、扫码发起/轮询、登出与鉴权拦截', async () => {
+  const db = openDb(':memory:')
+  const cfg = structuredClone(DEFAULT_CONFIG)
+  const called: string[] = []
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const url = String(input)
+    called.push(`${init?.method ?? 'GET'} ${url}`)
+    if (url.endsWith('/auth/status')) {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          spiderLoaded: true,
+          owner: { role: 'owner', loggedIn: false },
+          avatar: { role: 'avatar', loggedIn: true, uid: '7497', wsConnected: true },
+        }),
+        { status: 200 },
+      )
+    }
+    if (url.includes('/auth/qr?role=avatar')) {
+      return new Response(
+        JSON.stringify({ ok: true, role: 'avatar', sessionId: 'sess-1', status: 'pending', qrImageDataUrl: 'data:image/png;base64,AAA' }),
+        { status: 200 },
+      )
+    }
+    if (url.includes('/auth/qr/status?role=avatar&sessionId=sess-1')) {
+      return new Response(
+        JSON.stringify({ ok: true, role: 'avatar', sessionId: 'sess-1', status: 'confirmed', uid: '7497', loggedIn: true }),
+        { status: 200 },
+      )
+    }
+    if (url.includes('/auth/session?role=avatar')) {
+      return new Response(JSON.stringify({ ok: true, role: 'avatar', loggedIn: false }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ error: 'not found' }), { status: 404 })
+  }
+
+  const routes = createRoutes({
+    db,
+    getConfig: () => cfg,
+    adminToken: () => 'secret-tok',
+    spiderEndpoint: () => 'http://spider.local:9300',
+    activeBackend: () => 'spider',
+    spiderFetch: fakeFetch,
+  })
+  const find = (method: string, path: string) => routes.find((r) => r.method === method && r.path === path)!
+
+  // 未认证请求必须 401
+  const denied = await find('GET', '/api/douyin/spider/status').handler({})
+  assert.equal(denied.status, 401)
+
+  // DSH 登录态直接放行
+  const st = await find('GET', '/api/douyin/spider/status').handler({ dshAuthenticated: true })
+  assert.equal(st.status, 200)
+  assert.equal((st.body as { reachable: boolean; activeBackend: string }).reachable, true)
+  assert.equal((st.body as { reachable: boolean; activeBackend: string }).activeBackend, 'spider')
+
+  // 发起扫码
+  const qr = await find('POST', '/api/douyin/spider/qr').handler({ dshAuthenticated: true, body: { role: 'avatar' } })
+  assert.equal(qr.status, 200)
+  assert.equal((qr.body as { sessionId: string }).sessionId, 'sess-1')
+
+  // 轮询状态
+  const poll = await find('GET', '/api/douyin/spider/qr/status').handler({
+    dshAuthenticated: true,
+    query: { role: 'avatar', sessionId: 'sess-1' },
+  })
+  assert.equal(poll.status, 200)
+  assert.equal((poll.body as { status: string }).status, 'confirmed')
+
+  // 退出登录
+  const out = await find('DELETE', '/api/douyin/spider/session').handler({
+    dshAuthenticated: true,
+    query: { role: 'avatar' },
+  })
+  assert.equal(out.status, 200)
+  assert.equal((out.body as { loggedIn: boolean }).loggedIn, false)
+
+  // 非法 role 返回 400
+  const badRole = await find('POST', '/api/douyin/spider/qr').handler({ dshAuthenticated: true, body: { role: 'admin' } })
+  assert.equal(badRole.status, 400)
+
+  assert.equal(called.length, 4)
+  db.close()
 })
