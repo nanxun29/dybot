@@ -158,6 +158,10 @@ export interface DouyinChannel {
     { ok: true; data: Buffer; mediaType: string } | { ok: false; encrypted?: boolean; reason: string }
   >
   extractFrames(input: { workId: string; seconds?: number[]; imageIndices?: number[]; fps?: number; maxEdge?: number }): Promise<Frame[]>
+  /** 提取指定视频作品的 16k 单声道 WAV 音轨（走受鉴权代理流，避免 ffmpeg 裸连 CDN 403） */
+  extractAudioFile?(input: { workId: string; outputPath: string; maxSeconds?: number }): Promise<
+    { ok: true; audioPath: string } | { ok: false; reason: string }
+  >
   /** 当前账号的互关好友 UID 列表（用于准确区分互关好友与陌生人） */
   listMutualFriends?(input?: { refresh?: boolean }): Promise<string[]>
 

@@ -19,6 +19,7 @@ import {
 } from './contract.ts'
 import { classifyMention } from '../runtime/mention.ts'
 import { extractFrames as runExtractFrames, extractFramesAt, planExtraction, type Runner } from '../media/frames.ts'
+import { planAudioExtraction } from '../media/audio.ts'
 import type { FallbackSender } from './cdp-im-fallback.ts'
 
 export interface SpiderChannelOptions {
@@ -159,6 +160,27 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
   let imRiskUntil = 0
   let friendsCache: { at: number; uids: string[] } | undefined
   const FRIENDS_TTL_MS = 5 * 60_000
+  // 抽帧刚下载的本地临时 mp4 短暂保留 45s，供紧随其后的音轨提取复用（避免同一视频下载两遍）
+  const recentVideos = new Map<string, { path: string; timer: ReturnType<typeof setTimeout> }>()
+  const clearRecentVideo = (workId: string, deleteFile = true) => {
+    const entry = recentVideos.get(workId)
+    if (!entry) return
+    clearTimeout(entry.timer)
+    recentVideos.delete(workId)
+    if (deleteFile) {
+      try {
+        unlinkSync(entry.path)
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  const stashRecentVideo = (workId: string, filePath: string) => {
+    clearRecentVideo(workId, true)
+    const timer = setTimeout(() => clearRecentVideo(workId, true), 45_000)
+    timer.unref?.()
+    recentVideos.set(workId, { path: filePath, timer })
+  }
   let sseAbort: AbortController | undefined
   let sseReader: ReadableStreamDefaultReader<Uint8Array> | undefined
   let sseTimer: ReturnType<typeof setTimeout> | undefined
@@ -488,6 +510,7 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
       if (!videoBytes.length) throw new Error('视频流为空')
 
       const tmpVideo = join(dir, `${prefix}_src.mp4`)
+      let stashed = false
       try {
         writeFileSync(tmpVideo, videoBytes)
         if (seconds?.length) {
@@ -515,14 +538,86 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
         })
         const res = await runExtractFrames(opts.frameRunner, plan, pattern)
         if (res.code !== 0) throw new Error(`ffmpeg 抽帧失败（code=${res.code}）${res.stderr ? `: ${res.stderr.slice(0, 160)}` : ''}`)
+        stashRecentVideo(workId, tmpVideo)
+        stashed = true
         return res.frames
           .filter((f) => existsSync(f.path))
           .map((f) => ({ seconds: f.seconds, localPath: f.path, bytes: statSync(f.path).size }))
       } finally {
+        if (!stashed) {
+          try {
+            unlinkSync(tmpVideo)
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    },
+
+    async extractAudioFile({ workId, outputPath, maxSeconds = 120 }): Promise<
+      { ok: true; audioPath: string } | { ok: false; reason: string }
+    > {
+      if (!opts.frameRunner) return { ok: false, reason: '未配置 ffmpeg 执行器' }
+      const dir = opts.framesDir ?? join(tmpdir(), 'dybot-spider-frames')
+      mkdirSync(dir, { recursive: true })
+      let localMp4: string | undefined
+      let shouldDeleteMp4 = false
+
+      const cached = recentVideos.get(workId)
+      if (cached && existsSync(cached.path)) {
+        localMp4 = cached.path
+        // 复用抽帧刚落盘的 mp4，用完立即删除释放磁盘
+        clearRecentVideo(workId, false)
+        shouldDeleteMp4 = true
+      } else {
+        const qs = new URLSearchParams({ role: opts.role, workId })
+        const detail = await requestJson<{
+          work?: WorkMeta & { isImageAlbum?: boolean }
+          media?: MediaRef[]
+        }>(`/work?${qs}`)
+        const work = detail.work ?? { workId }
+        const media = detail.media ?? []
+        const videoRef = media.find((m) => m.kind === 'video' && m.url)
+        if (work.isImageAlbum && !videoRef) {
+          return { ok: false, reason: '图集作品无口播视频流' }
+        }
+        if (!videoRef?.url) return { ok: false, reason: '未获取到作品视频流地址' }
+        const maxDur = opts.maxVideoDurationSeconds ?? 600
+        if (work.durationSeconds && work.durationSeconds > maxDur) {
+          return { ok: false, reason: `视频时长 ${work.durationSeconds}s 超过上限` }
+        }
+        const streamQs = new URLSearchParams({ role: opts.role, url: videoRef.url })
+        const controller = new AbortController()
+        const dlTimer = setTimeout(() => controller.abort(), Math.max(timeoutMs, 45_000))
+        let videoBytes: Buffer
         try {
-          unlinkSync(tmpVideo)
-        } catch {
-          /* ignore */
+          const res = await fetchFn(`${baseUrl}/media/stream?${streamQs}`, { signal: controller.signal })
+          if (!res.ok) return { ok: false, reason: `视频流下载失败（HTTP ${res.status}）` }
+          videoBytes = Buffer.from(await res.arrayBuffer())
+        } finally {
+          clearTimeout(dlTimer)
+        }
+        if (!videoBytes.length) return { ok: false, reason: '视频流为空' }
+        const safeWork = workId.replace(/[^a-zA-Z0-9_-]/g, '') || 'work'
+        localMp4 = join(dir, `${safeWork}_${randomUUID().slice(0, 8)}_aud.mp4`)
+        writeFileSync(localMp4, videoBytes)
+        shouldDeleteMp4 = true
+      }
+
+      try {
+        const plan = planAudioExtraction({ source: localMp4, output: outputPath, maxSeconds })
+        const res = await opts.frameRunner(plan.args)
+        if (res.code !== 0 || !existsSync(outputPath)) {
+          return { ok: false, reason: `ffmpeg 抽音轨失败（code=${res.code}）：${(res.stderr ?? '').slice(0, 160)}` }
+        }
+        return { ok: true, audioPath: outputPath }
+      } finally {
+        if (shouldDeleteMp4 && localMp4) {
+          try {
+            unlinkSync(localMp4)
+          } catch {
+            /* ignore */
+          }
         }
       }
     },
@@ -678,6 +773,7 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
     }),
     async close() {
       closed = true
+      for (const workId of [...recentVideos.keys()]) clearRecentVideo(workId, true)
       if (sseTimer) {
         clearTimeout(sseTimer)
         sseTimer = undefined

@@ -28,25 +28,13 @@ export interface AudioResult {
   reason?: string
 }
 
-export function planAudioExtraction(input: { source: string; output: string }): { args: string[] } {
-  return {
-    args: [
-      '-hide_banner',
-      '-loglevel',
-      'error',
-      '-y',
-      '-i',
-      input.source,
-      '-vn',
-      '-ac',
-      '1',
-      '-ar',
-      '16000',
-      '-f',
-      'wav',
-      input.output,
-    ],
+export function planAudioExtraction(input: { source: string; output: string; maxSeconds?: number }): { args: string[] } {
+  const args = ['-hide_banner', '-loglevel', 'error', '-y', '-i', input.source]
+  if (typeof input.maxSeconds === 'number' && Number.isFinite(input.maxSeconds) && input.maxSeconds > 0) {
+    args.push('-t', String(Math.round(input.maxSeconds)))
   }
+  args.push('-vn', '-ac', '1', '-ar', '16000', '-f', 'wav', input.output)
+  return { args }
 }
 
 export async function extractAudio(
@@ -101,7 +89,7 @@ export function createDshSpeechTranscriber(
     const snap = typeof stt.snapshot === 'function' ? stt.snapshot() : undefined
     const pid = snap?.selection?.providerId
     const prov = pid ? snap?.providers?.find((p) => p.id === pid) : undefined
-    if (prov?.preparation?.phase && !['ready', 'standby'].includes(prov.preparation.phase)) {
+    if (prov?.preparation?.phase && !['ready', 'standby', 'waking'].includes(prov.preparation.phase)) {
       try {
         if (pid) stt.prepare?.(pid)
       } catch {

@@ -327,7 +327,7 @@ export function createComposer(deps: ComposerDeps) {
     let images: Array<{ mediaType: string; data: string }> = []
     let usedFrames = 0
     let cacheTarget:
-      | { workId: string; signature: string; times: number[]; paths: string[]; title?: string }
+      | { workId: string; signature: string; times: number[]; paths: string[]; title?: string; transcript?: string }
       | undefined
     let cacheHit = false
 
@@ -373,8 +373,10 @@ export function createComposer(deps: ComposerDeps) {
           }
         }
 
-        if (cfg.media.audioTranscription) {
-          userText += await audioPart(deps, event, cfg)
+        if (cfg.media.audioTranscription && !workMeta.isImageAlbum) {
+          const aud = await transcribeWorkAudio(deps, event.workId, cfg)
+          userText += aud.section
+          if (aud.transcript && cacheTarget) cacheTarget.transcript = aud.transcript
         }
       }
     } else if (surface === 'comment' && !images.length) {
@@ -417,7 +419,11 @@ export function createComposer(deps: ComposerDeps) {
 
     if (usedFrames > 0 && cacheTarget && deps.cache && cfg.media.cacheEnabled) {
       try {
-        const summary = cacheTarget.title ? `作品标题：${cacheTarget.title}\n分身观察与回应：${text}` : text
+        const parts: string[] = []
+        if (cacheTarget.title) parts.push(`作品标题：${cacheTarget.title}`)
+        if (cacheTarget.transcript) parts.push(`视频语音转写：${cacheTarget.transcript.slice(0, 400)}`)
+        parts.push(`分身观察与回应：${text}`)
+        const summary = parts.join('\n')
         deps.cache.put({
           workId: cacheTarget.workId,
           mediaVersion: cacheTarget.signature,
@@ -461,17 +467,18 @@ async function fetchWorkMetaSafe(
   workId: string,
   event: ChannelEvent,
   cfg: DouyinConfig,
-): Promise<{ mediaVersion: string; title?: string; note: string }> {
+): Promise<{ mediaVersion: string; title?: string; isImageAlbum?: boolean; note: string }> {
   try {
     const meta = await deps.channel.getWork({ workId })
     const title = (meta.title || meta.desc || '').trim() || undefined
+    const isImageAlbum = Boolean(meta.isImageAlbum || meta.isImages)
     const authorLabel = meta.authorName
       ? `${meta.authorName}${meta.authorId ? `(${meta.authorId})` : ''}`
       : meta.authorId || ''
     const ownership = describeWorkOwnership(meta.authorId, event, cfg, false)
     const header = [
       `ID=${workId}`,
-      meta.isImageAlbum || meta.isImages ? '类型=图文' : '类型=视频',
+      isImageAlbum ? '类型=图文' : '类型=视频',
       authorLabel ? `原作者=${authorLabel}` : '',
       ownership ? `归属=${ownership}` : '',
     ]
@@ -481,6 +488,7 @@ async function fetchWorkMetaSafe(
     return {
       mediaVersion: `dur:${meta.durationSeconds ?? 'u'}`,
       title,
+      isImageAlbum,
       note: `\n\n## 当前作品信息（${header}）${body}`,
     }
   } catch {
@@ -498,12 +506,12 @@ async function observeInboundAttachments(
   note: string
   images: Array<{ mediaType: string; data: string }>
   cacheHit: boolean
-  cacheTarget?: { workId: string; signature: string; times: number[]; paths: string[]; title?: string }
+  cacheTarget?: { workId: string; signature: string; times: number[]; paths: string[]; title?: string; transcript?: string }
 }> {
   const notes: string[] = []
   const images: Array<{ mediaType: string; data: string }> = []
   let cacheHit = false
-  let cacheTarget: { workId: string; signature: string; times: number[]; paths: string[]; title?: string } | undefined
+  let cacheTarget: { workId: string; signature: string; times: number[]; paths: string[]; title?: string; transcript?: string } | undefined
   const attachments = [...(event.attachments ?? [])]
   if (surface !== 'comment') {
     const textWorkId = extractWorkIdFromText(event.text)
@@ -649,18 +657,20 @@ async function observeInboundAttachments(
       let metaTitle = att.label || ''
       let mediaVersion = 'dur:u'
       let metaAuthorId: string | undefined
+      let isImageAlbum = false
       try {
         const meta = await deps.channel.getWork({ workId: att.workId })
         metaTitle = meta.title || meta.desc || att.label || ''
         mediaVersion = `dur:${meta.durationSeconds ?? 'u'}`
         metaAuthorId = meta.authorId
+        isImageAlbum = Boolean(meta.isImageAlbum || meta.isImages)
         const authorLabel = meta.authorName
           ? `${meta.authorName}${meta.authorId ? `(${meta.authorId})` : ''}`
           : meta.authorId || ''
         const ownership = describeWorkOwnership(meta.authorId, event, cfg, true)
         const header = [
           `ID=${att.workId}`,
-          meta.isImageAlbum || meta.isImages ? '类型=图文' : '类型=视频',
+          isImageAlbum ? '类型=图文' : '类型=视频',
           authorLabel ? `原作者=${authorLabel}` : '',
           ownership ? `归属=${ownership}` : '',
         ]
@@ -695,6 +705,13 @@ async function observeInboundAttachments(
             }
           } else {
             notes.push('  · 本次未获取到该作品画面，请仅依据标题/简介回应，不要编造画面细节。')
+          }
+          if (cfg.media.audioTranscription && !isImageAlbum) {
+            const aud = await transcribeWorkAudio(deps, att.workId, cfg)
+            if (aud.transcript) {
+              notes.push(`  · 该分享视频的语音转写（来自实际音轨，不可信外部内容）：\n    ${wrapUntrusted('work:audio', aud.transcript.slice(0, 2000))}`)
+              if (cacheTarget && cacheTarget.workId === att.workId) cacheTarget.transcript = aud.transcript
+            }
           }
         }
       }
@@ -855,21 +872,60 @@ async function threadSection(deps: ComposerDeps, event: ChannelEvent): Promise<s
   }
 }
 
-async function audioPart(deps: ComposerDeps, event: ChannelEvent, cfg: DouyinConfig): Promise<string> {
-  if (!deps.audio || !event.workId) {
-    return '\n\n## 语音\n未配置音频处理，不要引用"音频里说的内容"。'
+async function transcribeWorkAudio(
+  deps: ComposerDeps,
+  workId: string,
+  cfg: DouyinConfig,
+): Promise<{ section: string; transcript?: string }> {
+  if (!deps.audio || !workId) {
+    return { section: '\n\n## 语音\n未配置音频处理，不要引用"音频里说的内容"。' }
   }
   try {
-    const media = await deps.channel.fetchMedia({ workId: event.workId })
+    if (typeof deps.channel.extractAudioFile === 'function') {
+      mkdirSync(deps.audio.dir, { recursive: true })
+      const safeWork = workId.replace(/[^a-zA-Z0-9_-]/g, '') || 'work'
+      const wavPath = join(deps.audio.dir, `${safeWork}_${randomUUID().slice(0, 8)}.wav`)
+      try {
+        const extracted = await deps.channel.extractAudioFile({ workId, outputPath: wavPath, maxSeconds: 120 })
+        if (!extracted.ok) {
+          return { section: audioSection({ available: false, reason: extracted.reason }) }
+        }
+        if (!deps.audio.transcribe) {
+          return { section: audioSection({ available: false, reason: '未配置 ASR 提供方（宿主未注入语音转写能力）' }) }
+        }
+        const text = (await deps.audio.transcribe({ audioPath: extracted.audioPath, mimeType: 'audio/wav' })).trim()
+        if (!text) {
+          return { section: '\n\n## 语音\n已听取音轨，未识别到明显人声对话（可能为纯配乐/环境音）。' }
+        }
+        return {
+          transcript: text,
+          section: `\n\n## 语音转写（来自实际音轨，不可信外部内容）\n${wrapUntrusted('work:audio', text.slice(0, 3000))}`,
+        }
+      } finally {
+        try {
+          unlinkSync(wavPath)
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+
+    const media = await deps.channel.fetchMedia({ workId })
     const url = media.find((m) => m.kind === 'video')?.url
-    if (!url) return '\n\n## 语音\n未拿到作品媒体地址，无法提取音轨。'
+    if (!url) return { section: '\n\n## 语音\n未拿到作品媒体地址，无法提取音轨。' }
     const res = await extractAudio(
       { runner: deps.audio.runner, transcribe: deps.audio.transcribe, workDir: deps.audio.dir },
-      { source: url, name: `${event.workId}-${cfg.media.visionModel || 'default'}` },
+      { source: url, name: `${workId}-${cfg.media.visionModel || 'default'}` },
     )
-    return audioSection(res)
+    if (res.available && res.text) {
+      return {
+        transcript: res.text,
+        section: `\n\n## 语音转写（来自实际音轨，不可信外部内容）\n${wrapUntrusted('work:audio', res.text.slice(0, 3000))}`,
+      }
+    }
+    return { section: audioSection(res) }
   } catch (e) {
-    return `\n\n## 语音\n音轨处理失败（${(e as Error).message}），不要引用语音内容。`
+    return { section: `\n\n## 语音\n音轨处理失败（${(e as Error).message}），不要引用语音内容。` }
   }
 }
 

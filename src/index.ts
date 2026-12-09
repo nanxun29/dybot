@@ -458,6 +458,11 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
         ? avatarRef.fetchAttachmentBytes(i)
         : Promise.resolve({ ok: false as const, reason: '当前通道不支持附件下载' }),
     extractFrames: (i: Parameters<DouyinChannel['extractFrames']>[0]) => avatarRef.extractFrames(i),
+    get extractAudioFile() {
+      return avatarRef.extractAudioFile
+        ? (i: Parameters<NonNullable<DouyinChannel['extractAudioFile']>>[0]) => avatarRef.extractAudioFile!(i)
+        : undefined
+    },
     listConversations: (i?: Parameters<DouyinChannel['listConversations']>[0]) => avatarRef.listConversations(i),
     readMessages: (i: Parameters<DouyinChannel['readMessages']>[0]) => avatarRef.readMessages(i),
     listNotifications: (i?: Parameters<DouyinChannel['listNotifications']>[0]) => avatarRef.listNotifications(i),

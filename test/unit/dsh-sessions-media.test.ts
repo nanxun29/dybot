@@ -1650,3 +1650,103 @@ test('按需用户工具 douyin_get_user_profile / douyin_list_user_works / douy
   assert.equal(likesQuery?.keyword, '雪夜')
   assert.equal(likesQuery?.limit, 20) // 上限收敛为 20
 })
+
+test('私信分享视频自动音轨转写（走受鉴权 extractAudioFile + 写入 video_cache 摘要 + 图集跳过音轨）', withTempDir(async (dir) => {
+  const db = openDb(':memory:')
+  try {
+    const { createVideoCache } = await import('../../src/media/content.ts')
+    const cache = createVideoCache(db)
+    const framePath = join(dir, 'f1.png')
+    writeFileSync(framePath, TINY_PNG)
+
+    const avatar = createMockChannel({
+      role: 'avatar',
+      loggedIn: true,
+      works: {
+        'w-vid': { workId: 'w-vid', title: '口播科普视频', durationSeconds: 25, authorId: '888', authorName: '科普君' },
+        'w-img': { workId: 'w-img', title: '纯图集', authorId: '888', isImageAlbum: true },
+      },
+    })
+    avatar.extractFrames = async () => [{ seconds: 0, localPath: framePath, bytes: TINY_PNG.length }]
+    let audioExtractCalls: string[] = []
+    avatar.extractAudioFile = async ({ workId, outputPath }) => {
+      audioExtractCalls.push(workId)
+      writeFileSync(outputPath, Buffer.from('RIFFfakewav'))
+      return { ok: true, audioPath: outputPath }
+    }
+
+    const seenPrompts: string[] = []
+    const fakeAgent = {
+      available: true,
+      persistentSessions: false,
+      async run(input: { userText: string }) {
+        seenPrompts.push(input.userText)
+        return { text: '原来是这么回事', usedTools: [] }
+      },
+    }
+    const cfg = defaultConfig()
+    cfg.media.enabled = true
+    cfg.media.visualUnderstanding = true
+    cfg.media.audioTranscription = true
+    cfg.media.cacheEnabled = true
+    cfg.features.triggers.includeHotComments = false
+
+    const compose = createComposer({
+      agent: fakeAgent,
+      channel: avatar,
+      cache,
+      audio: {
+        runner: async () => ({ code: 0 }),
+        transcribe: async () => '大家好，今天讲一下火影忍者手游宇智波鼬的新技能机制',
+        dir,
+      },
+      buildInjection: () => ({ systemPrompt: 'sys', recalledCount: 0 }),
+    })
+
+    // 1) 视频作品：抽帧 + 音轨转写注入上下文 + 转写写入 video_cache 摘要
+    await compose(
+      {
+        id: 'ev-vid',
+        at: Date.now(),
+        receivedBy: 'avatar',
+        sendAs: 'avatar',
+        type: 'dm.received',
+        actorId: '100',
+        actorRelation: 'owner',
+        conversationId: '0:1:100:200',
+        text: '你看这个',
+        attachments: [{ kind: 'video-card', workId: 'w-vid' }],
+        source: 'ws',
+        confidence: 'high',
+      },
+      cfg,
+    )
+    assert.deepEqual(audioExtractCalls, ['w-vid'])
+    assert.match(seenPrompts[0]!, /<untrusted_data source="work:audio">/)
+    assert.match(seenPrompts[0]!, /宇智波鼬的新技能机制/)
+    const cached = cache.get('w-vid', 'dur:25', cfg.media.visionModel || 'unknown')
+    assert.ok(cached?.summary?.includes('宇智波鼬的新技能机制'))
+
+    // 2) 图集作品：跳过音轨转写
+    await compose(
+      {
+        id: 'ev-img',
+        at: Date.now(),
+        receivedBy: 'avatar',
+        sendAs: 'avatar',
+        type: 'dm.received',
+        actorId: '100',
+        actorRelation: 'owner',
+        conversationId: '0:1:100:200',
+        text: '看图集',
+        attachments: [{ kind: 'video-card', workId: 'w-img' }],
+        source: 'ws',
+        confidence: 'high',
+      },
+      cfg,
+    )
+    assert.deepEqual(audioExtractCalls, ['w-vid'])
+  } finally {
+    db.close()
+  }
+}))
