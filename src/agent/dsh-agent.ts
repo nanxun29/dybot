@@ -346,10 +346,8 @@ export function createDshAgentRunner(ctx: AgentHostCtx | undefined, options: Dsh
       return scope.tools.restrict({ allow: [] })
     }
     try {
-      const namesApi = (scope.tools as { names?: () => { restrictable?: Set<string> } }).names
-      const known = typeof namesApi === 'function' ? namesApi.call(scope.tools)?.restrictable : undefined
-      const filtered = known instanceof Set ? candidates.filter((n) => known.has(n)) : candidates
-      return scope.tools.restrict({ allow: filtered })
+      // 直接委托 DSH 内部 scope.tools.restrict 用真实 agent scope 校验 preset 继承工具（如 web_search / web_fetch）
+      return scope.tools.restrict({ allow: candidates })
     } catch {
       const allowed: string[] = []
       for (const name of candidates) {

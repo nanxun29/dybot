@@ -598,16 +598,49 @@ def _start_ws_receiver(auth: Any) -> None:
             self._opened = True
             _ws_connected = True
             _ws_last_error = ""
+            _log.info("[ws] avatar Douyin IM WebSocket connected")
 
         def on_close(self, ws, close_status_code, close_msg):
             global _ws_connected
             _ws_connected = False
+            self._should_reconnect = True
+            _log.warning("[ws] avatar WebSocket closed code=%s msg=%s", close_status_code, str(close_msg or "")[:160])
 
         def on_error(self, ws, error):
             global _ws_connected, _ws_last_error
             _ws_connected = False
             _ws_last_error = str(error)
-            super().on_error(ws, error)
+            self._should_reconnect = True
+            _log.warning("[ws] avatar WebSocket error: %s", str(error)[:200])
+
+        def start(self):
+            backoff = self.RECONNECT_BACKOFF_START
+            while not self._stopped and not stop_evt.is_set():
+                self._should_reconnect = False
+                self._opened = False
+                self.ws = self._new_ws()
+                try:
+                    self.ws.run_forever(
+                        origin="https://www.douyin.com",
+                        ping_interval=30,
+                        ping_timeout=10,
+                    )
+                except Exception as exc:
+                    _log.warning("[ws] run_forever exception: %s", str(exc)[:200])
+                finally:
+                    try:
+                        if self.ws is not None:
+                            self.ws.close()
+                    except Exception:
+                        pass
+                if self._stopped or stop_evt.is_set():
+                    break
+                if self._opened:
+                    backoff = self.RECONNECT_BACKOFF_START
+                _log.info("[ws] reconnecting avatar WebSocket in %.0fs", backoff)
+                if stop_evt.wait(backoff):
+                    break
+                backoff = min(self.RECONNECT_BACKOFF_MAX, backoff * 2)
 
         def on_message(self, ws, message):
             try:

@@ -1154,4 +1154,55 @@ test('表情 AI 识图语义标注 + 动态目录注入 + DSH 原生联网搜索
     cfgOff,
   )
   assert.equal(runs[1]?.allowHostTools, undefined)
+
+  // 验证 createDshAgentRunner 直接通过 scope.tools.restrict 放行 preset 继承的 web_search/web_fetch，不误调私有 names()
+  const restrictedCalls: Array<{ allow?: string[] }> = []
+  const fakeScope: NativeScope = {
+    systemPrompt: {
+      section: () => () => {},
+      suppressRuntimeContext: () => () => {},
+    },
+    tools: {
+      restrict: (filter) => {
+        restrictedCalls.push(filter)
+        const allowed = new Set(['web_search', 'web_fetch'])
+        const bad = (filter.allow ?? []).filter((n) => !allowed.has(n))
+        if (bad.length) throw new Error(`unknown tool ${bad.join(',')}`)
+        return () => {}
+      },
+      register: () => () => {},
+    },
+  }
+  const fakeAgent: NativeAgentLike = {
+    id: 'agent-ws-test',
+    ctx: fakeScope,
+    session: {
+      id: 'sess-ws-test',
+      events: [
+        { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '查到了' }] } } },
+        { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+      ],
+    },
+    followup: () => {},
+    whenIdle: async () => {},
+    cancel: () => {},
+  }
+  const runner = createDshAgentRunner(
+    {
+      agents: {
+        create: async ({ setup }) => {
+          setup(fakeScope)
+          return { agent: fakeAgent, dispose: async () => {} }
+        },
+      },
+    },
+    { provider: 'deepseek-official', model: 'deepseek-flash' },
+  )
+  await runner.run({
+    sessionKey: 'test-web-search',
+    systemPrompt: 'sys',
+    userText: 'hi',
+    allowHostTools: ['web_search', 'web_fetch'],
+  })
+  assert.deepEqual(restrictedCalls[0], { allow: ['web_search', 'web_fetch'] })
 }))
