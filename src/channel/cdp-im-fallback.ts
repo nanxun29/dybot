@@ -543,32 +543,61 @@ export function createCdpImFallbackSender(opts: CdpImFallbackOptions): FallbackS
       // 3. 若带图片/表情包媒体，通过页面文件上传组件发送，并自动点击「发送（1）」确认弹窗
       if (out.media && (out.media.kind === 'image' || out.media.kind === 'sticker') && out.media.base64) {
         const mime = out.media.mime || (out.media.gif ? 'image/gif' : 'image/png')
-        const ext = mime === 'image/gif' ? 'gif' : mime === 'image/webp' ? 'webp' : mime === 'image/jpeg' ? 'jpg' : 'png'
-        const fileName = out.media.fileName || `sticker.${ext}`
+        const ext = mime === 'image/gif' ? 'gif' : mime === 'image/jpeg' ? 'jpg' : 'png'
+        const baseName = (out.media.fileName || `sticker.${ext}`).replace(/\.webp$/i, '.png')
+        let mediaDiag = 'init'
         const mediaWait = await waitForSendVerdict(async () => {
-          const uploaded = await cdp!.evalJson<{ ok?: boolean; reason?: string }>(`(() => {
+          const uploaded = await cdp!.evalJson<{ ok?: boolean; reason?: string; mime?: string; bytes?: number }>(`(async () => {
             const inp = document.querySelector('input[type="file"].semi-upload-hidden-input') || document.querySelector('input[type="file"]');
             if (!inp) return { ok: false, reason: 'file_input_not_found' };
             const bin = atob(${JSON.stringify(out.media!.base64)});
             const bytes = new Uint8Array(bin.length);
             for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-            const file = new File([bytes], ${JSON.stringify(fileName)}, { type: ${JSON.stringify(mime)} });
+            let finalBlob = new Blob([bytes], { type: ${JSON.stringify(mime)} });
+            let finalMime = ${JSON.stringify(mime)};
+            let finalName = ${JSON.stringify(baseName)};
+            // 抖音 Web 上传框对 .webp 易被识别为普通文件或拒收，页内转 PNG 后作为图片发送
+            if (finalMime === 'image/webp') {
+              try {
+                const bmp = await createImageBitmap(finalBlob);
+                const canvas = document.createElement('canvas');
+                canvas.width = bmp.width;
+                canvas.height = bmp.height;
+                const ctx = canvas.getContext('2d');
+                if (ctx) {
+                  ctx.drawImage(bmp, 0, 0);
+                  const pngBlob = await new Promise((res) => canvas.toBlob(res, 'image/png'));
+                  if (pngBlob) {
+                    finalBlob = pngBlob;
+                    finalMime = 'image/png';
+                    if (!/\.png$/i.test(finalName)) finalName = finalName.replace(/\.[^.]+$/, '') + '.png';
+                  }
+                }
+                bmp.close();
+              } catch {}
+            }
+            const file = new File([finalBlob], finalName, { type: finalMime });
             const dt = new DataTransfer();
             dt.items.add(file);
             inp.files = dt.files;
             inp.dispatchEvent(new Event('change', { bubbles: true }));
-            return { ok: true };
+            return { ok: true, mime: finalMime, bytes: finalBlob.size };
           })()`)
           if (!uploaded?.ok) throw new Error(uploaded?.reason || 'file_input_not_found')
+          mediaDiag = `uploaded(${uploaded.mime},${uploaded.bytes}B)`
 
-          // 抖音 Web 上传图片/文件后会弹出 .MsgInputSendFileModalbox 确认框，需点击「发送（1）」才会真正发出
-          for (let attempt = 0; attempt < 20; attempt++) {
-            await sleep(200)
-            const confirmPt = await cdp!.evalJson<{ x: number; y: number } | null>(`(() => {
+          // 抖音 Web 上传图片/文件后会弹出 .MsgInputSendFileModalbox 确认框，需等按钮可点并真实点击，确认弹窗消失
+          for (let attempt = 0; attempt < 25; attempt++) {
+            await sleep(220)
+            const confirmPt = await cdp!.evalJson<{ x: number; y: number; text: string } | null>(`(() => {
               const box = document.querySelector('.MsgInputSendFileModalbox, .semi-modal-content');
               if (!box) return null;
-              const btns = [...box.querySelectorAll('button, [role="button"], div, span')];
-              const hit = btns.find(el => {
+              const candidates = [
+                ...box.querySelectorAll('button, [role="button"]'),
+                ...box.querySelectorAll('.MsgInputSendFileModalbtns div, .MsgInputSendFileModalbtns span'),
+              ];
+              const hit = candidates.find(el => {
+                if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
                 const t = (el.innerText || '').trim();
                 if (!/^发送(?:[（(]\d+[）)])?$/.test(t)) return false;
                 const r = el.getBoundingClientRect();
@@ -576,19 +605,30 @@ export function createCdpImFallbackSender(opts: CdpImFallbackOptions): FallbackS
               });
               if (!hit) return null;
               const r = hit.getBoundingClientRect();
-              return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+              return { x: r.left + r.width / 2, y: r.top + r.height / 2, text: (hit.innerText || '').trim() };
             })()`).catch(() => null)
             if (confirmPt) {
-              await cdp!.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: confirmPt.x, y: confirmPt.y, button: 'left', clickCount: 1 })
-              await cdp!.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: confirmPt.x, y: confirmPt.y, button: 'left', clickCount: 1 })
-              break
+              const mx = confirmPt.x + (Math.random() - 0.5) * 6
+              const my = confirmPt.y + (Math.random() - 0.5) * 4
+              await cdp!.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: mx, y: my })
+              await sleep(60 + Math.floor(Math.random() * 80))
+              await cdp!.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: mx, y: my, button: 'left', clickCount: 1 })
+              await cdp!.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: mx, y: my, button: 'left', clickCount: 1 })
+              mediaDiag = `clicked(${confirmPt.text})`
+              await sleep(400)
+              const stillOpen = await cdp!.evalJson<boolean>(`Boolean(document.querySelector('.MsgInputSendFileModalbox'))`).catch(() => false)
+              if (!stillOpen) {
+                mediaDiag = `submitted(${confirmPt.text})`
+                break
+              }
             }
           }
         })
         if (mediaWait.verdict?.ok) {
           lastMessageId = mediaWait.verdict.serverMessageId || `cdp-media-${now()}`
-          log(`[cdp-im-fallback] media confirmed conv=${targetConvId} msgId=${lastMessageId}`)
+          log(`[cdp-im-fallback] media confirmed conv=${targetConvId} msgId=${lastMessageId} diag=${mediaDiag}`)
         } else {
+          log(`[cdp-im-fallback] media failed conv=${targetConvId} diag=${mediaDiag} verdict=${mediaWait.verdict ? `${mediaWait.verdict.sendStatus}/${mediaWait.verdict.checkCode}` : 'timeout'}`)
           await dismissStaleModal()
           if (!out.content?.trim()) {
             if (mediaWait.verdict) {
@@ -603,17 +643,24 @@ export function createCdpImFallbackSender(opts: CdpImFallbackOptions): FallbackS
         }
       }
 
-      // 4. 发送文本内容：真实鼠标点击聚焦 + CDP Input.insertText + 真实 Enter 键
+      // 4. 发送文本内容：拟人鼠标移动+微偏移点击聚焦 + 随机停顿 + CDP Input.insertText + 真实 Enter 键
       const text = (out.content || '').trim()
       if (text) {
         const pt = state.inputRect
         const textWait = await waitForSendVerdict(async () => {
-          await cdp!.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', clickCount: 1 })
-          await cdp!.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', clickCount: 1 })
-          await sleep(80)
+          const jx = pt.x + (Math.random() - 0.5) * 14
+          const jy = pt.y + (Math.random() - 0.5) * 8
+          await cdp!.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: jx - 18, y: jy - 6 })
+          await sleep(40 + Math.floor(Math.random() * 60))
+          await cdp!.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: jx, y: jy })
+          await sleep(40 + Math.floor(Math.random() * 60))
+          await cdp!.call('Input.dispatchMouseEvent', { type: 'mousePressed', x: jx, y: jy, button: 'left', clickCount: 1 })
+          await cdp!.call('Input.dispatchMouseEvent', { type: 'mouseReleased', x: jx, y: jy, button: 'left', clickCount: 1 })
+          await sleep(140 + Math.floor(Math.random() * 180))
           await cdp!.call('Input.insertText', { text })
-          await sleep(120)
+          await sleep(220 + Math.floor(Math.random() * 260))
           await cdp!.call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 })
+          await sleep(30 + Math.floor(Math.random() * 50))
           await cdp!.call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 })
         })
         if (textWait.verdict?.ok) {

@@ -203,13 +203,17 @@ export function createAgentTools(deps: ToolDeps): AgentTool[] {
           {
             name: 'douyin_remember',
             description:
-              '把聊天中值得记住的联系人事实、偏好或经历写入长期记忆（自动按当前会话作用域隔离，绝不跨会话串写）。',
+              '把聊天中值得记住的联系人事实、偏好、经历，或通用网络热梗/表情包含义写入长期记忆。个人隐私默认隔离在当前会话作用域；仅通用不含隐私的网络梗/常识可设 shared=true 写入公共作用域供所有会话复用。',
             inputSchema: {
               type: 'object',
               properties: {
                 kind: { type: 'string', enum: ['fact', 'preference', 'episode', 'experience'], description: '记忆类型' },
                 text: { type: 'string', description: '简洁的记忆内容（不超过 200 字）' },
                 importance: { type: 'number', description: '重要性 0.1~1.0，默认 0.65' },
+                shared: {
+                  type: 'boolean',
+                  description: '是否为不含任何个人隐私的通用知识/网络梗/表情包含义；设为 true 写入 public 作用域跨会话复用，默认 false',
+                },
               },
               required: ['text'],
             },
@@ -227,23 +231,26 @@ export function createAgentTools(deps: ToolDeps): AgentTool[] {
                 | 'episode'
                 | 'experience'
               const actor = deps.actor()
-              const scope = writeScope({
-                kind: actor.surface,
-                contactUid: actor.contactUid,
-                groupId: actor.groupId,
-              })
+              const isShared = input.shared === true
+              const scope = isShared
+                ? 'public'
+                : writeScope({
+                    kind: actor.surface,
+                    contactUid: actor.contactUid,
+                    groupId: actor.groupId,
+                  })
               const importance = Math.min(1, Math.max(0.1, Number(input.importance ?? 0.65) || 0.65))
               const res = deps.memory.remember!({
                 scope,
                 kind,
                 text,
                 importance,
-                contactUid: actor.contactUid,
+                contactUid: isShared ? undefined : actor.contactUid,
                 sourceRef: 'agent_tool',
                 now: now(),
               })
               const id = typeof res === 'string' ? res : res.item.id
-              return { saved: true, id, scope, kind }
+              return { saved: true, id, scope, kind, shared: isShared }
             },
           } satisfies AgentTool,
         ]
