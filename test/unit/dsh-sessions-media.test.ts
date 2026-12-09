@@ -17,7 +17,8 @@ import { createDshSpeechTranscriber } from '../../src/media/audio.ts'
 import { createMockChannel } from '../../src/channel/mock-adapter.ts'
 import { createSpiderChannel, mapSpiderSseEvent } from '../../src/channel/spider-adapter.ts'
 import { Pipeline } from '../../src/runtime/pipeline.ts'
-import { WatcherBus, mergeBatchEvents } from '../../src/runtime/watchers.ts'
+import { AvatarNotificationWatcher, OwnerNotificationWatcher, WatcherBus, mergeBatchEvents } from '../../src/runtime/watchers.ts'
+import { decideTrigger } from '../../src/policy/trigger.ts'
 import { createRoutes } from '../../src/web/routes.ts'
 import { DEFAULT_CONFIG } from '../../src/config/schema.ts'
 
@@ -947,4 +948,91 @@ test('体检收口：2.65MB 动图表情包允许入库并自动打标、DSH 标
   // 4) 插件顶层 inject 不强制要求 workspaceRegistry/attachments，保证 CI dsh-smoke.mjs 顺利激活
   assert.equal(pluginInject.includes('workspaceRegistry'), false)
   assert.equal(pluginInject.includes('attachments'), false)
+}))
+
+test('通知精准化：小号追评自动补齐 workAuthorId 命中主号作品矩阵；大号通知区分 work_comment 与 comment_reply', async () => {
+  let getWorkCalls = 0
+  const avatar = createMockChannel({
+    role: 'avatar',
+    loggedIn: true,
+    notifications: [
+      { kind: 'comment_reply', actorId: 'u-fan', workId: 'w-owner', commentId: 'c-reply-1', parentCommentId: 'c-bot-1', text: '在哪拍的', hasLocator: true },
+      { kind: 'comment_reply', actorId: 'u-fan2', workId: 'w-owner', commentId: 'c-reply-2', parentCommentId: 'c-bot-1', text: '同问', hasLocator: true },
+    ],
+  })
+  avatar.getWork = async ({ workId }) => {
+    getWorkCalls += 1
+    return { workId, authorId: '82166024912' }
+  }
+  const avatarWatcher = new AvatarNotificationWatcher(avatar, { ownerUid: '82166024912', avatarUid: '7497125513350530106' })
+  const raws = await avatarWatcher.poll()
+  assert.equal(raws.length, 2)
+  assert.equal(raws[0].workAuthorId, '82166024912')
+  assert.equal(getWorkCalls, 1) // 同一作品作者 ID 已缓存
+
+  const cfg = defaultConfig()
+  cfg.runtime.mode = 'auto'
+  cfg.accounts.owner.uid = '82166024912'
+  cfg.accounts.avatar.uid = '7497125513350530106'
+  cfg.features.triggers.scopes.ownerWorks = true
+  cfg.features.triggers.scopes.otherWorks = false
+  cfg.features.triggers.ownerWorks.replyToAvatarComment.enabled = true
+  cfg.features.triggers.otherWorks.replyToAvatarComment.enabled = false
+  const ev = avatarWatcher.map(raws[0], Date.now())!
+  const dec = decideTrigger(ev, cfg)
+  assert.equal(dec.allow, true)
+  assert.equal(dec.condition, 'replyToAvatarComment')
+
+  // 大号通知区分作品新一级评论与回复大号评论
+  const owner = createMockChannel({
+    role: 'owner',
+    loggedIn: true,
+    notifications: [
+      { kind: 'work_comment', actorId: 'u-fan', workId: 'w-owner', commentId: 'c-top-1', text: '好看', hasLocator: true },
+      { kind: 'comment_reply', actorId: 'u-fan2', workId: 'w-owner', commentId: 'c-sub-1', parentCommentId: 'c-owner-1', text: '收到', hasLocator: true },
+    ],
+  })
+  const ownerWatcher = new OwnerNotificationWatcher(owner, { ownerUid: '82166024912', avatarUid: '7497125513350530106' })
+  const ownerRaws = await ownerWatcher.poll()
+  assert.equal(ownerRaws.length, 2)
+  assert.equal(ownerRaws[0].type, 'comment.created')
+  assert.equal(ownerRaws[1].type, 'owner.comment.replied')
+  assert.equal(ownerRaws[1].text, '收到')
+})
+
+test('记忆全量查询 & 表情原图接口：空参数返回全部记忆与 scopes，/stickers/file 返回二进制图片', withTempDir(async (dir) => {
+  const db = openDb(':memory:')
+  try {
+    const mem = createMemoryStore(db)
+    mem.remember({ scope: 'dm:u1', kind: 'fact', text: '喜欢猫', importance: 0.8 })
+    mem.remember({ scope: 'public', kind: 'fact', text: '作品关于露营', importance: 0.7 })
+
+    const stickers = createStickerStore({ dir: join(dir, 'stickers') })
+    const saved = stickers.collect({ data: TINY_GIF, name: '挥手', tags: ['早晚安'], from: 'manual', bypassLimits: true })
+
+    const routes = createRoutes({ db, getConfig: () => defaultConfig(), stickers })
+    const call = (method: string, path: string, req: { query?: Record<string, string> } = {}) => {
+      const r = routes.find((x) => x.method === method && x.path === path)
+      assert.ok(r, `missing route ${method} ${path}`)
+      return r.handler(req)
+    }
+
+    // 留空查询直接 200 返回全量记忆与 scopes
+    const allRes = await call('GET', '/api/douyin/memory')
+    assert.equal(allRes.status, 200)
+    assert.equal((allRes.body as { items: unknown[] }).items.length, 2)
+    assert.deepEqual((allRes.body as { scopes: string[] }).scopes, ['dm:u1', 'public'])
+
+    // 表情包原图二进制接口
+    const imgRes = await call('GET', '/api/douyin/stickers/file', { query: { md5: saved.item!.md5 } })
+    assert.equal(imgRes.status, 200)
+    assert.equal(imgRes.contentType, 'image/gif')
+    assert.equal(Buffer.isBuffer(imgRes.body), true)
+    assert.equal((imgRes.body as Buffer).equals(TINY_GIF), true)
+
+    const missingImg = await call('GET', '/api/douyin/stickers/file', { query: { md5: '00000000000000000000000000000000' } })
+    assert.equal(missingImg.status, 404)
+  } finally {
+    db.close()
+  }
 }))

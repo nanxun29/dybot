@@ -102,9 +102,10 @@ export class OwnerNotificationWatcher extends Watcher {
           actorId: n.actorId,
           actorName: n.actorName,
           workId: n.workId,
-          workAuthorId: this.ctx.ownerUid,
+          workAuthorId: n.workAuthorId ?? this.ctx.ownerUid,
           commentId: n.commentId,
           text: n.text,
+          mentionedUserIds: n.mentionIds,
           confidence: n.hasLocator ? 'high' : 'low',
           locator: n.hasLocator ? 'notify-ids' : 'notify-only',
           source: 'notify',
@@ -116,9 +117,28 @@ export class OwnerNotificationWatcher extends Watcher {
           actorId: n.actorId,
           actorName: n.actorName,
           workId: n.workId,
-          workAuthorId: this.ctx.ownerUid,
+          workAuthorId: n.workAuthorId ?? this.ctx.ownerUid,
           commentId: n.commentId,
           parentCommentId: n.parentCommentId,
+          text: n.text,
+          mentionedUserIds: n.mentionIds,
+          confidence: n.hasLocator ? 'high' : 'low',
+          locator: n.hasLocator ? 'notify-ids' : 'notify-only',
+          source: 'notify',
+        })
+      } else if (n.kind === 'work_comment') {
+        if (n.actorId && n.actorId === this.ctx.avatarUid) continue
+        out.push({
+          type: 'comment.created',
+          at: n.at,
+          actorId: n.actorId,
+          actorName: n.actorName,
+          workId: n.workId,
+          workAuthorId: n.workAuthorId ?? this.ctx.ownerUid,
+          threadId: n.commentId,
+          commentId: n.commentId,
+          text: n.text,
+          mentionedUserIds: n.mentionIds,
           confidence: n.hasLocator ? 'high' : 'low',
           locator: n.hasLocator ? 'notify-ids' : 'notify-only',
           source: 'notify',
@@ -207,8 +227,8 @@ export class OwnerCreatorWatcher extends Watcher {
       text: raw.text,
       mentionedUserIds: raw.mentionedUserIds,
       confidence: raw.commentId ? 'high' : 'low',
-      locator: raw.commentId ? 'page-query' : 'text-match',
-      source: 'dom',
+      locator: raw.locator ?? (raw.commentId ? 'page-query' : 'text-match'),
+      source: raw.source ?? 'dom',
     }
   }
 
@@ -317,6 +337,26 @@ export class AvatarNotificationWatcher extends Watcher {
   readonly id = 'AvatarNotificationWatcher'
   readonly account: AccountRole = 'avatar'
   private readonly seen = new Set<string>()
+  private readonly workAuthorCache = new Map<string, string>()
+
+  private async resolveWorkAuthor(workId?: string, given?: string): Promise<string | undefined> {
+    if (given) {
+      if (workId) this.workAuthorCache.set(workId, given)
+      return given
+    }
+    if (!workId) return undefined
+    if (this.workAuthorCache.has(workId)) return this.workAuthorCache.get(workId)
+    try {
+      const meta = await this.channel.getWork({ workId })
+      if (meta?.authorId) {
+        this.workAuthorCache.set(workId, meta.authorId)
+        return meta.authorId
+      }
+    } catch {
+      /* 查作品作者失败不阻断通知流 */
+    }
+    return undefined
+  }
 
   /** 真轮询：读自己的通知面板；没有 commentId 的通知仍然产出，但置信度是 low */
   async poll(): Promise<RawObservation[]> {
@@ -327,15 +367,18 @@ export class AvatarNotificationWatcher extends Watcher {
       if (this.seen.has(key)) continue
       this.seen.add(key)
       if (n.kind !== 'mention' && n.kind !== 'comment_reply') continue
+      const workAuthorId = await this.resolveWorkAuthor(n.workId, n.workAuthorId)
       out.push({
         type: n.kind === 'mention' ? 'avatar.mention' : 'comment.replied',
         at: n.at,
         actorId: n.actorId,
         actorName: n.actorName,
         workId: n.workId,
+        workAuthorId,
         commentId: n.commentId,
         parentCommentId: n.parentCommentId,
         text: n.text,
+        mentionedUserIds: n.mentionIds,
         // 通知里有没有可定位 ID，决定上层敢不敢公开回复
         confidence: n.hasLocator ? 'high' : 'low',
         locator: n.hasLocator ? 'notify-ids' : 'notify-only',

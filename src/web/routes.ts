@@ -274,14 +274,15 @@ export function createRoutes(deps: WebDeps): Route[] {
       method: 'GET',
       path: '/api/douyin/memory',
       handler: (req) => {
-        const scope = req.query?.scope
-        const q = req.query?.q
+        const scope = (req.query?.scope ?? '').trim()
+        const q = (req.query?.q ?? '').trim()
+        const limit = Math.min(Math.max(1, Number(req.query?.limit ?? 80) || 80), 200)
+        const scopes = memory.listScopes()
         if (q) {
-          const scopes = scope ? [scope] : ['*']
-          return ok({ items: memory.recall({ query: q, scopes, limit: 20, now: now() }) })
+          const searchScopes = scope && scope !== '*' ? [scope] : ['*']
+          return ok({ items: memory.recall({ query: q, scopes: searchScopes, limit, now: now() }), scopes })
         }
-        if (!scope) return bad('需要 scope 或 q')
-        return ok({ items: memory.list(scope, 50) })
+        return ok({ items: memory.list(scope || '*', limit), scopes })
       },
     },
     {
@@ -651,6 +652,24 @@ export function createRoutes(deps: WebDeps): Route[] {
       handler: () => ok({ items: deps.stickers ? deps.stickers.list() : [] }),
     },
     {
+      method: 'GET',
+      path: '/api/douyin/stickers/file',
+      handler: (req) => {
+        const md5 = String(req.query?.md5 ?? '').trim()
+        if (!md5 || !/^[a-f0-9]{16,64}$/i.test(md5)) return bad('需要有效 md5')
+        if (!deps.stickers) return { status: 404, body: { error: '表情包库未启用' } }
+        const hit = deps.stickers.list().find((s) => s.md5 === md5)
+        if (!hit) return { status: 404, body: { error: '表情包不存在' } }
+        const b64 = deps.stickers.readBase64(hit)
+        if (!b64) return { status: 404, body: { error: '表情包文件缺失' } }
+        return {
+          status: 200,
+          body: Buffer.from(b64, 'base64'),
+          contentType: hit.mime || 'image/png',
+        }
+      },
+    },
+    {
       method: 'PUT',
       path: '/api/douyin/stickers',
       handler: (req) => {
@@ -803,8 +822,16 @@ export function toServerRoutes(routes: Route[]) {
       const matches = routes.filter((r) => r.path === path)
       const route = matches.find((r) => r.method === req.method)
       const respond = (response: WebResponse) => {
-        res.writeHead(response.status, { 'Content-Type': response.contentType ?? 'application/json; charset=utf-8' })
-        res.end(response.contentType?.startsWith('text/html') ? String(response.body) : JSON.stringify(response.body))
+        const ct = response.contentType ?? 'application/json; charset=utf-8'
+        const headers: Record<string, string> = { 'Content-Type': ct }
+        if (Buffer.isBuffer(response.body)) {
+          headers['Cache-Control'] = 'private, max-age=3600'
+          res.writeHead(response.status, headers)
+          res.end(response.body)
+          return
+        }
+        res.writeHead(response.status, headers)
+        res.end(ct.startsWith('text/html') ? String(response.body) : JSON.stringify(response.body))
       }
       if (!route) {
         req.resume()

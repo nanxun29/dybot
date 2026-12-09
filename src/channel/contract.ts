@@ -74,14 +74,16 @@ export interface ChatMessage {
 
 /** 互动通知（来自「通知」面板，只有本账号视角能看到的事件） */
 export interface NotificationRow {
-  kind: 'mention' | 'comment_reply' | 'like' | 'follow'
+  kind: 'mention' | 'comment_reply' | 'work_comment' | 'like' | 'follow'
   at?: number
   actorId?: string
   actorName?: string
   workId?: string
+  workAuthorId?: string
   commentId?: string
   parentCommentId?: string
   text?: string
+  mentionIds?: string[]
   /** 通知里是否真的带了可定位的 ID（决定 confidence） */
   hasLocator: boolean
 }

@@ -164,11 +164,13 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
     stickers,
     signal: abort.signal,
     now: opts.now,
-    onTurnComplete: async ({ event, text, replied }) => {
+    onTurnComplete: async ({ event, replied }) => {
       if (!config.memory.enabled || !config.memory.automaticExtraction) return
       const contactUid = event.actorId
       const surface = event.type === 'dm.received' ? 'dm' : event.type.startsWith('group.') ? 'group' : 'comment'
-      const candidates = extractCandidates(text).filter(worthRemembering)
+      // 只从对方发来的原话（event.text）抽取用户事实/偏好，绝不把机器人自己的自我介绍记成用户事实
+      const incomingText = (event.text ?? '').trim()
+      const candidates = incomingText ? extractCandidates(incomingText).filter(worthRemembering) : []
       const scope = writeScope({ kind: surface, contactUid, groupId: event.groupId })
       for (const c of candidates) {
         memory.remember({

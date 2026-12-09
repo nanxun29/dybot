@@ -1188,8 +1188,14 @@ def _map_notices(res: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
             aweme = at_obj.get("aweme") or {}
             cmt = at_obj.get("comment") or {}
             work_id = str(aweme.get("aweme_id") or at_obj.get("aweme_id") or "").strip() or None
+            work_author_id = str((aweme.get("author") or {}).get("uid") or aweme.get("author_user_id") or "").strip() or None
             comment_id = str(cmt.get("cid") or at_obj.get("comment_id") or "").strip() or None
             parent_id = str(cmt.get("reply_id") or cmt.get("reply_to_reply_id") or "").strip()
+            mention_ids = [
+                str(te.get("user_id")).strip()
+                for te in (cmt.get("text_extra") or [])
+                if isinstance(te, dict) and te.get("user_id")
+            ]
             out.append(
                 {
                     "kind": "mention",
@@ -1197,9 +1203,11 @@ def _map_notices(res: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
                     "actorId": str(user.get("uid") or "").strip() or None,
                     "actorName": user.get("nickname"),
                     "workId": work_id,
+                    "workAuthorId": work_author_id,
                     "commentId": comment_id,
                     "parentCommentId": parent_id if parent_id and parent_id != "0" else None,
                     "text": str(at_obj.get("content") or cmt.get("text") or "").strip() or None,
+                    "mentionIds": mention_ids or None,
                     "hasLocator": bool(work_id and comment_id),
                 }
             )
@@ -1210,18 +1218,29 @@ def _map_notices(res: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
             user = (cmt or {}).get("user") or {}
             aweme = comment_obj.get("aweme") or {}
             work_id = str(aweme.get("aweme_id") or (cmt or {}).get("aweme_id") or "").strip() or None
+            work_author_id = str((aweme.get("author") or {}).get("uid") or aweme.get("author_user_id") or "").strip() or None
             comment_id = str((cmt or {}).get("cid") or "").strip() or None
             parent_id = str((cmt or {}).get("reply_id") or (cmt or {}).get("reply_to_reply_id") or "").strip()
+            has_parent = bool(parent_id and parent_id != "0")
+            # 一级评论（reply_id 为空或 0 且无 reply_comment）标为 work_comment，楼中楼追评标为 comment_reply
+            is_reply_to_comment = has_parent or bool(comment_obj.get("reply_comment"))
+            mention_ids = [
+                str(te.get("user_id")).strip()
+                for te in ((cmt or {}).get("text_extra") or [])
+                if isinstance(te, dict) and te.get("user_id")
+            ]
             out.append(
                 {
-                    "kind": "comment_reply",
+                    "kind": "comment_reply" if is_reply_to_comment else "work_comment",
                     "at": create_time,
                     "actorId": str(user.get("uid") or "").strip() or None,
                     "actorName": user.get("nickname"),
                     "workId": work_id,
+                    "workAuthorId": work_author_id,
                     "commentId": comment_id,
-                    "parentCommentId": parent_id if parent_id and parent_id != "0" else None,
+                    "parentCommentId": parent_id if has_parent else None,
                     "text": str((cmt or {}).get("text") or "").strip() or None,
+                    "mentionIds": mention_ids or None,
                     "hasLocator": bool(work_id and comment_id),
                 }
             )

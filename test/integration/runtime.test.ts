@@ -31,8 +31,8 @@ function withRuntime(fn: (r: ReturnType<typeof createRuntime>, dir: string) => v
   }
 }
 
-test('运行时：35 个管理接口（含 DSH 会话/表情包/发图/Spider 扫码与浏览器同步/控制台等）+ 5 个感知器，且不泄漏真实发送', withRuntime(async (r) => {
-  assert.equal(r.routes.length, 35)
+test('运行时：36 个管理接口（含 DSH 会话/表情包与原图/发图/Spider 扫码与浏览器同步/控制台等）+ 5 个感知器，且不泄漏真实发送', withRuntime(async (r) => {
+  assert.equal(r.routes.length, 36)
   assert.ok(r.routes.some((route) => route.path === '/api/douyin/spider/qr'))
   assert.ok(r.routes.some((route) => route.path === '/api/douyin/spider/sync-browser'))
   assert.ok(r.routes.some((route) => route.path === '/api/douyin/sessions'))

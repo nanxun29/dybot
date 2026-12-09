@@ -182,11 +182,22 @@ export function createMemoryStore(db: Db) {
       return ranked
     },
 
-    list(scope: string, limit = 50): MemoryItem[] {
-      const rows = db
-        .prepare('SELECT * FROM memory_items WHERE scope = ? ORDER BY created_at DESC LIMIT ?')
-        .all(scope, limit) as Array<Record<string, unknown>>
+    list(scope?: string, limit = 50): MemoryItem[] {
+      const clean = (scope ?? '').trim()
+      const rows =
+        !clean || clean === '*'
+          ? (db.prepare('SELECT * FROM memory_items ORDER BY created_at DESC LIMIT ?').all(limit) as Array<Record<string, unknown>>)
+          : (db
+              .prepare('SELECT * FROM memory_items WHERE scope = ? ORDER BY created_at DESC LIMIT ?')
+              .all(clean, limit) as Array<Record<string, unknown>>)
       return rows.map(toItem)
+    },
+
+    listScopes(): string[] {
+      const rows = db
+        .prepare('SELECT DISTINCT scope FROM memory_items ORDER BY scope ASC')
+        .all() as Array<{ scope: string }>
+      return rows.map((r) => r.scope).filter(Boolean)
     },
 
     forget(id: string): boolean {
