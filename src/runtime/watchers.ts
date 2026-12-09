@@ -665,11 +665,15 @@ export class WatcherBus {
     return undefined
   }
 
-  start(pollIntervalMs = this.opts.pollIntervalMs ?? 60_000, extra?: { chatPollIntervalMs?: number }): void {
+  start(
+    pollIntervalMs = this.opts.pollIntervalMs ?? 60_000,
+    extra?: { chatPollIntervalMs?: number; notifyPollIntervalMs?: number },
+  ): void {
     this.stop()
     const generation = this.generation
     const accountTails = new Map<AccountRole, Promise<void>>()
     const chatInterval = extra?.chatPollIntervalMs ?? pollIntervalMs
+    const notifyInterval = extra?.notifyPollIntervalMs ?? pollIntervalMs
     // 订阅被动实时推送（如 DouYin_Spider WS / ChatStoreObserver 推送的私信/群聊事件），与轮询共用同一游标和 Pipeline 去重
     const dispatchIngest = (event: ChannelEvent) => {
       if (generation !== this.generation) return
@@ -732,7 +736,12 @@ export class WatcherBus {
     }
     for (const w of this.watchers) {
       let polling = false
-      const intervalMs = (w.id === 'AvatarDMWatcher' || w.id === 'AvatarGroupWatcher') ? chatInterval : pollIntervalMs
+      const intervalMs =
+        w.id === 'AvatarDMWatcher' || w.id === 'AvatarGroupWatcher'
+          ? chatInterval
+          : w.id === 'OwnerNotificationWatcher' || w.id === 'AvatarNotificationWatcher'
+            ? notifyInterval
+            : pollIntervalMs
       const tick = () => {
         if (polling || generation !== this.generation) return
         polling = true

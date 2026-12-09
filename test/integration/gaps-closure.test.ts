@@ -4,11 +4,12 @@ import { openDb } from '../../src/store/db.ts'
 import { DEFAULT_CONFIG } from '../../src/config/schema.ts'
 import { createMockChannel } from '../../src/channel/mock-adapter.ts'
 import { Pipeline } from '../../src/runtime/pipeline.ts'
-import { OwnerCreatorWatcher } from '../../src/runtime/watchers.ts'
+import { OwnerCreatorWatcher, WatcherBus } from '../../src/runtime/watchers.ts'
 import { createComposer } from '../../src/agent/composer.ts'
 import type { AgentRunner } from '../../src/agent/dsh-agent.ts'
 import {
   appendEvent,
+  auditOf,
   beginSend,
   createDraft,
   getTask,
@@ -326,5 +327,107 @@ test('OwnerCreatorWatcher + 触发锁：放行大号在自己作品下 @ 小号�
   assert.equal(otherRes.status, 'ignored')
   assert.equal(ownerAtRes.status, 'awaiting_agent') // draft 模式下生成草稿等待审核，不直接发
   assert.equal(avatar.sent().length, 0)
+  db.close()
+})
+
+test('Pipeline min_interval 等待而非丢弃：同批两条评论间隔不足时等待剩余时间后再发送', async () => {
+  let clock = 1_700_000_000_000
+  const sleeps: number[] = []
+  const db = openDb(':memory:')
+  const cfg = structuredClone(DEFAULT_CONFIG)
+  cfg.runtime.mode = 'auto'
+  cfg.runtime.limits.minIntervalMs = 5_000
+  cfg.accounts.owner.uid = '100'
+  cfg.accounts.avatar.uid = '200'
+  cfg.features.triggers.scopes.otherWorks = true
+  cfg.features.triggers.otherWorks.ownerMentionsAvatar.enabled = true
+  cfg.features.triggers.otherWorks.ownerMentionsAvatar.mode = 'auto'
+  cfg.features.triggers.otherWorks.ownerMentionsAvatar.cooldownMs = 0
+  cfg.features.triggers.otherWorks.replyToAvatarComment.enabled = true
+  cfg.features.triggers.otherWorks.replyToAvatarComment.mode = 'auto'
+  cfg.features.triggers.otherWorks.replyToAvatarComment.cooldownMs = 0
+
+  const sendTimes: number[] = []
+  const avatar = createMockChannel({ role: 'avatar' })
+  avatar.send = async (_out, op) => {
+    sendTimes.push(clock)
+    return { status: 'confirmed', messageId: `msg-${op}`, at: clock }
+  }
+
+  const pipeline = new Pipeline({
+    db,
+    getConfig: () => cfg,
+    avatar,
+    now: () => clock,
+    sleep: async (ms) => {
+      sleeps.push(ms)
+      clock += ms
+    },
+    compose: async (ev) => ({ text: `回复:${ev.text}` }),
+  })
+
+  const r1 = await pipeline.ingest({
+    type: 'avatar.mention',
+    sourceAccount: 'avatar',
+    confidence: 'high',
+    actorId: '100',
+    workId: 'w-1',
+    workAuthorId: '999',
+    commentId: 'c-1',
+    mentionedUserIds: ['200'],
+    text: '@小号 看看这个',
+  })
+  assert.equal(r1.status, 'sent')
+
+  // 2 秒后紧接着处理同批拉回来的第二条回复评论（原逻辑会直接 blocked/min_interval 丢弃）
+  clock += 2_000
+  const r2 = await pipeline.ingest({
+    type: 'comment.replied',
+    sourceAccount: 'avatar',
+    confidence: 'high',
+    actorId: '100',
+    workId: 'w-1',
+    workAuthorId: '999',
+    commentId: 'c-2',
+    parentCommentId: 'c-bot-prev',
+    text: '理由呢',
+  })
+  assert.equal(r2.status, 'sent')
+  assert.equal(sendTimes.length, 2)
+  assert.ok(sendTimes[1]! - sendTimes[0]! >= 5_000)
+  assert.deepEqual(sleeps, [3_050])
+  const audits = auditOf(db, r2.eventId!)
+  assert.ok(audits.some((a) => a.stage === 'delivery' && a.decision === 'wait' && a.reason === 'min_interval'))
+  db.close()
+})
+
+test('WatcherBus notifyPollIntervalMs 独立于作品轮询周期：通知 watcher 按更短间隔轮询', async () => {
+  const db = openDb(':memory:')
+  const cfg = structuredClone(DEFAULT_CONFIG)
+  const owner = createMockChannel({ role: 'owner' })
+  const avatar = createMockChannel({ role: 'avatar' })
+  let avatarNoticePolls = 0
+  let ownerNoticePolls = 0
+  let ownerWorkPolls = 0
+  avatar.listNotifications = async () => { avatarNoticePolls += 1; return [] }
+  owner.listNotifications = async () => { ownerNoticePolls += 1; return [] }
+  owner.listComments = async () => { ownerWorkPolls += 1; return [] }
+
+  const pipeline = new Pipeline({ db, getConfig: () => cfg, avatar, owner })
+  const bus = new WatcherBus({
+    pipeline,
+    owner,
+    avatar,
+    ctx: { ownerUid: '100', avatarUid: '200' },
+    watchWorks: () => ['w-1'],
+  })
+  bus.start(5_000, { chatPollIntervalMs: 5_000, notifyPollIntervalMs: 25 })
+  await new Promise((r) => setTimeout(r, 95))
+  bus.stop()
+  await bus.whenIdle()
+  // 启动立即 tick 1 次 + 95ms 内按 25ms 再轮询多次，而作品评论轮询仍只有启动那 1 次
+  assert.ok(avatarNoticePolls >= 3, `expected >=3 avatar notice polls, got ${avatarNoticePolls}`)
+  assert.ok(ownerNoticePolls >= 3, `expected >=3 owner notice polls, got ${ownerNoticePolls}`)
+  assert.equal(ownerWorkPolls, 1)
   db.close()
 })

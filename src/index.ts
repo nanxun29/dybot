@@ -632,9 +632,13 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
         }
         if (!disposed && (b.owner.kind !== 'unavailable' || b.avatar.kind !== 'unavailable')) {
           const passiveHookOn = process.env.DYBO_PASSIVE_HOOK !== '0'
-          busRef.start(Math.max(30_000, config.features.creatorWatch.pollingIntervalSeconds * 1000), {
-            // 被动内存监听开启时私信/群聊由 ChatStoreObserver 毫秒级推送，60s 仅做内存兜底对账
+          const creatorPollMs = Math.max(30_000, config.features.creatorWatch.pollingIntervalSeconds * 1000)
+          const notifyPollMs = Math.min(creatorPollMs, 30_000)
+          busRef.start(creatorPollMs, {
+            // 被动内存监听开启时私信/群聊由 ChatStoreObserver/Spider WS 毫秒级推送，60s 仅做兜底对账
             chatPollIntervalMs: passiveHookOn ? 60_000 : 15_000,
+            // 通知（评论/@/回复评论）单独 30s 轻量轮询，不被作品评论扫描周期拖慢
+            notifyPollIntervalMs: notifyPollMs,
           })
         }
       })()

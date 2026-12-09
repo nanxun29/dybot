@@ -114,6 +114,7 @@ const NON_RETRYABLE_SEND_CODES = new Set([
 export class Pipeline {
   private stopped = false
   private active = new Set<Promise<unknown>>()
+  private readonly sleepResolvers = new Set<() => void>()
   private recovery?: Promise<{ requeued: number; executed: number }>
   private readonly db: Db
   private readonly deps: PipelineDeps
@@ -129,7 +130,26 @@ export class Pipeline {
 
   get busy(): boolean { return this.active.size > 0 }
 
-  stop(): void { this.stopped = true }
+  stop(): void {
+    this.stopped = true
+    for (const wake of this.sleepResolvers) wake()
+    this.sleepResolvers.clear()
+  }
+
+  private sleep(ms: number): Promise<void> {
+    if (this.stopping || ms <= 0) return Promise.resolve()
+    if (this.deps.sleep) return this.deps.sleep(ms)
+    return new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer)
+        this.sleepResolvers.delete(done)
+        resolve()
+      }
+      const timer = setTimeout(done, ms)
+      timer.unref?.()
+      this.sleepResolvers.add(done)
+    })
+  }
 
   async whenIdle(): Promise<void> {
     while (this.active.size) await Promise.allSettled([...this.active])
@@ -431,29 +451,70 @@ export class Pipeline {
     const taskRow = getTask(this.db, taskId)
     const attemptIndex = taskRow?.attempts ?? 0
     const operationId = attemptIndex > 0 ? `op:${taskId}:r${attemptIndex}` : `op:${taskId}`
-    const existing = getSend(this.db, operationId)
-    const nonFailedExists = hasNonFailedSendForTask(this.db, taskId)
-    const now = this.now()
     const targetKey = target.kind === 'comment' ? `${target.workId}:${target.commentId}` : target.kind === 'dm' ? target.conversationId : target.groupId
-    const gate = gateDelivery({
-      event: stored,
-      cfg,
-      sendAs: stored.sendAs,
-      target,
-      mode,
-      featureEnabled: isFeatureStillEnabled(cfg, stored, condition),
-      condition,
-      rule: resolveRule(cfg, condition, stored.workAuthorId),
-      now,
-      stats: {
-        sendsToday: countSendsSince(this.db, startOfDay(now)),
-        lastSendAt: lastSendAt(this.db),
-        duplicateOperation: Boolean(existing) || nonFailedExists,
-        sendsToTargetLastHour: countSendsForTargetSince(this.db, targetKey, now - 3_600_000),
-        lastSendToTargetAt: lastSendAtForTarget(this.db, targetKey),
-      },
-    })
+    const MAX_MIN_INTERVAL_WAIT_MS = 60_000
+    const MAX_MIN_INTERVAL_WAITS = 6
+    const evalGate = () => {
+      const currentCfg = this.deps.getConfig()
+      const currentNow = this.now()
+      const lastAt = lastSendAt(this.db)
+      const existing = getSend(this.db, operationId)
+      const nonFailedExists = hasNonFailedSendForTask(this.db, taskId)
+      const result = gateDelivery({
+        event: stored,
+        cfg: currentCfg,
+        sendAs: stored.sendAs,
+        target,
+        mode,
+        featureEnabled: isFeatureStillEnabled(currentCfg, stored, condition),
+        condition,
+        rule: resolveRule(currentCfg, condition, stored.workAuthorId),
+        now: currentNow,
+        stats: {
+          sendsToday: countSendsSince(this.db, startOfDay(currentNow)),
+          lastSendAt: lastAt,
+          duplicateOperation: Boolean(existing) || nonFailedExists,
+          sendsToTargetLastHour: countSendsForTargetSince(this.db, targetKey, currentNow - 3_600_000),
+          lastSendToTargetAt: lastSendAtForTarget(this.db, targetKey),
+        },
+      })
+      return { cfg: currentCfg, now: currentNow, lastAt, gate: result }
+    }
 
+    let gateState = evalGate()
+    for (let waited = 0; !gateState.gate.allow && gateState.gate.reason === 'min_interval' && waited < MAX_MIN_INTERVAL_WAITS; waited += 1) {
+      if (this.stopping) break
+      const remaining =
+        gateState.lastAt !== undefined
+          ? Math.max(0, gateState.cfg.runtime.limits.minIntervalMs - (gateState.now - gateState.lastAt))
+          : 0
+      if (remaining <= 0 || remaining > MAX_MIN_INTERVAL_WAIT_MS) break
+      this.audit({
+        stage: 'delivery',
+        eventId,
+        taskId,
+        decision: 'wait',
+        reason: 'min_interval',
+        detail: { waitMs: remaining, attempt: waited + 1 },
+        at: gateState.now,
+      })
+      await this.sleep(remaining + 50)
+      if (this.stopping) {
+        const stopAt = this.now()
+        setTaskStatus(this.db, taskId, 'blocked', 'runtime_disposed', stopAt)
+        this.audit({ stage: 'delivery', eventId, taskId, decision: 'blocked', reason: 'runtime_disposed', at: stopAt })
+        return { status: 'blocked', reason: 'runtime_disposed', eventId, taskId }
+      }
+      const next = evalGate()
+      // 固定时钟（单测未推进 now）时退出循环，避免空转
+      if (next.now <= gateState.now) {
+        gateState = next
+        break
+      }
+      gateState = next
+    }
+
+    const { now, gate } = gateState
     if (!gate.allow) {
       setTaskStatus(this.db, taskId, 'blocked', gate.reason, now)
       this.audit({ stage: 'delivery', eventId, taskId, decision: 'blocked', reason: gate.reason, at: now })
@@ -500,14 +561,6 @@ export class Pipeline {
       return { status: 'dropped', reason: 'no_sendable_items', eventId, taskId }
     }
 
-    const sleepFn =
-      this.deps.sleep ??
-      ((ms: number) =>
-        new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, ms)
-          timer.unref?.()
-        }))
-
     setTaskStatus(this.db, taskId, 'running', undefined, now)
     // 先记 pending 再发：崩溃/断网后据此判定 uncertain，避免重复发送
     beginSend(this.db, { operationId, eventId, taskId, target, at: now })
@@ -519,7 +572,7 @@ export class Pipeline {
         if (this.stopping) break
         const nextText = sendSteps[i]?.outbound.content ?? ''
         const waitMs = sendSteps[i]?.stickerMd5 ? 500 : bubbleDelayMs(nextText)
-        if (waitMs > 0) await sleepFn(waitMs)
+        if (waitMs > 0) await this.sleep(waitMs)
         if (this.stopping) break
       }
       const step = sendSteps[i]
@@ -616,7 +669,6 @@ export class Pipeline {
 
   private async sendDraftActive(draftId: string): Promise<PipelineResult> {
     if (this.stopping) return { status: 'blocked', reason: 'runtime_disposed' }
-    const cfg = this.deps.getConfig()
     const draft = getDraft(this.db, draftId)
     if (!draft) return { status: 'blocked', reason: 'draft_not_found' }
     if (draft.status !== 'approved') return { status: 'blocked', reason: `draft_status_${draft.status}` }
@@ -632,27 +684,59 @@ export class Pipeline {
     }
     if (!event) return { status: 'blocked', reason: 'event_missing' }
 
-    const now = this.now()
     const targetKey = target.kind === 'comment' ? `${target.workId}:${target.commentId}` : target.kind === 'dm' ? target.conversationId : target.groupId
     const operationId = `draft:${draftId}`
-    const existing = getSend(this.db, operationId)
+    const evalDraftGate = () => {
+      const currentCfg = this.deps.getConfig()
+      const currentNow = this.now()
+      const lastAt = lastSendAt(this.db)
+      const existing = getSend(this.db, operationId)
+      const result = gateDelivery({
+        event,
+        cfg: currentCfg,
+        sendAs: event.sendAs,
+        target,
+        mode: 'approval',
+        featureEnabled: isFeatureStillEnabled(currentCfg, event),
+        now: currentNow,
+        stats: {
+          sendsToday: countSendsSince(this.db, startOfDay(currentNow)),
+          lastSendAt: lastAt,
+          duplicateOperation: Boolean(existing && !(existing.status === 'failed' && existing.code === 'E_INPUT_NOT_EMPTY')),
+          sendsToTargetLastHour: countSendsForTargetSince(this.db, targetKey, currentNow - 3_600_000),
+          lastSendToTargetAt: lastSendAtForTarget(this.db, targetKey),
+        },
+      })
+      return { cfg: currentCfg, now: currentNow, lastAt, gate: result }
+    }
 
-    const gate = gateDelivery({
-      event,
-      cfg,
-      sendAs: event.sendAs,
-      target,
-      mode: 'approval',
-      featureEnabled: isFeatureStillEnabled(cfg, event),
-      now,
-      stats: {
-        sendsToday: countSendsSince(this.db, startOfDay(now)),
-        lastSendAt: lastSendAt(this.db),
-        duplicateOperation: Boolean(existing && !(existing.status === 'failed' && existing.code === 'E_INPUT_NOT_EMPTY')),
-        sendsToTargetLastHour: countSendsForTargetSince(this.db, targetKey, now - 3_600_000),
-        lastSendToTargetAt: lastSendAtForTarget(this.db, targetKey),
-      },
-    })
+    let draftGate = evalDraftGate()
+    for (let waited = 0; !draftGate.gate.allow && draftGate.gate.reason === 'min_interval' && waited < 6; waited += 1) {
+      if (this.stopping) break
+      const remaining =
+        draftGate.lastAt !== undefined
+          ? Math.max(0, draftGate.cfg.runtime.limits.minIntervalMs - (draftGate.now - draftGate.lastAt))
+          : 0
+      if (remaining <= 0 || remaining > 60_000) break
+      this.audit({
+        stage: 'delivery',
+        eventId: event.id,
+        decision: 'wait',
+        reason: 'draft:min_interval',
+        detail: { waitMs: remaining, attempt: waited + 1 },
+        at: draftGate.now,
+      })
+      await this.sleep(remaining + 50)
+      if (this.stopping) return { status: 'blocked', reason: 'runtime_disposed', eventId: event.id }
+      const next = evalDraftGate()
+      if (next.now <= draftGate.now) {
+        draftGate = next
+        break
+      }
+      draftGate = next
+    }
+
+    const { now, gate } = draftGate
     if (!gate.allow) {
       this.audit({ stage: 'delivery', eventId: event.id, decision: 'blocked', reason: `draft:${gate.reason}`, at: now })
       return { status: 'blocked', reason: gate.reason, eventId: event.id }
