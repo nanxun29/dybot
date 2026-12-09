@@ -297,7 +297,7 @@ export function recordSend(
 }
 
 export function countSendsSince(db: Db, since: number): number {
-  const row = db.prepare('SELECT COUNT(*) AS c FROM sends WHERE at >= ?').get(since) as { c: number }
+  const row = db.prepare("SELECT COUNT(*) AS c FROM sends WHERE at >= ? AND status != 'failed'").get(since) as { c: number }
   return Number(row.c)
 }
 
@@ -480,7 +480,7 @@ export function listQueuedTasks(db: Db, limit = 100): Array<{ id: string; event_
 /** 某个发送目标在时间窗内的发送次数（规则级频率限制用） */
 export function countSendsForTargetSince(db: Db, targetKey: string, since: number): number {
   const row = db
-    .prepare("SELECT COUNT(*) AS c FROM sends WHERE at >= ? AND target_json LIKE ?")
+    .prepare("SELECT COUNT(*) AS c FROM sends WHERE at >= ? AND status != 'failed' AND target_json LIKE ?")
     .get(since, `%${targetKey}%`) as { c: number }
   return Number(row.c)
 }

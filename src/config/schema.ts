@@ -330,7 +330,7 @@ export interface ContactOverride {
 
 /** 硬安全上限（L0）：只能下调，不能上调 */
 export const HARD_LIMITS: Limits = Object.freeze({
-  maxSendsPerDay: 40,
+  maxSendsPerDay: 500,
   minIntervalMs: 5000,
   maxConcurrentSessions: 2,
 })
@@ -347,7 +347,7 @@ export const DEFAULT_CONFIG: DouyinConfig = {
     mode: 'observe',
     emergencyStop: false,
     timezone: 'Asia/Shanghai',
-    limits: { ...HARD_LIMITS },
+    limits: { ...HARD_LIMITS, maxSendsPerDay: 100 },
   },
   channel: {
     browser: {
