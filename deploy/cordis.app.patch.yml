@@ -1,5 +1,17 @@
 # Container-local module URL: no globally installed dybot package is required.
 # Social tools and prompt are installed into each owned Agent scope by the plugin.
+# Mounts DSH built-in speechToText (DeepSeek ASR + local SenseVoice) for video/voice transcription.
 - insert:
+    - id: speech-to-text
+      name: '@deepseek-ai/dsh-experimental-speech-to-text'
+      config:
+        defaultProvider: auto
+        autoOrder: [deepseek-asr, sensevoice-local]
+    - id: speech-to-text-deepseek
+      name: '@deepseek-ai/dsh-speech-to-text-deepseek'
+    - id: speech-to-text-sensevoice
+      name: '@deepseek-ai/dsh-experimental-speech-to-text-sensevoice'
+      config:
+        dataRoot: /data/dsh/speech-to-text/sensevoice
     - id: douyin
       name: file:///app/src/index.ts
