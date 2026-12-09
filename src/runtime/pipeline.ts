@@ -115,6 +115,7 @@ export class Pipeline {
   private stopped = false
   private active = new Set<Promise<unknown>>()
   private readonly sleepResolvers = new Set<() => void>()
+  private mutualFriendsCache?: { at: number; set: Set<string> }
   private recovery?: Promise<{ requeued: number; executed: number }>
   private readonly db: Db
   private readonly deps: PipelineDeps
@@ -166,7 +167,24 @@ export class Pipeline {
 
   useChannels(next: { owner?: DouyinChannel; avatar?: DouyinChannel }): void {
     if (next.owner) this.deps.owner = next.owner
-    if (next.avatar) this.deps.avatar = next.avatar
+    if (next.avatar) {
+      this.deps.avatar = next.avatar
+      this.mutualFriendsCache = undefined
+    }
+  }
+
+  private async isMutualFriend(uid?: string): Promise<boolean> {
+    if (!uid || typeof this.deps.avatar.listMutualFriends !== 'function') return false
+    const now = this.now()
+    if (!this.mutualFriendsCache || now - this.mutualFriendsCache.at >= 5 * 60_000) {
+      try {
+        const uids = await this.deps.avatar.listMutualFriends()
+        this.mutualFriendsCache = { at: now, set: new Set(uids) }
+      } catch {
+        if (!this.mutualFriendsCache) this.mutualFriendsCache = { at: now, set: new Set() }
+      }
+    }
+    return this.mutualFriendsCache.set.has(uid)
   }
 
   /** 装配真实 Agent 后替换 composer（bootstrap 成功后调用） */
@@ -276,7 +294,15 @@ export class Pipeline {
     const cfg = this.deps.getConfig()
     const at = input.at ?? this.now()
     const actorId = input.actorId
-    const relation = input.actorRelation ?? relationOf(cfg, actorId)
+    const hintedFriend = input.actorRelation === 'friend'
+    const baseRelation =
+      input.actorRelation && input.actorRelation !== 'friend'
+        ? input.actorRelation
+        : relationOf(cfg, actorId, { isMutualFriend: hintedFriend })
+    const relation =
+      baseRelation === 'stranger' && actorId && (await this.isMutualFriend(actorId))
+        ? 'friend'
+        : baseRelation
     const isCommentLike =
       input.type === 'comment.created' ||
       input.type === 'owner.mention' ||

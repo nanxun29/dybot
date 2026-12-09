@@ -143,6 +143,10 @@ export function decideTrigger(rawEvent: ChannelEvent, rawCfg: DouyinConfig, ctx:
     return deny('triggers', cfg.runtime.mode, `${picked.scope}_out_of_scope`)
   }
 
+  if (cfg.features.triggers.allowStrangers === false && relation === 'stranger') {
+    return deny('triggers', cfg.runtime.mode, 'stranger_disabled')
+  }
+
   const condition = conditionOf(rawEvent, cfg, ctx)
   if (!condition) return deny('triggers', cfg.runtime.mode, 'no_condition')
 

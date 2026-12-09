@@ -168,6 +168,12 @@ export interface TriggersFeature {
   /** 其他作者作品下的规则矩阵 */
   otherWorks: TriggerMatrix
   scopes: { ownerWorks: boolean; otherWorks: boolean }
+  /** 是否允许非互关陌生人触发评论回复（关闭后仅响应主人、信任名单及小号互关好友） */
+  allowStrangers?: boolean
+  /** 是否自动将作品精选热评（5~6 条）注入上下文作为语境与玩梗参考 */
+  includeHotComments?: boolean
+  /** 是否允许主人/信任用户/互关好友在评论区委托私信发送当前作品图集原图或视频帧 */
+  allowFriendWorkMediaDm?: boolean
   requireVideoUnderstanding: boolean
   replyTarget: 'triggering_comment' | 'original_question' | 'thread_root' | 'owner_specified' | 'agent_choice'
   maxRepliesPerWorkPerHour: number
@@ -397,6 +403,9 @@ export const DEFAULT_CONFIG: DouyinConfig = {
       ownerWorks: defaultOwnerWorksMatrix(),
       otherWorks: defaultOtherWorksMatrix(),
       scopes: { ownerWorks: true, otherWorks: true },
+      allowStrangers: true,
+      includeHotComments: true,
+      allowFriendWorkMediaDm: true,
       requireVideoUnderstanding: false,
       replyTarget: 'original_question',
       maxRepliesPerWorkPerHour: 10,

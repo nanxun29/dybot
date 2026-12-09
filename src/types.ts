@@ -18,7 +18,7 @@ export type EventType =
   | 'channel.lost'
   | 'channel.restored'
 
-export type ActorRelation = 'owner' | 'trusted' | 'member' | 'stranger' | 'self'
+export type ActorRelation = 'owner' | 'trusted' | 'friend' | 'member' | 'stranger' | 'self'
 
 export type RunMode = 'disabled' | 'observe' | 'draft' | 'approval' | 'auto'
 

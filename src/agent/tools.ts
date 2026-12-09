@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { resolve, sep } from 'node:path'
-import type { ChannelEvent, SendTarget } from '../types.ts'
+import type { ActorRelation, ChannelEvent, SendTarget } from '../types.ts'
 import type { DouyinChannel } from '../channel/contract.ts'
 import type { DouyinConfig } from '../config/schema.ts'
 import { readableScopes, writeScope } from './memory.ts'
@@ -52,8 +52,38 @@ export interface ToolDeps {
   allowedMediaRoots?: () => string[]
   getConfig: () => DouyinConfig
   /** 只读 ActorContext：由 Pipeline 在每次回合前设置，工具据此判权限 */
-  actor: () => { surface: 'dm' | 'group' | 'comment'; contactUid?: string; groupId?: string }
+  actor: () => {
+    surface: 'dm' | 'group' | 'comment'
+    contactUid?: string
+    groupId?: string
+    actorId?: string
+    actorRelation?: ActorRelation
+    workId?: string
+  }
   now?: () => number
+}
+
+function buildDirectDmConversationId(avatarUid: string, targetUid: string): string {
+  try {
+    const a = BigInt(avatarUid)
+    const b = BigInt(targetUid)
+    return a <= b ? `0:1:${avatarUid}:${targetUid}` : `0:1:${targetUid}:${avatarUid}`
+  } catch {
+    return avatarUid <= targetUid ? `0:1:${avatarUid}:${targetUid}` : `0:1:${targetUid}:${avatarUid}`
+  }
+}
+
+async function resolveDirectDmConversationId(channel: DouyinChannel, avatarUid: string, targetUid: string): Promise<string> {
+  try {
+    const rows = await channel.listConversations({ limit: 50 })
+    const hit = rows.find(
+      (r) => !r.isGroup && (r.conversationId.endsWith(`:${targetUid}`) || r.conversationId.includes(`:${targetUid}:`)),
+    )
+    if (hit?.conversationId) return hit.conversationId
+  } catch {
+    /* 列表失败时退回规则构造 */
+  }
+  return avatarUid ? buildDirectDmConversationId(avatarUid, targetUid) : targetUid
 }
 
 export function createAgentTools(deps: ToolDeps): AgentTool[] {
@@ -132,7 +162,7 @@ export function createAgentTools(deps: ToolDeps): AgentTool[] {
     {
       name: 'douyin_watch_work',
       description:
-        '抽取作品在指定时间点的真实画面（会调用 ffmpeg）。返回每帧的时间与本地路径。若失败会明确返回 error，此时不得描述视频内容。',
+        '抽取作品在指定时间点的真实画面（视频调用 ffmpeg），或按序号获取图集作品指定原图。返回本地路径。若失败会明确返回 error，此时不得描述视频内容。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -140,7 +170,12 @@ export function createAgentTools(deps: ToolDeps): AgentTool[] {
           seconds: {
             type: 'array',
             items: { type: 'number' },
-            description: '要抽取的时间点（秒）。不传则按默认间隔抽帧。',
+            description: '视频要抽取的时间点（秒）。不传则按默认间隔抽帧。',
+          },
+          imageIndices: {
+            type: 'array',
+            items: { type: 'number' },
+            description: '图集作品要获取的 1-based 图片序号（如 [3] 表示第 3 张图）。',
           },
         },
         required: ['workId'],
@@ -153,11 +188,18 @@ export function createAgentTools(deps: ToolDeps): AgentTool[] {
           return { error: '视觉理解已关闭，不能观看作品' }
         }
         const seconds = Array.isArray(input.seconds) ? (input.seconds as number[]).map(Number).filter(Number.isFinite) : undefined
-        if (seconds && seconds.length > (c.media.maxFrames ?? 6)) {
-          return { error: `一次最多取 ${c.media.maxFrames ?? 6} 帧` }
+        const imageIndices = Array.isArray(input.imageIndices)
+          ? (input.imageIndices as number[]).map((x) => Math.trunc(Number(x))).filter((n) => Number.isFinite(n) && n >= 1)
+          : undefined
+        const maxFrames = c.media.maxFrames ?? 6
+        if (seconds && seconds.length > maxFrames) {
+          return { error: `一次最多取 ${maxFrames} 帧` }
+        }
+        if (imageIndices && imageIndices.length > maxFrames) {
+          return { error: `一次最多取 ${maxFrames} 张图` }
         }
         try {
-          const frames = await deps.channel.extractFrames({ workId, seconds })
+          const frames = await deps.channel.extractFrames({ workId, seconds, imageIndices })
           return {
             frames: frames.map((f) => ({ seconds: f.seconds, path: f.localPath })),
             note: frames.length ? '这些是实际采样到的画面，只能据此回答' : '没有取到画面',
@@ -436,12 +478,184 @@ export function createAgentTools(deps: ToolDeps): AgentTool[] {
           } satisfies AgentTool,
         ]
       : []),
+    ...(deps.actor().surface === 'comment' &&
+    Boolean(deps.actor().workId && deps.actor().actorId) &&
+    (deps.actor().actorRelation === 'owner' ||
+      deps.actor().actorRelation === 'trusted' ||
+      deps.actor().actorRelation === 'friend') &&
+    cfg().features.triggers.allowFriendWorkMediaDm !== false
+      ? [
+          {
+            name: 'douyin_send_work_media_dm',
+            description:
+              '仅限主人或互关好友在评论区委托时调用：从当前评论所在作品精准提取图集第 N 张图（imageIndices，1-based）或视频第 N 秒画面（seconds），并私信发给评论当事人本人。单次最多 3 张，严禁用于陌生人或发送其他作品。',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                imageIndices: {
+                  type: 'array',
+                  items: { type: 'number' },
+                  description: '图集第几张（从 1 开始计数，最多 3 张，例如 [3] 表示第 3 张图）',
+                },
+                seconds: {
+                  type: 'array',
+                  items: { type: 'number' },
+                  description: '视频第几秒截帧（非负秒数，最多 3 个时间点，例如 [12] 表示第 12 秒）',
+                },
+                text: {
+                  type: 'string',
+                  description: '可选：附带发给对方的简短私信说明（不超过 120 字）',
+                },
+              },
+            },
+            async handler(input: Record<string, unknown>) {
+              const c = cfg()
+              const actor = deps.actor()
+              if (c.features.triggers.allowFriendWorkMediaDm === false) {
+                return { error: '评论区跨通道私信发图已关闭' }
+              }
+              if (
+                actor.surface !== 'comment' ||
+                !actor.workId ||
+                !actor.actorId ||
+                (actor.actorRelation !== 'owner' && actor.actorRelation !== 'trusted' && actor.actorRelation !== 'friend')
+              ) {
+                return { error: '仅限主人、信任用户或互关好友在评论区触发' }
+              }
+              if (deps.channel.readOnly) return { error: 'E_OWNER_READONLY: 当前通道只读' }
+              if (!c.runtime.enabled || c.runtime.emergencyStop || c.runtime.mode !== 'auto') {
+                return { error: '当前运行模式不允许直接发私信（仅 auto 且未急停时可用）' }
+              }
+              const imageIndices = Array.isArray(input.imageIndices)
+                ? [...new Set((input.imageIndices as number[]).map((x) => Math.trunc(Number(x))).filter((n) => Number.isFinite(n) && n >= 1))].slice(0, 3)
+                : []
+              const seconds = Array.isArray(input.seconds)
+                ? [...new Set((input.seconds as number[]).map(Number).filter((n) => Number.isFinite(n) && n >= 0))].slice(0, 3)
+                : []
+              const text = typeof input.text === 'string' ? input.text.trim().slice(0, 120) : ''
+              if (!imageIndices.length && !seconds.length && !text) {
+                return { error: '请至少指定 imageIndices、seconds 或 text 之一' }
+              }
+
+              const conversationId = await resolveDirectDmConversationId(
+                deps.channel,
+                c.accounts.avatar.uid,
+                actor.actorId,
+              )
+              const dmTarget: SendTarget = { kind: 'dm', conversationId }
+              let sentCount = 0
+              let failedCount = 0
+              const errors: string[] = []
+
+              if (imageIndices.length || seconds.length) {
+                let frames: Array<{ seconds: number; localPath: string; bytes: number }>
+                try {
+                  frames = await deps.channel.extractFrames({
+                    workId: actor.workId,
+                    ...(imageIndices.length ? { imageIndices } : {}),
+                    ...(seconds.length ? { seconds } : {}),
+                  })
+                } catch (e) {
+                  return { ok: false, error: `提取当前作品素材失败：${(e as Error).message}` }
+                }
+                if (!frames.length) {
+                  return { ok: false, error: '未能从当前作品提取到对应图片或视频帧' }
+                }
+                for (let i = 0; i < Math.min(frames.length, 3); i += 1) {
+                  const frame = frames[i]!
+                  if (!existsSync(frame.localPath)) {
+                    failedCount += 1
+                    errors.push(`文件不存在:${frame.localPath}`)
+                    continue
+                  }
+                  const buf = readFileSync(frame.localPath)
+                  const mime = detectImageMime(buf)
+                  if (!mime.startsWith('image/')) {
+                    failedCount += 1
+                    errors.push('非有效图片格式')
+                    continue
+                  }
+                  if (i > 0) {
+                    await new Promise<void>((r) => {
+                      const t = setTimeout(r, 600)
+                      t.unref?.()
+                    })
+                  }
+                  const receipt = await deps.channel.send(
+                    {
+                      target: dmTarget,
+                      content: '',
+                      media: {
+                        kind: 'image',
+                        base64: buf.toString('base64'),
+                        mime,
+                        filePath: frame.localPath,
+                        gif: mime === 'image/gif',
+                      },
+                    },
+                    `tool-work-dm:${actor.workId}:${actor.actorId}:${now()}:${i}`,
+                  )
+                  if (receipt.status === 'confirmed') {
+                    sentCount += 1
+                  } else {
+                    failedCount += 1
+                    errors.push(receipt.code || receipt.status)
+                  }
+                }
+              }
+
+              if (text) {
+                if (sentCount > 0) {
+                  await new Promise<void>((r) => {
+                    const t = setTimeout(r, 500)
+                    t.unref?.()
+                  })
+                }
+                const receipt = await deps.channel.send(
+                  { target: dmTarget, content: text },
+                  `tool-work-dm-txt:${actor.workId}:${actor.actorId}:${now()}`,
+                )
+                if (receipt.status === 'confirmed') sentCount += 1
+                else {
+                  failedCount += 1
+                  errors.push(receipt.code || receipt.status)
+                }
+              }
+
+              return {
+                ok: sentCount > 0,
+                sentCount,
+                failedCount,
+                conversationId,
+                ...(errors.length ? { errors } : {}),
+              }
+            },
+          } satisfies AgentTool,
+        ]
+      : []),
   ]
 }
 
 /** 把事件映射成工具可用的 actor 上下文（决定工具能读到什么） */
-export function actorOf(event: ChannelEvent): { surface: 'dm' | 'group' | 'comment'; contactUid?: string; groupId?: string } {
-  if (event.type === 'dm.received') return { surface: 'dm', contactUid: event.actorId }
-  if (event.type.startsWith('group.')) return { surface: 'group', groupId: event.groupId, contactUid: event.actorId }
-  return { surface: 'comment' }
+export function actorOf(event: ChannelEvent): {
+  surface: 'dm' | 'group' | 'comment'
+  contactUid?: string
+  groupId?: string
+  actorId?: string
+  actorRelation?: ActorRelation
+  workId?: string
+} {
+  if (event.type === 'dm.received') {
+    return { surface: 'dm', contactUid: event.actorId, actorId: event.actorId, actorRelation: event.actorRelation }
+  }
+  if (event.type.startsWith('group.')) {
+    return {
+      surface: 'group',
+      groupId: event.groupId,
+      contactUid: event.actorId,
+      actorId: event.actorId,
+      actorRelation: event.actorRelation,
+    }
+  }
+  return { surface: 'comment', actorId: event.actorId, actorRelation: event.actorRelation, workId: event.workId }
 }

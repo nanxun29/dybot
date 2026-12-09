@@ -27,6 +27,7 @@ export interface RawObservation {
   text?: string
   mentionedUserIds?: string[]
   attachments?: InboundAttachment[]
+  isMutualFriend?: boolean
   confidence?: 'high' | 'low'
   locator?: string
   source?: ChannelEvent['source']
@@ -386,6 +387,7 @@ export class AvatarNotificationWatcher extends Watcher {
         text: n.text,
         mentionedUserIds: n.mentionIds,
         attachments: n.attachments,
+        isMutualFriend: n.isMutualFriend,
         // 通知里有没有可定位 ID，决定上层敢不敢公开回复
         confidence: n.hasLocator ? 'high' : 'low',
         locator: n.hasLocator ? 'notify-ids' : 'notify-only',
@@ -399,10 +401,15 @@ export class AvatarNotificationWatcher extends Watcher {
     const at = raw.at ?? now
     if (raw.type !== 'avatar.mention' && raw.type !== 'comment.replied') return null
     const e = baseEvent(raw.type, 'avatar', at)
+    const hintedFriend =
+      raw.isMutualFriend === true &&
+      raw.actorId !== this.ctx.ownerUid &&
+      raw.actorId !== this.ctx.avatarUid
     return {
       ...e,
       actorId: raw.actorId,
       actorName: raw.actorName,
+      ...(hintedFriend ? { actorRelation: 'friend' as const } : {}),
       workId: raw.workId,
       workAuthorId: raw.workAuthorId,
       threadId: raw.threadId,

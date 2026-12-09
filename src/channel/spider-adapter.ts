@@ -156,6 +156,8 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
   let connected = false
   let closed = false
   let imRiskUntil = 0
+  let friendsCache: { at: number; uids: string[] } | undefined
+  const FRIENDS_TTL_MS = 5 * 60_000
   let sseAbort: AbortController | undefined
   let sseReader: ReadableStreamDefaultReader<Uint8Array> | undefined
   let sseTimer: ReturnType<typeof setTimeout> | undefined
@@ -346,7 +348,7 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
       }
     },
 
-    async extractFrames({ workId, seconds, fps, maxEdge }): Promise<Frame[]> {
+    async extractFrames({ workId, seconds, imageIndices, fps, maxEdge }): Promise<Frame[]> {
       const qs = new URLSearchParams({ role: opts.role, workId })
       const detail = await requestJson<{
         work?: WorkMeta & { isImageAlbum?: boolean; imageCount?: number }
@@ -364,16 +366,34 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
 
       // 情况 A：图文 / 图集作品（无视频流，直接拉取图集原图并必要时转 JPEG）
       if (!videoRef && imageRefs.length) {
-        const limit = Math.min(seconds?.length || 4, 6)
+        const picked: Array<{ zeroIdx: number; labelNum: number }> = []
+        if (imageIndices?.length) {
+          const seen = new Set<number>()
+          for (const rawIdx of imageIndices) {
+            const idx1 = Math.trunc(Number(rawIdx))
+            if (!Number.isFinite(idx1) || idx1 < 1 || idx1 > imageRefs.length) continue
+            if (seen.has(idx1)) continue
+            seen.add(idx1)
+            picked.push({ zeroIdx: idx1 - 1, labelNum: idx1 })
+          }
+          if (!picked.length) {
+            throw new Error(`该图集共 ${imageRefs.length} 张图，请求的序号 ${imageIndices.join(',')} 超出范围`)
+          }
+        } else {
+          const limit = Math.min(seconds?.length || 4, 6)
+          for (let i = 0; i < Math.min(imageRefs.length, limit); i += 1) {
+            picked.push({ zeroIdx: i, labelNum: i + 1 })
+          }
+        }
         const out: Frame[] = []
-        for (let i = 0; i < Math.min(imageRefs.length, limit); i += 1) {
-          const url = imageRefs[i].url!
+        for (const { zeroIdx, labelNum } of picked) {
+          const url = imageRefs[zeroIdx].url!
           const fetched = await channel.fetchAttachmentBytes!({ url })
           if (!fetched.ok) continue
           const mime = fetched.mediaType || 'image/jpeg'
           if ((mime === 'image/webp' || mime === 'image/gif') && opts.frameRunner) {
-            const rawPath = join(dir, `${prefix}_raw_${i}.${mime === 'image/gif' ? 'gif' : 'webp'}`)
-            const jpgPath = join(dir, `${prefix}_img_${i + 1}.jpg`)
+            const rawPath = join(dir, `${prefix}_raw_${labelNum}.${mime === 'image/gif' ? 'gif' : 'webp'}`)
+            const jpgPath = join(dir, `${prefix}_img_${labelNum}.jpg`)
             try {
               writeFileSync(rawPath, fetched.data)
               const conv = await opts.frameRunner([
@@ -392,7 +412,7 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
                 jpgPath,
               ])
               if (conv.code === 0 && existsSync(jpgPath)) {
-                out.push({ seconds: i, localPath: jpgPath, bytes: statSync(jpgPath).size })
+                out.push({ seconds: imageIndices?.length ? labelNum : zeroIdx, localPath: jpgPath, bytes: statSync(jpgPath).size })
                 continue
               }
             } finally {
@@ -404,9 +424,9 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
             }
           }
           const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg'
-          const localPath = join(dir, `${prefix}_img_${i + 1}.${ext}`)
+          const localPath = join(dir, `${prefix}_img_${labelNum}.${ext}`)
           writeFileSync(localPath, fetched.data)
-          out.push({ seconds: i, localPath, bytes: fetched.data.length })
+          out.push({ seconds: imageIndices?.length ? labelNum : zeroIdx, localPath, bytes: fetched.data.length })
         }
         if (!out.length) throw new Error('图集作品图片下载失败')
         return out
@@ -489,6 +509,23 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
       const qs = new URLSearchParams({ role: opts.role, limit: String(limit) })
       const r = await requestJson<{ items?: NotificationRow[] }>(`/notices?${qs}`)
       return r.items ?? []
+    },
+
+    async listMutualFriends({ refresh = false } = {}): Promise<string[]> {
+      const ts = now()
+      if (!refresh && friendsCache && ts - friendsCache.at < FRIENDS_TTL_MS) {
+        return friendsCache.uids
+      }
+      try {
+        const qs = new URLSearchParams({ role: opts.role })
+        if (refresh) qs.set('refresh', '1')
+        const r = await requestJson<{ uids?: string[] }>(`/friends?${qs}`)
+        const uids = Array.isArray(r.uids) ? r.uids.map((x) => String(x).trim()).filter(Boolean) : []
+        friendsCache = { at: now(), uids }
+        return uids
+      } catch {
+        return friendsCache?.uids ?? []
+      }
     },
 
     async openConversation(): Promise<void> {

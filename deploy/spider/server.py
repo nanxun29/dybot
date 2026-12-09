@@ -1600,6 +1600,21 @@ def _fallback_attachment_text(attachments: List[Dict[str, Any]]) -> Optional[str
     return None
 
 
+def _is_mutual_friend_user(user: Any) -> bool:
+    """抖音用户对象互关判定：follow_status == 2 或 (follow_status >= 1 且 follower_status == 1)。"""
+    if not isinstance(user, dict):
+        return False
+    try:
+        fs = int(user.get("follow_status") or 0)
+    except Exception:
+        fs = 0
+    try:
+        fls = int(user.get("follower_status") or 0)
+    except Exception:
+        fls = 0
+    return fs == 2 or (fs >= 1 and fls == 1)
+
+
 def _map_comment_item(c: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     cid = str(c.get("cid") or "").strip()
     if not cid:
@@ -1624,6 +1639,9 @@ def _map_comment_item(c: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                         replied_authors.append(mapped["authorId"])
     attachments = _extract_comment_attachments(c)
     text = str(c.get("text") or "").strip() or (_fallback_attachment_text(attachments) or "")
+    digg_raw = c.get("digg_count")
+    digg_count = int(digg_raw) if isinstance(digg_raw, (int, float)) else None
+    label_text = str(c.get("label_text") or "").strip() or None
     node: Dict[str, Any] = {
         "commentId": cid,
         "authorId": str(user.get("uid") or "").strip(),
@@ -1631,6 +1649,11 @@ def _map_comment_item(c: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "text": text,
         "at": int(c["create_time"]) * 1000 if isinstance(c.get("create_time"), (int, float)) else None,
         "replyCount": c.get("reply_comment_total"),
+        "diggCount": digg_count,
+        "isPinned": bool(c.get("stick_position")),
+        "isAuthorDigged": bool(c.get("is_author_digged")),
+        "labelText": label_text,
+        "isMutualFriend": _is_mutual_friend_user(user),
         "mentionIds": mentions or None,
     }
     if attachments:
@@ -1746,6 +1769,7 @@ def _map_notices(res: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
                     "text": text,
                     "mentionIds": mention_ids or None,
                     "attachments": attachments or None,
+                    "isMutualFriend": _is_mutual_friend_user(user),
                     "hasLocator": bool(work_id and comment_id),
                 }
             )
@@ -1783,6 +1807,7 @@ def _map_notices(res: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
                     "text": text,
                     "mentionIds": mention_ids or None,
                     "attachments": attachments or None,
+                    "isMutualFriend": _is_mutual_friend_user(user),
                     "hasLocator": bool(work_id and comment_id),
                 }
             )
@@ -1897,7 +1922,7 @@ async def get_work(role: str = Query("owner"), workId: str = Query(...)):
 
         media: List[Dict[str, Any]] = []
         if is_image_album and isinstance(raw_images, list):
-            for img in raw_images[:9]:
+            for img in raw_images[:35]:
                 if not isinstance(img, dict):
                     continue
                 img_url = _pick_first_url(img.get("download_url_list") or img.get("url_list"))
@@ -1975,6 +2000,79 @@ async def list_user_works(role: str = Query("owner"), secUid: Optional[str] = Qu
         ]
         return {"ok": True, "items": items}
     except Exception as exc:
+        return JSONResponse(status_code=502, content={"code": "E_SPIDER_RISK", "error": str(exc)})
+
+
+_friends_cache: Dict[str, Tuple[float, List[str]]] = {}
+_FRIENDS_CACHE_TTL_SEC = 300.0
+
+
+@app.get("/friends")
+async def list_mutual_friends(role: str = Query("avatar"), refresh: bool = Query(False)):
+    """获取当前账号的互关好友 UID 列表（5 分钟进程内缓存，供陌生人过滤与跨通道私信权限校验使用）。"""
+    now_ts = time.time()
+    if not refresh:
+        with _state_lock:
+            cached = _friends_cache.get(role)
+            if cached and (now_ts - cached[0]) < _FRIENDS_CACHE_TTL_SEC:
+                return {"ok": True, "uids": list(cached[1]), "total": len(cached[1]), "cachedAt": int(cached[0] * 1000)}
+
+    mods = _require_modules()
+    auth = _load_or_build_auth(role)
+    api = mods["DouyinAPI"]
+    with _state_lock:
+        meta = dict(_auth_meta.get(role) or {})
+    uid = str(meta.get("uid") or "").strip()
+    sec_uid = str(meta.get("sec_uid") or "").strip()
+    if not sec_uid:
+        try:
+            sec_uid = str(await asyncio.to_thread(api.get_my_sec_uid, auth) or "").strip()
+        except Exception:
+            sec_uid = ""
+    if not uid and not sec_uid:
+        return {"ok": True, "uids": [], "total": 0, "cachedAt": int(now_ts * 1000)}
+
+    def _fetch_all() -> List[str]:
+        mutual_uids: List[str] = []
+        seen_uids: set = set()
+        max_time = "0"
+        seen_cursors: set = set()
+        # 最多翻 50 页（每页 40 条 ≈ 2000 关注上限），防止异常关注数导致长耗时或风控
+        for _ in range(50):
+            res = api.get_user_following_list(auth, uid, sec_uid, max_time=max_time, count="40")
+            if not isinstance(res, dict):
+                break
+            followings = res.get("followings") or []
+            if not isinstance(followings, list) or not followings:
+                break
+            for u in followings:
+                if not isinstance(u, dict):
+                    continue
+                f_uid = str(u.get("uid") or "").strip()
+                if not f_uid or f_uid in seen_uids:
+                    continue
+                if _is_mutual_friend_user(u):
+                    seen_uids.add(f_uid)
+                    mutual_uids.append(f_uid)
+            if int(res.get("has_more") or 0) != 1:
+                break
+            next_cursor = str(res.get("min_time") or "").strip()
+            if not next_cursor or next_cursor == "0" or next_cursor in seen_cursors:
+                break
+            seen_cursors.add(next_cursor)
+            max_time = next_cursor
+        return mutual_uids
+
+    try:
+        uids = await asyncio.to_thread(_fetch_all)
+        with _state_lock:
+            _friends_cache[role] = (time.time(), uids)
+        return {"ok": True, "uids": uids, "total": len(uids), "cachedAt": int(time.time() * 1000)}
+    except Exception as exc:
+        with _state_lock:
+            cached = _friends_cache.get(role)
+            if cached:
+                return {"ok": True, "uids": list(cached[1]), "total": len(cached[1]), "stale": True, "error": str(exc)}
         return JSONResponse(status_code=502, content={"code": "E_SPIDER_RISK", "error": str(exc)})
 
 

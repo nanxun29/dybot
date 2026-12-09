@@ -34,6 +34,11 @@ export interface CommentNode {
   repliedAuthorIds?: string[]
   mentionIds?: string[]
   attachments?: InboundAttachment[]
+  diggCount?: number
+  isPinned?: boolean
+  isAuthorDigged?: boolean
+  labelText?: string
+  isMutualFriend?: boolean
 }
 
 export interface CommentPage {
@@ -87,6 +92,7 @@ export interface NotificationRow {
   text?: string
   mentionIds?: string[]
   attachments?: InboundAttachment[]
+  isMutualFriend?: boolean
   /** 通知里是否真的带了可定位的 ID（决定 confidence） */
   hasLocator: boolean
 }
@@ -118,7 +124,9 @@ export interface DouyinChannel {
   fetchAttachmentBytes?(input: { url: string; skey?: string }): Promise<
     { ok: true; data: Buffer; mediaType: string } | { ok: false; encrypted?: boolean; reason: string }
   >
-  extractFrames(input: { workId: string; seconds?: number[]; fps?: number; maxEdge?: number }): Promise<Frame[]>
+  extractFrames(input: { workId: string; seconds?: number[]; imageIndices?: number[]; fps?: number; maxEdge?: number }): Promise<Frame[]>
+  /** 当前账号的互关好友 UID 列表（用于准确区分互关好友与陌生人） */
+  listMutualFriends?(input?: { refresh?: boolean }): Promise<string[]>
 
   /** 会话与通知（Watcher 轮询的数据源：没有这些，轮询就是空转） */
   listConversations(input?: { limit?: number }): Promise<ConversationRow[]>

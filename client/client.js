@@ -644,7 +644,7 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
             h(Row, { title: '开启私信监听' }, h(Switch, { on: Boolean(pm.enabled), onChange: (v) => set('features.privateMessage.enabled', v) })),
             h(Row, { title: '私信执行模式' },
               h(ModeSelect, { value: pm.mode, ariaLabel: '私信执行模式', onChange: (v) => set('features.privateMessage.mode', v) })),
-            h(Row, { title: '允许回复对象' },
+            h(Row, { title: '允许回复对象', desc: '小号互关好友与信任名单默认放行；关闭陌生人后将拦截所有非互关陌生人私信' },
               h('label', { className: 'dy-flex' }, h(Switch, { on: Boolean(pm.allowOwner), onChange: (v) => set('features.privateMessage.allowOwner', v) }), '主人'),
               h('label', { className: 'dy-flex' }, h(Switch, { on: Boolean(pm.allowStrangers), onChange: (v) => set('features.privateMessage.allowStrangers', v) }), '陌生人'),
             ),
@@ -717,6 +717,14 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
             title: triggerScope === 'ownerWorks' ? '启用「主账号作品」评论触发' : '启用「他人作品」评论触发',
             desc: triggerScope === 'otherWorks' ? '开启后在他人作品下按下方规则触发；主账号作品下完整支持' : '关闭后该范围下的所有评论规则均不触发',
           }, h(Switch, { on: Boolean(getPath(draftCfg, 'features.triggers.scopes.' + triggerScope)), onChange: (v) => set('features.triggers.scopes.' + triggerScope, v) })),
+          h(Row, {
+            title: '允许陌生人触发评论回复',
+            desc: '关闭后仅响应主人、信任名单及小号互关好友的评论/@/追评，拦截所有非互关陌生人',
+          }, h(Switch, { on: getPath(draftCfg, 'features.triggers.allowStrangers') !== false, onChange: (v) => set('features.triggers.allowStrangers', v) })),
+          h(Row, {
+            title: '允许互关好友评论区委托私信发图/截帧',
+            desc: '仅限主人、信任名单及小号互关好友；收件人硬锁定当事人本人且仅限当前作品图集/视频帧',
+          }, h(Switch, { on: getPath(draftCfg, 'features.triggers.allowFriendWorkMediaDm') !== false, onChange: (v) => set('features.triggers.allowFriendWorkMediaDm', v) })),
           h(Row, { title: '回复方式快捷切换', desc: '一键在“仅被 @ 才回”和“直接回复别人评论”之间切换' },
             h(
               'div',
@@ -811,6 +819,8 @@ body[data-ds-dark-theme] .dy-root{--dy-accent:#6aa6ef;--dy-accent-2:#9cc4f5;--dy
               h(Switch, { on: Boolean(getPath(draftCfg, 'features.triggers.requireVideoUnderstanding')), onChange: (v) => set('features.triggers.requireVideoUnderstanding', v) })),
             h(Row, { title: '私聊/群聊分享作品自动看画面', desc: '对方转发作品卡片或链接时自动抽帧/看图集，同样复用作品缓存' },
               h(Switch, { on: Boolean(getPath(draftCfg, 'features.group.understandSharedVideo')), onChange: (v) => set('features.group.understandSharedVideo', v) })),
+            h(Row, { title: '自动参考作品精选热评', desc: '评论回复与私信/群聊分享视频时，自动精选 4~6 条置顶/作者/高赞热评作为语境与玩梗参考（已防注入隔离并缓存 5 分钟）' },
+              h(Switch, { on: getPath(draftCfg, 'features.triggers.includeHotComments') !== false, onChange: (v) => set('features.triggers.includeHotComments', v) })),
           ),
         ),
         h(

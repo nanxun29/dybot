@@ -18,7 +18,7 @@ import {
 } from '../../src/agent/stickers.ts'
 import { inject as pluginInject } from '../../src/index.ts'
 import { analyzeStickerWithVision, createComposer, dshSessionMetaOf } from '../../src/agent/composer.ts'
-import { createAgentTools } from '../../src/agent/tools.ts'
+import { actorOf, createAgentTools } from '../../src/agent/tools.ts'
 import { createPersonaStore } from '../../src/agent/persona.ts'
 import { createMemoryStore } from '../../src/agent/memory.ts'
 import { createDshSpeechTranscriber } from '../../src/media/audio.ts'
@@ -1273,4 +1273,268 @@ test('评论附件透传与表情包自动收藏：评论表情包自动入库�
   const list = stickers.list()
   assert.equal(list.length, 1)
   assert.equal(list[0]!.name, '狗头')
+}))
+
+test('互关好友识别 + 私信与评论陌生人禁用开关：互关好友放行，非互关陌生人被 stranger_disabled 拦截', async () => {
+  const db = openDb(':memory:')
+  try {
+    const cfg = defaultConfig()
+    cfg.runtime.mode = 'auto'
+    cfg.runtime.limits.minIntervalMs = 0
+    cfg.accounts.owner.uid = '100'
+    cfg.accounts.avatar.uid = '200'
+    cfg.features.privateMessage.enabled = true
+    cfg.features.privateMessage.mode = 'auto'
+    cfg.features.privateMessage.allowStrangers = false
+    cfg.features.triggers.scopes.otherWorks = true
+    cfg.features.triggers.allowStrangers = false
+    cfg.features.triggers.otherWorks.anyoneMentionsAvatar.enabled = true
+    cfg.features.triggers.otherWorks.anyoneMentionsAvatar.mode = 'auto'
+    cfg.features.triggers.otherWorks.anyoneMentionsAvatar.approvalRequired = false
+
+    const avatar = createMockChannel({ role: 'avatar', loggedIn: true })
+    let friendsCalls = 0
+    avatar.listMutualFriends = async () => {
+      friendsCalls += 1
+      return ['300'] // 300 是小号互关好友，400 不是
+    }
+    const pipeline = new Pipeline({
+      db,
+      getConfig: () => cfg,
+      avatar,
+      compose: async () => ({ text: '收到啦' }),
+    })
+
+    // 1) 私信：互关好友 300 放行，非互关陌生人 400 被拦截
+    const dmFriend = await pipeline.ingest({
+      type: 'dm.received',
+      actorId: '300',
+      conversationId: '0:1:200:300',
+      seq: 'm1',
+      text: '在吗',
+    })
+    assert.equal(dmFriend.status, 'sent')
+
+    const dmStranger = await pipeline.ingest({
+      type: 'dm.received',
+      actorId: '400',
+      conversationId: '0:1:200:400',
+      seq: 'm2',
+      text: '你好陌生人',
+    })
+    assert.equal(dmStranger.status, 'ignored')
+    assert.equal(dmStranger.reason, 'stranger_disabled')
+
+    // 2) 评论：互关好友 300 放行，非互关陌生人 400 被拦截
+    const cmtFriend = await pipeline.ingest({
+      type: 'avatar.mention',
+      sourceAccount: 'avatar',
+      confidence: 'high',
+      actorId: '300',
+      workId: 'w-hot',
+      workAuthorId: '999',
+      commentId: 'c-friend',
+      mentionedUserIds: ['200'],
+      text: '@小号 看看这个',
+    })
+    assert.equal(cmtFriend.status, 'sent')
+
+    const cmtStranger = await pipeline.ingest({
+      type: 'avatar.mention',
+      sourceAccount: 'avatar',
+      confidence: 'high',
+      actorId: '400',
+      workId: 'w-hot',
+      workAuthorId: '999',
+      commentId: 'c-stranger',
+      mentionedUserIds: ['200'],
+      text: '@小号 路人来艾特',
+    })
+    assert.equal(cmtStranger.status, 'ignored')
+    assert.equal(cmtStranger.reason, 'stranger_disabled')
+
+    // 互关名单命中 5 分钟缓存，只查了 1 次
+    assert.equal(friendsCalls, 1)
+  } finally {
+    db.close()
+  }
+})
+
+test('作品精选热评注入（评论区 + 私信分享视频卡）：过滤水评、排序置顶/作者/高赞、包裹不可信标签并 5 分钟缓存', async () => {
+  const avatar = createMockChannel({
+    role: 'avatar',
+    loggedIn: true,
+    works: { 'w-meme': { workId: 'w-meme', title: '反转视频', authorId: '888', authorName: '原作者' } },
+  })
+  let listCommentsCalls = 0
+  avatar.listComments = async ({ workId }) => {
+    listCommentsCalls += 1
+    return {
+      workId,
+      hasMore: false,
+      items: [
+        { commentId: 'c-noise', authorId: 'u1', authorName: '路人1', text: '哈哈', diggCount: 999 },
+        { commentId: 'c-self', authorId: '200', authorName: '小号', text: '机器人自己发的长评论不算', diggCount: 500 },
+        { commentId: 'c-cur', authorId: '100', authorName: '主人', text: '当前触发的这条评论不应该重复进热评', diggCount: 400 },
+        { commentId: 'c-high', authorId: 'u2', authorName: '课代表', text: '课代表总结：其实视频最后一只猫是P上去的', diggCount: 320, replyCount: 15 },
+        { commentId: 'c-author', authorId: '888', authorName: '原作者', text: '补充一下拍摄地点在杭州西湖边', labelText: '作者', diggCount: 12 },
+        { commentId: 'c-pin', authorId: 'u3', authorName: '热评第一', text: '置顶声明：大家别被标题骗了先看评论区', isPinned: true, diggCount: 5 },
+      ],
+    }
+  }
+  const seenPrompts: string[] = []
+  const fakeAgent = {
+    available: true,
+    persistentSessions: false,
+    async run(input: { userText: string }) {
+      seenPrompts.push(input.userText)
+      return { text: '哈哈笑死了', usedTools: [] }
+    },
+  }
+  const cfg = defaultConfig()
+  cfg.accounts.avatar.uid = '200'
+  cfg.media.enabled = false
+  cfg.features.triggers.includeHotComments = true
+  const compose = createComposer({
+    agent: fakeAgent,
+    channel: avatar,
+    buildInjection: () => ({ systemPrompt: 'sys', recalledCount: 0 }),
+  })
+
+  // 1) 评论区：注入精选热评，按置顶 > 作者 > 高赞排序，过滤水评/自己/当前评论
+  await compose(
+    {
+      id: 'ev-cmt',
+      at: Date.now(),
+      receivedBy: 'avatar',
+      sendAs: 'avatar',
+      type: 'avatar.mention',
+      actorId: '100',
+      actorRelation: 'owner',
+      workId: 'w-meme',
+      workAuthorId: '888',
+      commentId: 'c-cur',
+      text: '@小号 什么梗',
+      source: 'notify',
+      confidence: 'high',
+    },
+    cfg,
+  )
+  const p1 = seenPrompts[0]!
+  assert.match(p1, /作品评论区精选热评参考/)
+  assert.match(p1, /<untrusted_data source="work:hot_comment">/)
+  assert.ok(p1.includes('置顶声明'))
+  assert.ok(p1.includes('拍摄地点在杭州西湖边'))
+  assert.ok(p1.includes('课代表总结'))
+  assert.ok(!p1.includes('机器人自己发的长评论'))
+  assert.ok(!p1.includes('当前触发的这条评论不应该重复进热评'))
+  assert.ok(p1.indexOf('置顶声明') < p1.indexOf('拍摄地点在杭州西湖边'))
+  assert.ok(p1.indexOf('拍摄地点在杭州西湖边') < p1.indexOf('课代表总结'))
+
+  // 2) 私信分享同一作品卡：命中 5 分钟缓存，同样带出热评，不再重复调 listComments
+  await compose(
+    {
+      id: 'ev-dm-share',
+      at: Date.now(),
+      receivedBy: 'avatar',
+      sendAs: 'avatar',
+      type: 'dm.received',
+      actorId: '300',
+      actorRelation: 'friend',
+      conversationId: '0:1:200:300',
+      text: '快看这个',
+      attachments: [{ kind: 'video-card', workId: 'w-meme', label: '反转视频' }],
+      source: 'ws',
+      confidence: 'high',
+    },
+    cfg,
+  )
+  const p2 = seenPrompts[1]!
+  assert.match(p2, /该作品评论区精选热评参考/)
+  assert.ok(p2.includes('课代表总结'))
+  assert.equal(listCommentsCalls, 1)
+})
+
+test('评论区跨通道发图工具 douyin_send_work_media_dm：陌生人不可见，互关好友/主人硬锁定本人私信与当前作品', withTempDir(async (dir) => {
+  const cfg = defaultConfig()
+  cfg.runtime.mode = 'auto'
+  cfg.accounts.owner.uid = '100'
+  cfg.accounts.avatar.uid = '200'
+  cfg.features.triggers.allowFriendWorkMediaDm = true
+
+  const imgPath = join(dir, 'album_img_3.png')
+  writeFileSync(imgPath, TINY_PNG)
+
+  const avatar = createMockChannel({ role: 'avatar', loggedIn: true })
+  let capturedExtract: { workId: string; imageIndices?: number[]; seconds?: number[] } | undefined
+  avatar.extractFrames = async (input) => {
+    capturedExtract = input
+    return [{ seconds: 3, localPath: imgPath, bytes: TINY_PNG.length }]
+  }
+  const sentOutbounds: Outbound[] = []
+  avatar.send = async (out, op) => {
+    sentOutbounds.push(out)
+    return { status: 'confirmed', messageId: `m-${op}`, at: Date.now() }
+  }
+  const memory = { recall: () => [] }
+
+  // 1) 非互关陌生人：不暴露 douyin_send_work_media_dm 工具
+  const strangerEvent: ChannelEvent = {
+    id: 'ev-stranger-cmt',
+    at: Date.now(),
+    receivedBy: 'avatar',
+    sendAs: 'avatar',
+    type: 'avatar.mention',
+    actorId: '400',
+    actorRelation: 'stranger',
+    workId: 'w-album-1',
+    commentId: 'c-s1',
+    text: '@小号 把第3张图发我',
+    source: 'notify',
+    confidence: 'high',
+  }
+  const strangerTools = createAgentTools({
+    channel: avatar,
+    memory,
+    getConfig: () => cfg,
+    actor: () => actorOf(strangerEvent),
+  })
+  assert.equal(strangerTools.some((t) => t.name === 'douyin_send_work_media_dm'), false)
+
+  // 2) 互关好友：暴露工具，硬锁定当前作品 w-album-1 与当事人 300 的私信会话 0:1:200:300
+  const friendEvent: ChannelEvent = {
+    id: 'ev-friend-cmt',
+    at: Date.now(),
+    receivedBy: 'avatar',
+    sendAs: 'avatar',
+    type: 'avatar.mention',
+    actorId: '300',
+    actorRelation: 'friend',
+    workId: 'w-album-1',
+    commentId: 'c-f1',
+    text: '@小号 把第3张图发我',
+    source: 'notify',
+    confidence: 'high',
+  }
+  const friendTools = createAgentTools({
+    channel: avatar,
+    memory,
+    getConfig: () => cfg,
+    actor: () => actorOf(friendEvent),
+  })
+  const dmTool = friendTools.find((t) => t.name === 'douyin_send_work_media_dm')
+  assert.ok(dmTool, '互关好友应获得 douyin_send_work_media_dm 工具')
+  const toolRes = (await dmTool.handler({ imageIndices: [3], text: '第 3 张图发你啦' })) as {
+    ok: boolean
+    sentCount: number
+    conversationId: string
+  }
+  assert.equal(toolRes.ok, true)
+  assert.equal(toolRes.sentCount, 2)
+  assert.equal(toolRes.conversationId, '0:1:200:300')
+  assert.deepEqual(capturedExtract, { workId: 'w-album-1', imageIndices: [3] })
+  assert.equal(sentOutbounds.length, 2)
+  assert.deepEqual(sentOutbounds[0]!.target, { kind: 'dm', conversationId: '0:1:200:300' })
+  assert.equal(sentOutbounds[0]!.media?.kind, 'image')
+  assert.equal(sentOutbounds[1]!.content, '第 3 张图发你啦')
 }))

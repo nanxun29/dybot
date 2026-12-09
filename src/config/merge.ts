@@ -94,13 +94,18 @@ export function lookupWorkOverride(cfg: DouyinConfig, workId?: string): WorkOver
   return cfg.works.find((w) => w.id === workId)
 }
 
-/** 联系人关系：只认稳定 UID，绝不看昵称 */
-export function relationOf(cfg: DouyinConfig, uid?: string): 'owner' | 'trusted' | 'member' | 'stranger' | 'self' {
+/** 联系人关系：只认稳定 UID，绝不看昵称（优先级：self > owner > trusted > friend > stranger） */
+export function relationOf(
+  cfg: DouyinConfig,
+  uid?: string,
+  opts?: { isMutualFriend?: boolean },
+): 'owner' | 'trusted' | 'friend' | 'member' | 'stranger' | 'self' {
   if (!uid) return 'stranger'
   if (uid === cfg.accounts.avatar.uid) return 'self'
   if (uid === cfg.accounts.owner.uid) return 'owner'
   if (cfg.accounts.trustedUsers.some((u) => u.uid === uid)) return 'trusted'
   if (cfg.contacts.some((c) => c.uid === uid && c.relation === 'trusted')) return 'trusted'
+  if (opts?.isMutualFriend) return 'friend'
   return 'stranger'
 }
 
