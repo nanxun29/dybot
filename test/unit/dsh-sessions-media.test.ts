@@ -1538,3 +1538,115 @@ test('评论区跨通道发图工具 douyin_send_work_media_dm：陌生人不可
   assert.equal(sentOutbounds[0]!.media?.kind, 'image')
   assert.equal(sentOutbounds[1]!.content, '第 3 张图发你啦')
 }))
+
+test('按需用户工具 douyin_get_user_profile / douyin_list_user_works / douyin_list_owner_likes：严格隔离主人喜欢列表', async () => {
+  const cfg = defaultConfig()
+  cfg.accounts.owner.uid = '100'
+  cfg.accounts.avatar.uid = '200'
+
+  const avatar = createMockChannel({ role: 'avatar', loggedIn: true })
+  const owner = createMockChannel({ role: 'owner', loggedIn: true })
+  let profileQuery: Record<string, unknown> | undefined
+  avatar.getUserProfile = async (input) => {
+    profileQuery = input as Record<string, unknown>
+    return {
+      uid: '555',
+      secUid: 'MS4wLjAB_TEST_555',
+      nickname: '科技博主',
+      signature: '分享数码与摄影',
+      followerCount: 12000,
+      awemeCount: 42,
+      showFavoriteList: false,
+    }
+  }
+  let worksQuery: Record<string, unknown> | undefined
+  avatar.listUserWorks = async (input) => {
+    worksQuery = input as Record<string, unknown>
+    return Array.from({ length: 20 }, (_, i) => ({
+      workId: `w-${i + 1}`,
+      title: `作品 ${i + 1}`,
+      authorName: '科技博主',
+      diggCount: 100 + i,
+      isImageAlbum: i % 2 === 0,
+    }))
+  }
+  let likesQuery: Record<string, unknown> | undefined
+  owner.listSelfLikes = async (input) => {
+    likesQuery = input as Record<string, unknown>
+    return {
+      items: [{ workId: 'w-like-1', title: '雪夜也能出神图', authorName: '摄影师', diggCount: 999 }],
+      hasMore: true,
+      nextCursor: '1700000000',
+      scanned: 20,
+    }
+  }
+  const memory = { recall: () => [] }
+
+  // 1) 非主人（互关好友私信 / 群聊 / 主人评论区）一律不暴露 douyin_list_owner_likes
+  for (const ev of [
+    {
+      id: 'e1', at: Date.now(), receivedBy: 'avatar', sendAs: 'avatar', type: 'dm.received',
+      actorId: '300', actorRelation: 'friend', conversationId: '0:1:200:300', text: 'hi', source: 'ws', confidence: 'high',
+    },
+    {
+      id: 'e2', at: Date.now(), receivedBy: 'avatar', sendAs: 'avatar', type: 'group.mention',
+      actorId: '100', actorRelation: 'owner', groupId: 'g1', text: '@小号', source: 'ws', confidence: 'high',
+    },
+    {
+      id: 'e3', at: Date.now(), receivedBy: 'avatar', sendAs: 'avatar', type: 'avatar.mention',
+      actorId: '100', actorRelation: 'owner', workId: 'w1', commentId: 'c1', text: '@小号', source: 'notify', confidence: 'high',
+    },
+  ] as ChannelEvent[]) {
+    const tools = createAgentTools({
+      channel: avatar,
+      ownerChannel: owner,
+      memory,
+      getConfig: () => cfg,
+      actor: () => actorOf(ev),
+    })
+    assert.equal(tools.some((t) => t.name === 'douyin_list_owner_likes'), false, `should hide owner likes on ${ev.type}/${ev.actorRelation}`)
+    assert.equal(tools.some((t) => t.name === 'douyin_get_user_profile'), true)
+    assert.equal(tools.some((t) => t.name === 'douyin_list_user_works'), true)
+  }
+
+  // 2) 主人 1v1 私信：暴露全部三个工具，校验参数上限与透传
+  const ownerDm: ChannelEvent = {
+    id: 'e-owner-dm',
+    at: Date.now(),
+    receivedBy: 'avatar',
+    sendAs: 'avatar',
+    type: 'dm.received',
+    actorId: '100',
+    actorRelation: 'owner',
+    conversationId: '0:1:100:200',
+    text: '找一下我赞过的雪夜人像',
+    source: 'ws',
+    confidence: 'high',
+  }
+  const ownerTools = createAgentTools({
+    channel: avatar,
+    ownerChannel: owner,
+    memory,
+    getConfig: () => cfg,
+    actor: () => actorOf(ownerDm),
+  })
+  const profTool = ownerTools.find((t) => t.name === 'douyin_get_user_profile')!
+  const worksTool = ownerTools.find((t) => t.name === 'douyin_list_user_works')!
+  const likesTool = ownerTools.find((t) => t.name === 'douyin_list_owner_likes')!
+  assert.ok(likesTool)
+
+  const profRes = (await profTool.handler({ query: '科技博主' })) as { profile: { nickname: string } }
+  assert.equal(profRes.profile.nickname, '科技博主')
+  assert.deepEqual(profileQuery, { secUid: undefined, userUrl: undefined, query: '科技博主' })
+
+  const worksRes = (await worksTool.handler({ secUid: 'MS4wLjAB_TEST_555', limit: 99 })) as { items: unknown[] }
+  assert.equal(worksRes.items.length, 15) // 上限收敛为 15
+  assert.equal(worksQuery?.limit, 15)
+
+  const likesRes = (await likesTool.handler({ keyword: '雪夜', limit: 50 })) as { items: Array<{ workId: string }>; hasMore: boolean }
+  assert.equal(likesRes.items.length, 1)
+  assert.equal(likesRes.items[0]!.workId, 'w-like-1')
+  assert.equal(likesRes.hasMore, true)
+  assert.equal(likesQuery?.keyword, '雪夜')
+  assert.equal(likesQuery?.limit, 20) // 上限收敛为 20
+})

@@ -16,10 +16,36 @@ export interface WorkMeta {
   title?: string
   authorId?: string
   authorName?: string
+  authorSecUid?: string
   durationSeconds?: number
   desc?: string
   isImages?: boolean
   isImageAlbum?: boolean
+  diggCount?: number
+  commentCount?: number
+  createTime?: number
+}
+
+export interface UserProfile {
+  uid: string
+  secUid: string
+  nickname?: string
+  uniqueId?: string
+  signature?: string
+  ipLocation?: string
+  followerCount?: number
+  followingCount?: number
+  totalFavorited?: number
+  awemeCount?: number
+  favoritingCount?: number
+  showFavoriteList?: boolean
+  candidates?: Array<{
+    uid: string
+    secUid: string
+    nickname?: string
+    uniqueId?: string
+    followerCount?: number
+  }>
 }
 
 export interface CommentNode {
@@ -119,7 +145,14 @@ export interface DouyinChannel {
   listComments(input: { workId: string; cursor?: string; limit?: number }): Promise<CommentPage>
   readThread(input: { workId: string; commentId: string }): Promise<CommentNode[]>
   getWork(input: { workId: string }): Promise<WorkMeta>
-  listUserWorks?(input?: { uid?: string; secUid?: string; limit?: number }): Promise<WorkMeta[]>
+  getUserProfile?(input: { secUid?: string; userUrl?: string; query?: string }): Promise<UserProfile>
+  listUserWorks?(input?: { uid?: string; secUid?: string; userUrl?: string; query?: string; cursor?: string; limit?: number }): Promise<WorkMeta[]>
+  listSelfLikes?(input?: { limit?: number; cursor?: string; keyword?: string }): Promise<{
+    items: WorkMeta[]
+    hasMore: boolean
+    nextCursor?: string
+    scanned?: number
+  }>
   fetchMedia(input: { workId: string }): Promise<MediaRef[]>
   fetchAttachmentBytes?(input: { url: string; skey?: string }): Promise<
     { ok: true; data: Buffer; mediaType: string } | { ok: false; encrypted?: boolean; reason: string }

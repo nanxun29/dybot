@@ -1960,6 +1960,7 @@ async def get_work(role: str = Query("owner"), workId: str = Query(...)):
                 "desc": detail.get("desc"),
                 "authorId": str(author.get("uid") or ""),
                 "authorName": author.get("nickname"),
+                "authorSecUid": str(author.get("sec_uid") or "") or None,
                 "durationSeconds": round(dur_ms / 1000) if dur_ms > 0 else None,
                 "isImageAlbum": is_image_album,
                 "imageCount": len(raw_images) if isinstance(raw_images, list) else 0,
@@ -1970,35 +1971,270 @@ async def get_work(role: str = Query("owner"), workId: str = Query(...)):
         return JSONResponse(status_code=502, content={"code": "E_SPIDER_RISK", "error": str(exc)})
 
 
-@app.get("/works")
-async def list_user_works(role: str = Query("owner"), secUid: Optional[str] = Query(None), limit: int = Query(20)):
+def _extract_sec_uid_from_url(raw_url: str) -> str:
+    s = (raw_url or "").strip()
+    if not s:
+        return ""
+    m = re.search(r"douyin\.com/user/([A-Za-z0-9_-]{10,})", s)
+    if m:
+        return m.group(1)
+    m_url = re.search(r"https?://[^\s]+", s)
+    if not m_url:
+        return ""
+    url = m_url.group(0)
+    host = (urlparse(url).hostname or "").lower()
+    if host not in ("v.douyin.com", "www.douyin.com", "m.douyin.com", "www.iesdouyin.com", "iesdouyin.com"):
+        return ""
+    try:
+        import requests as _req  # type: ignore
+        resp = _req.get(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36"},
+            allow_redirects=True,
+            timeout=8,
+        )
+        m2 = re.search(r"/user/([A-Za-z0-9_-]{10,})", str(resp.url or ""))
+        if m2:
+            return m2.group(1)
+    except Exception:
+        pass
+    return ""
+
+
+def _map_work_summary(w: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    wid = str(w.get("aweme_id") or "").strip()
+    if not wid:
+        return None
+    author = w.get("author") or {}
+    stats = w.get("statistics") or {}
+    raw_images = w.get("images") or []
+    is_album = bool(raw_images) or w.get("aweme_type") == 68
+    create_raw = w.get("create_time")
+    return {
+        "workId": wid,
+        "title": str(w.get("desc") or "").strip()[:160] or None,
+        "authorId": str(author.get("uid") or "").strip() or None,
+        "authorName": author.get("nickname"),
+        "authorSecUid": str(author.get("sec_uid") or "").strip() or None,
+        "isImageAlbum": is_album,
+        "diggCount": int(stats["digg_count"]) if isinstance(stats.get("digg_count"), (int, float)) else None,
+        "commentCount": int(stats["comment_count"]) if isinstance(stats.get("comment_count"), (int, float)) else None,
+        "createTime": int(create_raw) * 1000 if isinstance(create_raw, (int, float)) else None,
+    }
+
+
+def _resolve_target_sec_uid(
+    auth: Any,
+    api: Any,
+    sec_uid: Optional[str],
+    user_url: Optional[str],
+    query: Optional[str],
+) -> Tuple[str, List[Dict[str, Any]]]:
+    candidates: List[Dict[str, Any]] = []
+    direct = (sec_uid or "").strip()
+    if direct and "://" not in direct:
+        return direct, candidates
+    from_url = _extract_sec_uid_from_url(user_url or direct)
+    if from_url:
+        return from_url, candidates
+    q = (query or "").strip()
+    if not q:
+        return "", candidates
+    # 若 query 里夹带链接先尝试提取
+    from_q_url = _extract_sec_uid_from_url(q)
+    if from_q_url:
+        return from_q_url, candidates
+    res = api.search_user(auth, q, count="5")
+    raw_list = (res or {}).get("user_list") or []
+    for row in raw_list:
+        if not isinstance(row, dict):
+            continue
+        ui = row.get("user_info") or {}
+        s_uid = str(ui.get("sec_uid") or "").strip()
+        if not s_uid:
+            continue
+        candidates.append(
+            {
+                "uid": str(ui.get("uid") or "").strip(),
+                "secUid": s_uid,
+                "nickname": ui.get("nickname"),
+                "uniqueId": str(ui.get("unique_id") or ui.get("short_id") or "").strip() or None,
+                "followerCount": int(ui["follower_count"]) if isinstance(ui.get("follower_count"), (int, float)) else None,
+            }
+        )
+        if len(candidates) >= 3:
+            break
+    return (candidates[0]["secUid"] if candidates else ""), candidates
+
+
+@app.get("/user")
+async def get_user_profile(
+    role: str = Query("avatar"),
+    secUid: Optional[str] = Query(None),
+    userUrl: Optional[str] = Query(None),
+    query: Optional[str] = Query(None),
+):
+    """只读查询指定抖音用户的主页公开资料（支持 secUid / 主页链接 / 昵称或抖音号搜索）。"""
     mods = _require_modules()
     auth = _load_or_build_auth(role)
     api = mods["DouyinAPI"]
-    target_sec = (secUid or "").strip()
-    if not target_sec:
-        with _state_lock:
-            target_sec = str((_auth_meta.get(role) or {}).get("sec_uid") or "")
-        if not target_sec:
-            try:
-                target_sec = str(await asyncio.to_thread(api.get_my_sec_uid, auth) or "")
-            except Exception:
-                target_sec = ""
-    if not target_sec:
-        return {"ok": True, "items": []}
     try:
-        res = await asyncio.to_thread(api.get_user_work_info, auth, f"https://www.douyin.com/user/{target_sec}", "0")
+        target_sec, candidates = await asyncio.to_thread(_resolve_target_sec_uid, auth, api, secUid, userUrl, query)
+        if not target_sec:
+            return JSONResponse(status_code=404, content={"ok": False, "code": "E_NOT_FOUND", "error": "未找到匹配的抖音用户"})
+
+        # Douyin profile/other 不允许账号自查自己（会返回空响应）；命中自身 sec_uid 时自动切另一角色凭证查询
+        query_auth = auth
+        with _state_lock:
+            self_sec = str((_auth_meta.get(role) or {}).get("sec_uid") or "").strip()
+        if self_sec and target_sec == self_sec:
+            other_role = "owner" if role == "avatar" else "avatar"
+            try:
+                query_auth = _load_or_build_auth(other_role)
+            except Exception:
+                query_auth = auth
+
+        res = await asyncio.to_thread(api.get_user_info, query_auth, f"https://www.douyin.com/user/{target_sec}")
+        u = (res or {}).get("user") or {}
+        if not u:
+            return JSONResponse(status_code=404, content={"ok": False, "code": "E_NOT_FOUND", "error": "未获取到用户主页信息"})
+        profile = {
+            "uid": str(u.get("uid") or "").strip(),
+            "secUid": str(u.get("sec_uid") or target_sec).strip(),
+            "nickname": u.get("nickname"),
+            "uniqueId": str(u.get("unique_id") or u.get("short_id") or "").strip() or None,
+            "signature": str(u.get("signature") or "").strip()[:200] or None,
+            "ipLocation": str(u.get("ip_location") or "").strip() or None,
+            "followerCount": int(u["follower_count"]) if isinstance(u.get("follower_count"), (int, float)) else None,
+            "followingCount": int(u["following_count"]) if isinstance(u.get("following_count"), (int, float)) else None,
+            "totalFavorited": int(u["total_favorited"]) if isinstance(u.get("total_favorited"), (int, float)) else None,
+            "awemeCount": int(u["aweme_count"]) if isinstance(u.get("aweme_count"), (int, float)) else None,
+            "favoritingCount": int(u["favoriting_count"]) if isinstance(u.get("favoriting_count"), (int, float)) else None,
+            "showFavoriteList": bool(u.get("show_favorite_list")),
+        }
+        if candidates:
+            profile["candidates"] = candidates
+        return {"ok": True, "profile": profile}
+    except Exception as exc:
+        return JSONResponse(status_code=502, content={"code": "E_SPIDER_RISK", "error": str(exc)})
+
+
+@app.get("/works")
+async def list_user_works(
+    role: str = Query("owner"),
+    secUid: Optional[str] = Query(None),
+    userUrl: Optional[str] = Query(None),
+    query: Optional[str] = Query(None),
+    cursor: str = Query("0"),
+    limit: int = Query(20),
+):
+    mods = _require_modules()
+    auth = _load_or_build_auth(role)
+    api = mods["DouyinAPI"]
+    try:
+        target_sec = ""
+        if secUid or userUrl or query:
+            target_sec, _ = await asyncio.to_thread(_resolve_target_sec_uid, auth, api, secUid, userUrl, query)
+        else:
+            with _state_lock:
+                target_sec = str((_auth_meta.get(role) or {}).get("sec_uid") or "")
+            if not target_sec:
+                try:
+                    target_sec = str(await asyncio.to_thread(api.get_my_sec_uid, auth) or "")
+                except Exception:
+                    target_sec = ""
+        if not target_sec:
+            return {"ok": True, "items": [], "hasMore": False}
+        res = await asyncio.to_thread(
+            api.get_user_work_info, auth, f"https://www.douyin.com/user/{target_sec}", str(cursor or "0")
+        )
         raw_list = (res or {}).get("aweme_list") or []
-        items = [
-            {
-                "workId": str(w.get("aweme_id") or ""),
-                "title": w.get("desc"),
-                "authorId": str((w.get("author") or {}).get("uid") or ""),
-            }
-            for w in raw_list[: max(1, min(50, limit))]
-            if isinstance(w, dict) and w.get("aweme_id")
-        ]
-        return {"ok": True, "items": items}
+        items = []
+        for w in raw_list:
+            if not isinstance(w, dict):
+                continue
+            mapped = _map_work_summary(w)
+            if mapped:
+                items.append(mapped)
+            if len(items) >= max(1, min(50, limit)):
+                break
+        return {
+            "ok": True,
+            "items": items,
+            "hasMore": bool((res or {}).get("has_more")),
+            "nextCursor": str((res or {}).get("max_cursor") or "") or None,
+        }
+    except Exception as exc:
+        return JSONResponse(status_code=502, content={"code": "E_SPIDER_RISK", "error": str(exc)})
+
+
+@app.get("/likes")
+async def list_self_likes(
+    role: str = Query("owner"),
+    limit: int = Query(18),
+    cursor: str = Query("0"),
+    keyword: Optional[str] = Query(None),
+):
+    """只读查询当前登录账号自己的「喜欢」列表（支持 keyword 在最近 3 页内检索，供主人私信助手使用）。"""
+    mods = _require_modules()
+    auth = _load_or_build_auth(role)
+    api = mods["DouyinAPI"]
+    with _state_lock:
+        self_sec = str((_auth_meta.get(role) or {}).get("sec_uid") or "").strip()
+    if not self_sec:
+        try:
+            self_sec = str(await asyncio.to_thread(api.get_my_sec_uid, auth) or "").strip()
+        except Exception:
+            self_sec = ""
+    if not self_sec:
+        return JSONResponse(status_code=400, content={"ok": False, "code": "E_NOT_LOGGED_IN", "error": f"{role} 未登录或缺少 sec_uid"})
+
+    cap = max(1, min(30, limit))
+    kw = (keyword or "").strip().lower()
+    max_pages = 3 if kw else 1
+
+    def _fetch_likes() -> Dict[str, Any]:
+        cur = str(cursor or "0")
+        matched: List[Dict[str, Any]] = []
+        scanned = 0
+        has_more = False
+        next_cursor = None
+        seen_ids: set = set()
+        for _ in range(max_pages):
+            res = api.get_user_favorite(auth, self_sec, cur, "20")
+            raw_list = (res or {}).get("aweme_list") or []
+            has_more = bool((res or {}).get("has_more"))
+            next_cursor = str((res or {}).get("max_cursor") or "").strip() or None
+            if not isinstance(raw_list, list) or not raw_list:
+                break
+            for w in raw_list:
+                if not isinstance(w, dict):
+                    continue
+                mapped = _map_work_summary(w)
+                if not mapped or mapped["workId"] in seen_ids:
+                    continue
+                seen_ids.add(mapped["workId"])
+                scanned += 1
+                if kw:
+                    hay = f"{mapped.get('title') or ''} {mapped.get('authorName') or ''}".lower()
+                    if kw not in hay:
+                        continue
+                matched.append(mapped)
+                if len(matched) >= cap:
+                    break
+            if len(matched) >= cap or not has_more or not next_cursor or next_cursor == cur:
+                break
+            cur = next_cursor
+        return {
+            "ok": True,
+            "items": matched,
+            "hasMore": has_more,
+            "nextCursor": next_cursor,
+            "scanned": scanned,
+        }
+
+    try:
+        return await asyncio.to_thread(_fetch_likes)
     except Exception as exc:
         return JSONResponse(status_code=502, content={"code": "E_SPIDER_RISK", "error": str(exc)})
 

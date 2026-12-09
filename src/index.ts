@@ -435,8 +435,23 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
     listComments: (i: Parameters<DouyinChannel['listComments']>[0]) => avatarRef.listComments(i),
     readThread: (i: Parameters<DouyinChannel['readThread']>[0]) => avatarRef.readThread(i),
     getWork: (i: Parameters<DouyinChannel['getWork']>[0]) => avatarRef.getWork(i),
+    get getUserProfile() {
+      return avatarRef.getUserProfile
+        ? (i: Parameters<NonNullable<DouyinChannel['getUserProfile']>>[0]) => avatarRef.getUserProfile!(i)
+        : undefined
+    },
     listUserWorks: (i?: Parameters<NonNullable<DouyinChannel['listUserWorks']>>[0]) =>
       avatarRef.listUserWorks ? avatarRef.listUserWorks(i) : Promise.resolve([]),
+    get listSelfLikes() {
+      return avatarRef.listSelfLikes
+        ? (i?: Parameters<NonNullable<DouyinChannel['listSelfLikes']>>[0]) => avatarRef.listSelfLikes!(i)
+        : undefined
+    },
+    get listMutualFriends() {
+      return avatarRef.listMutualFriends
+        ? (i?: Parameters<NonNullable<DouyinChannel['listMutualFriends']>>[0]) => avatarRef.listMutualFriends!(i)
+        : undefined
+    },
     fetchMedia: (i: Parameters<DouyinChannel['fetchMedia']>[0]) => avatarRef.fetchMedia(i),
     fetchAttachmentBytes: (i: Parameters<NonNullable<DouyinChannel['fetchAttachmentBytes']>>[0]) =>
       avatarRef.fetchAttachmentBytes
@@ -450,6 +465,16 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
     send: (o: Parameters<DouyinChannel['send']>[0], op: string) => avatarRef.send(o, op),
     subscribe: (h: (e: ChannelEvent) => void) => avatarRef.subscribe(h),
   } as DouyinChannel
+
+  const ownerReadOnlyProxy: Pick<DouyinChannel, 'role' | 'readOnly' | 'listSelfLikes'> = {
+    role: 'owner',
+    readOnly: true,
+    get listSelfLikes() {
+      return ownerRef.listSelfLikes
+        ? (i?: Parameters<NonNullable<DouyinChannel['listSelfLikes']>>[0]) => ownerRef.listSelfLikes!(i)
+        : undefined
+    },
+  }
 
   const setAgent = (agent: AgentRunner) => {
     if (disposed || !agent.available) return
@@ -516,6 +541,7 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
               : undefined
         return createAgentTools({
           channel: avatarProxy,
+          ownerChannel: ownerReadOnlyProxy,
           memory,
           persona,
           stickers,

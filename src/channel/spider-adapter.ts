@@ -14,6 +14,7 @@ import {
   type DouyinChannel,
   type Frame,
   type NotificationRow,
+  type UserProfile,
   type WorkMeta,
 } from './contract.ts'
 import { classifyMention } from '../runtime/mention.ts'
@@ -314,12 +315,45 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
       return r.work ?? { workId }
     },
 
-    async listUserWorks({ uid, secUid, limit = 20 } = {}): Promise<WorkMeta[]> {
+    async getUserProfile({ secUid, userUrl, query }): Promise<UserProfile> {
+      const qs = new URLSearchParams({ role: opts.role })
+      if (secUid) qs.set('secUid', secUid)
+      if (userUrl) qs.set('userUrl', userUrl)
+      if (query) qs.set('query', query)
+      const r = await requestJson<{ profile?: UserProfile }>(`/user?${qs}`)
+      if (!r.profile) throw new Error('未获取到用户主页信息')
+      return r.profile
+    },
+
+    async listUserWorks({ uid, secUid, userUrl, query, cursor, limit = 20 } = {}): Promise<WorkMeta[]> {
       const qs = new URLSearchParams({ role: opts.role, limit: String(limit) })
       if (uid) qs.set('uid', uid)
       if (secUid) qs.set('secUid', secUid)
+      if (userUrl) qs.set('userUrl', userUrl)
+      if (query) qs.set('query', query)
+      if (cursor) qs.set('cursor', cursor)
       const r = await requestJson<{ items?: WorkMeta[] }>(`/works?${qs}`)
       return r.items ?? []
+    },
+
+    async listSelfLikes({ limit = 18, cursor, keyword } = {}): Promise<{
+      items: WorkMeta[]
+      hasMore: boolean
+      nextCursor?: string
+      scanned?: number
+    }> {
+      const qs = new URLSearchParams({ role: opts.role, limit: String(limit) })
+      if (cursor) qs.set('cursor', cursor)
+      if (keyword) qs.set('keyword', keyword)
+      const r = await requestJson<{ items?: WorkMeta[]; hasMore?: boolean; nextCursor?: string; scanned?: number }>(
+        `/likes?${qs}`,
+      )
+      return {
+        items: r.items ?? [],
+        hasMore: r.hasMore === true,
+        nextCursor: r.nextCursor,
+        scanned: r.scanned,
+      }
     },
 
     async fetchMedia({ workId }): Promise<MediaRef[]> {
