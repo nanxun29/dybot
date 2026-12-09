@@ -69,6 +69,7 @@ export async function bootstrapChannels(input: BootstrapInput): Promise<Bootstra
       const a = await attachBrowser({
         role,
         endpoint: effectiveEndpoint,
+        fallbackCdpEndpoint: isSpiderBackend && role === 'avatar' ? (endpoint || process.env.DOUYIN_AVATAR_CDP) : undefined,
         ownerName: config.accounts.owner.nickname,
         avatarUid: config.accounts.avatar.uid,
         avatarNickname: config.accounts.avatar.nickname,

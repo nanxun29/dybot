@@ -107,6 +107,8 @@ const NON_RETRYABLE_SEND_CODES = new Set([
   'E_DISABLED',
   'E_INPUT_NOT_EMPTY',
   'E_CHALLENGE_REQUIRED',
+  'E_IM_RISK_8610',
+  'E_CONVERSATION_CONTEXT_MISSING',
 ])
 
 export class Pipeline {

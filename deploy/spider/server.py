@@ -58,11 +58,14 @@ _auth_meta: Dict[str, Dict[str, Any]] = {}
 def _load_spider_modules():
     try:
         # 必须先导入 dy_apis.douyin_api 再导入 builder.auth，避免上游两者的循环导入顺序报错
+        import dy_apis.douyin_api as douyin_api_mod  # type: ignore
         from dy_apis.douyin_api import DouyinAPI  # type: ignore
         from builder.auth import DouyinAuth  # type: ignore
         from dy_apis.douyin_recv_msg import DouyinRecvMsg  # type: ignore
         from dy_apis.login_api import DYLoginApi  # type: ignore
         from static import Live_pb2, Response_pb2  # type: ignore
+
+        _install_verified_im_send(douyin_api_mod, DouyinAPI)
 
         return {
             "DouyinAuth": DouyinAuth,
@@ -141,6 +144,9 @@ def _extract_auth_record(auth: Any, source: str, uid: str = "", sec_uid: str = "
         "ts_sign": getattr(auth, "ts_sign", None) or "",
         "client_cert": getattr(auth, "client_cert", None) or "",
         "private_key": getattr(auth, "private_key", None) or "",
+        "aes_sign_safari": getattr(auth, "_dybot_aes_sign_safari", None) or "",
+        "ecdh_key": getattr(auth, "_dybot_ecdh_key", None) or "",
+        "xmst": getattr(auth, "_dybot_xmst", None) or "",
         "dtrait_blob": getattr(auth, "dtrait_blob", None) or "",
         "session_dtrait": getattr(auth, "session_dtrait", None) or "",
         "uid": uid or "",
@@ -247,6 +253,12 @@ def _load_or_build_auth(role: str, *, allow_missing: bool = False) -> Optional[A
             dtrait_blob=record.get("dtrait_blob") or None,
             session_dtrait=record.get("session_dtrait") or None,
             bootstrap_creator=False,
+        )
+        _attach_extra_browser_sdk_fields(
+            auth,
+            aes_sign_safari=record.get("aes_sign_safari"),
+            ecdh_key=record.get("ecdh_key"),
+            xmst=record.get("xmst"),
         )
     except Exception as exc:
         if allow_missing:
@@ -384,6 +396,346 @@ def _parse_pb_fields(buf: bytes) -> List[Tuple[int, int, Any]]:
         else:
             break
     return out
+
+
+_SEND_MESSAGE_STATUS_NAMES: Dict[int, str] = {
+    0: "SEND_SUCCEED",
+    1: "USER_NOT_IN_CONVERSATION",
+    2: "CHECK_CONV_NOT_PASS",
+    3: "CHECK_MSG_NOT_PASS",
+    4: "CHECK_MSG_NOT_PASS_BUT_SELF_VISIBLE",
+    5: "USER_HAS_BEEN_BLOCKED",
+    6: "CHECK_SUB_CONV_STATUS_ERROR",
+    7: "CHECK_CONVERSATION_NOT_FOUND",
+}
+
+
+def _pb_signed_int(val: int) -> int:
+    v = int(val) & 0xFFFFFFFFFFFFFFFF
+    return v - 0x10000000000000000 if v >= 0x8000000000000000 else v
+
+
+def _decode_pb_utf8(val: Any) -> str:
+    if isinstance(val, (bytes, bytearray)):
+        return bytes(val).decode("utf-8", errors="replace")
+    return str(val or "")
+
+
+def _decode_send_message_response(raw_bytes: bytes, *, http_status: int = 200) -> Dict[str, Any]:
+    """
+    精确解析字节跳动 IM `/v1/message/send` 的完整 Protobuf 响应（对应 im_proto.proto）：
+      Response:
+        3 = status_code (int32)
+        4 = error_desc / message (string, 网关受理时常为 "OK")
+        6 = body (ResponseBody) -> 100 = send_message_body (SendMessageResponseBody)
+        7 = log_id (string)
+      SendMessageResponseBody:
+        1 = server_message_id (int64)
+        2 = extra_info (string)
+        3 = status (SendMessageStatus: 0=SEND_SUCCEED, 3=CHECK_MSG_NOT_PASS, ...)
+        4 = client_message_id (string)
+        5 = check_code (int64)
+        6 = check_message (string)
+        7 = filtered_content (string)
+        8 = is_async_send (bool)
+        9 = new_ticket (string)
+    上游 static/Response_pb2.py 的 ResponseBody 缺少字段 100（send_message_body），
+    只判断外层 error_desc == "OK" 会把业务拒发/风控/仅自己可见误判为发送成功。
+    """
+    outer_code = 0
+    outer_msg = ""
+    log_id = ""
+    body_bytes: Optional[bytes] = None
+
+    if raw_bytes:
+        for fnum, wtype, val in _parse_pb_fields(raw_bytes):
+            if fnum == 3 and wtype == 0:
+                outer_code = _pb_signed_int(val)
+            elif fnum == 4 and wtype == 2:
+                outer_msg = _decode_pb_utf8(val)
+            elif fnum == 6 and wtype == 2 and isinstance(val, (bytes, bytearray)):
+                body_bytes = bytes(val)
+            elif fnum == 7 and wtype == 2:
+                log_id = _decode_pb_utf8(val)
+
+    smb_bytes: Optional[bytes] = None
+    if body_bytes:
+        for fnum, wtype, val in _parse_pb_fields(body_bytes):
+            if fnum == 100 and wtype == 2 and isinstance(val, (bytes, bytearray)):
+                smb_bytes = bytes(val)
+                break
+
+    has_smb = smb_bytes is not None
+    server_message_id = 0
+    extra_info = ""
+    send_status = 0
+    client_message_id = ""
+    check_code = 0
+    check_message = ""
+    filtered_content = ""
+    is_async_send = False
+    new_ticket = ""
+
+    if smb_bytes:
+        for fnum, wtype, val in _parse_pb_fields(smb_bytes):
+            if fnum == 1 and wtype == 0:
+                server_message_id = _pb_signed_int(val)
+            elif fnum == 2 and wtype == 2:
+                extra_info = _decode_pb_utf8(val)
+            elif fnum == 3 and wtype == 0:
+                send_status = _pb_signed_int(val)
+            elif fnum == 4 and wtype == 2:
+                client_message_id = _decode_pb_utf8(val)
+            elif fnum == 5 and wtype == 0:
+                check_code = _pb_signed_int(val)
+            elif fnum == 6 and wtype == 2:
+                check_message = _decode_pb_utf8(val)
+            elif fnum == 7 and wtype == 2:
+                filtered_content = _decode_pb_utf8(val)
+            elif fnum == 8 and wtype == 0:
+                is_async_send = bool(val)
+            elif fnum == 9 and wtype == 2:
+                new_ticket = _decode_pb_utf8(val)
+
+    status_name = _SEND_MESSAGE_STATUS_NAMES.get(send_status, f"STATUS_{send_status}")
+    outer_ok = (http_status == 200) and (outer_msg == "OK") and (outer_code == 0)
+    inner_ok = has_smb and (send_status == 0) and (check_code == 0) and (server_message_id > 0 or is_async_send)
+    ok = outer_ok and inner_ok
+
+    err_parts: List[str] = []
+    if not ok:
+        if http_status != 200:
+            err_parts.append(f"HTTP {http_status}")
+        if outer_msg != "OK" or outer_code != 0:
+            err_parts.append(f"outer={outer_code}/{outer_msg or 'EMPTY'}")
+        if not has_smb:
+            err_parts.append("缺少 send_message_body")
+        else:
+            if send_status != 0:
+                err_parts.append(f"status={send_status}({status_name})")
+            if check_code != 0:
+                err_parts.append(f"check_code={check_code}")
+            if check_message:
+                err_parts.append(f"check_message={check_message[:800]}")
+            if extra_info:
+                err_parts.append(f"extra={extra_info[:180]}")
+            if send_status == 0 and check_code == 0 and server_message_id <= 0 and not is_async_send:
+                err_parts.append("server_message_id=0")
+
+    return {
+        "ok": ok,
+        "status_code": 0 if ok else (send_status or check_code or outer_code or -1),
+        "http_status": http_status,
+        "outer_code": outer_code,
+        "outer_message": outer_msg,
+        "log_id": log_id,
+        "has_send_body": has_smb,
+        "server_message_id": str(server_message_id) if server_message_id > 0 else "",
+        "client_message_id": client_message_id,
+        "send_status": send_status,
+        "send_status_name": status_name,
+        "check_code": check_code,
+        "check_message": check_message,
+        "extra_info": extra_info,
+        "filtered_content": filtered_content,
+        "is_async_send": is_async_send,
+        "new_ticket": new_ticket,
+        "error": "; ".join(err_parts) if err_parts else "",
+    }
+
+
+def _attach_extra_browser_sdk_fields(
+    auth: Any,
+    *,
+    aes_sign_safari: Optional[str] = None,
+    ecdh_key: Optional[str] = None,
+    xmst: Optional[str] = None,
+) -> None:
+    """挂载浏览器同步的扩展风控字段（aes_sign_safari / ecdh_key / xmst），供 IM 发信对齐 Chrome。"""
+    if aes_sign_safari:
+        auth._dybot_aes_sign_safari = str(aes_sign_safari).strip()
+    if ecdh_key:
+        auth._dybot_ecdh_key = str(ecdh_key).strip()
+    if xmst:
+        xmst_str = str(xmst).strip()
+        auth._dybot_xmst = xmst_str
+        if not getattr(auth, "_ms_cache", ""):
+            auth._ms_cache = xmst_str
+            auth._ms_ts = time.time()
+
+
+def _install_verified_im_send(douyin_api_mod: Any, DouyinAPI: Any) -> None:
+    """用解码 SendMessageResponseBody + 对齐 Chrome IM 请求头的实现替换上游 _send_message_raw（不改动 vendor/）。"""
+    if getattr(DouyinAPI, "_dybot_verified_send_installed", False):
+        return
+
+    @staticmethod
+    def _verified_send_message_raw(
+        auth,
+        conversation_id,
+        conversation_short_id,
+        ticket,
+        message_type,
+        content,
+        *,
+        ext=None,
+        mentioned_users=None,
+        client_message_id=None,
+        **kwargs,
+    ):
+        url = "https://imapi.douyin.com/v1/message/send"
+        headers = douyin_api_mod.HeaderBuilder().build(douyin_api_mod.HeaderType.PROTOBUF)
+        # 对齐 Chrome 实录：imapi.douyin.com 相对 www.douyin.com 是跨子域 same-site，必须带 origin
+        headers.set_header("origin", "https://www.douyin.com")
+        headers.set_header("referer", "https://www.douyin.com/")
+        headers.set_header("sec-fetch-site", "same-site")
+        headers.with_bd("/v1/message/send", auth)
+
+        # 若会话带有浏览器同步的 aes_sign_safari，则重建完整 6 字段 bd-ticket-guard-client-data（与 Chrome 636B 一致）
+        aes_sign_safari = str(getattr(auth, "_dybot_aes_sign_safari", "") or "").strip()
+        if aes_sign_safari and getattr(auth, "ticket", None) and getattr(auth, "ts_sign", None):
+            try:
+                from utils.bd_ticket import get_req_sign_hmac  # type: ignore
+
+                ecdh_b64 = str(getattr(auth, "_dybot_ecdh_key", "") or "").strip()
+                ecdh_bytes = base64.b64decode(ecdh_b64) if ecdh_b64 else auth.ecdh_key(aid=6383, origin="https://www.douyin.com")
+                ts_now = int(time.time())
+                res_sign = f"ticket={auth.ticket}&path=/v1/message/send&timestamp={ts_now}"
+                cd_obj = {
+                    "ts_sign": auth.ts_sign,
+                    "req_content": "ticket,path,timestamp",
+                    "req_sign": get_req_sign_hmac(res_sign, ecdh_bytes),
+                    "aes_sign_safari": aes_sign_safari,
+                    "timestamp": ts_now,
+                    "t_trust": 1,
+                }
+                headers.set_header(
+                    "bd-ticket-guard-client-data",
+                    base64.b64encode(json.dumps(cd_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).decode("ascii"),
+                )
+            except Exception:
+                pass
+
+        identity_token, identity_device_id = DouyinAPI.get_identity_security_token(auth)
+        request_proto = douyin_api_mod.ProtoBuilder.build_send_message_request(
+            auth,
+            conversation_id,
+            conversation_short_id,
+            ticket,
+            content=content,
+            message_type=message_type,
+            ext=ext,
+            mentioned_users=mentioned_users,
+            client_message_id=client_message_id,
+            identity_security_token=identity_token,
+            identity_security_device_id=identity_device_id,
+        )
+        # 对齐真实 Chrome PC IM 线格式（抓包实测 auth_type=1, build_number 无末尾 B, referer=""）
+        request_proto.auth_type = 1
+        request_proto.build_number = "0d50935:feat/pc-im-group"
+        request_proto.headers["referer"] = ""
+        conv_type = kwargs.get("conversation_type")
+        if conv_type in (1, 2):
+            request_proto.body.send_message_body.conversation_type = int(conv_type)
+
+        ms_token = str(getattr(auth, "_dybot_xmst", "") or "") or auth.msToken
+        params = {"msToken": ms_token}
+        params["a_bogus"] = douyin_api_mod.generate_a_bogus(
+            douyin_api_mod.splice_url(params), host="www.douyin.com"
+        )
+        params["verifyFp"] = auth.cookie["s_v_web_id"]
+        params["fp"] = auth.cookie["s_v_web_id"]
+        resp = douyin_api_mod.requests.post(
+            url,
+            params=params,
+            headers=headers.get(),
+            verify=False,
+            cookies=auth.cookie,
+            data=request_proto.SerializeToString(),
+        )
+        ct = str((resp.headers or {}).get("content-type") or "").lower()
+        if hasattr(douyin_api_mod, "check_risk_response") and (
+            "json" in ct or "html" in ct or int(getattr(resp, "status_code", 200)) != 200
+        ):
+            douyin_api_mod.check_risk_response(resp)
+
+        verdict = _decode_send_message_response(resp.content or b"", http_status=int(getattr(resp, "status_code", 200)))
+        new_ticket = str(verdict.get("new_ticket") or "").strip()
+        if new_ticket:
+            with _state_lock:
+                st = _conv_cache.get(str(conversation_id))
+                if st is not None:
+                    st.ticket = new_ticket
+
+        if verdict["ok"]:
+            _log.info(
+                "[im/send] confirmed conv=%s msg_type=%s server_msg_id=%s status=%s check_code=%s log_id=%s",
+                conversation_id,
+                message_type,
+                verdict.get("server_message_id") or "-",
+                verdict.get("send_status"),
+                verdict.get("check_code"),
+                verdict.get("log_id") or "-",
+            )
+            return verdict
+
+        _log.warning(
+            "[im/send] rejected conv=%s msg_type=%s http=%s outer=%s/%s has_body=%s status=%s(%s) check_code=%s check_message=%s extra=%s server_msg_id=%s log_id=%s",
+            conversation_id,
+            message_type,
+            verdict.get("http_status"),
+            verdict.get("outer_code"),
+            verdict.get("outer_message") or "-",
+            verdict.get("has_send_body"),
+            verdict.get("send_status"),
+            verdict.get("send_status_name"),
+            verdict.get("check_code"),
+            (verdict.get("check_message") or "-")[:800],
+            (verdict.get("extra_info") or "-")[:240],
+            verdict.get("server_message_id") or "0",
+            verdict.get("log_id") or "-",
+        )
+        # 若会话 ticket 或身份安全 token 可能失效，清理缓存以便下次发信刷新
+        combined_hint = f"{verdict.get('check_message', '')} {verdict.get('extra_info', '')}".lower()
+        if verdict.get("send_status") in (2, 7) or any(k in combined_hint for k in ("ticket", "token", "expired")):
+            if not new_ticket:
+                with _state_lock:
+                    st = _conv_cache.get(str(conversation_id))
+                    if st is not None:
+                        st.ticket = ""
+            try:
+                auth.identity_security_token_ts = 0
+            except Exception:
+                pass
+        return verdict
+
+    DouyinAPI._send_message_raw = _verified_send_message_raw
+    DouyinAPI._dybot_verified_send_installed = True
+
+
+def _classify_im_send_error(res: Any) -> Tuple[str, str]:
+    if isinstance(res, dict):
+        err = str(res.get("error") or res.get("check_message") or res.get("extra_info") or res)
+        check_msg = str(res.get("check_message") or "")
+        hint = f"{check_msg} {res.get('extra_info', '')} {err}".lower()
+        if res.get("send_status") == 3 and (res.get("check_code") == 2 or '"status_code":8610' in check_msg.replace(" ", "") or "8610" in check_msg):
+            return "E_IM_RISK_8610", err
+        if any(k in hint for k in ("人机", "二次验证", "bdturing", "captcha", "verify", "验证")):
+            return "E_CHALLENGE_REQUIRED", err
+        if res.get("send_status") in (2, 7) or any(k in hint for k in ("ticket", "cookie", "session", "expired")):
+            return "E_COOKIE_EXPIRED", err
+        return "E_SPIDER_RISK", err
+    return "E_SPIDER_RISK", str(res)
+
+
+def _is_im_send_ok(res: Any) -> bool:
+    if res is True:
+        return True
+    if isinstance(res, dict):
+        if "ok" in res:
+            return res.get("ok") is True
+        return res.get("status_code") == 0
+    return False
 
 
 def _extract_pb_ext_mentions(raw_msg_bytes: bytes) -> List[str]:
@@ -1108,7 +1460,10 @@ async def import_browser_session(body: Dict[str, Any]):
     ticket = str(body.get("ticket") or wp.get("ticket") or "").strip() or None
     ts_sign = str(body.get("tsSign") or body.get("ts_sign") or wp.get("ts_sign") or "").strip() or None
     client_cert = str(body.get("clientCert") or body.get("client_cert") or wp.get("client_cert") or "").strip() or None
-    private_key = str(body.get("privateKey") or body.get("private_key") or cs.get("ec_privateKey") or "").strip() or None
+    private_key = str(body.get("privateKey") or body.get("private_key") or cs.get("ec_privateKey") or wp.get("private_key") or "").strip() or None
+    aes_sign_safari = str(body.get("aesSignSafari") or body.get("aes_sign_safari") or wp.get("aes_sign_safari") or "").strip() or None
+    ecdh_key = str(body.get("ecdhKey") or body.get("ecdh_key") or wp.get("ecdh_key") or "").strip() or None
+    xmst = str(body.get("xmst") or body.get("msToken") or "").strip() or None
     dtrait_blob = str(body.get("dtraitBlob") or body.get("dtrait_blob") or "").strip() or None
     source = str(body.get("source") or "browser-sync").strip()
 
@@ -1122,6 +1477,12 @@ async def import_browser_session(body: Dict[str, Any]):
             private_key=private_key,
             dtrait_blob=dtrait_blob,
             bootstrap_creator=False,
+        )
+        _attach_extra_browser_sdk_fields(
+            auth,
+            aes_sign_safari=aes_sign_safari,
+            ecdh_key=ecdh_key,
+            xmst=xmst,
         )
         uid, sec_uid = await asyncio.to_thread(_resolve_identity, mods, auth)
     except Exception as exc:
@@ -1853,6 +2214,7 @@ async def send_message(body: Dict[str, Any]):
                     },
                 )
 
+            conv_type = 2 if kind == "group" else 1
             ok_sent: Any = True
             if media:
                 mkind = str(media.get("kind") or "").strip().lower()
@@ -1862,24 +2224,24 @@ async def send_message(body: Dict[str, Any]):
                     if not raw_bytes:
                         return JSONResponse(status_code=400, content={"ok": False, "code": "E_BAD_MEDIA", "error": "图片发送缺少 base64 数据"})
                     is_gif = bool(media.get("gif")) or str(media.get("mime") or "").lower() == "image/gif"
-                    ok_sent = await asyncio.to_thread(api.send_image, auth, conv_id, short_id, ticket, raw_bytes, gif=is_gif)
+                    ok_sent = await asyncio.to_thread(api.send_image, auth, conv_id, short_id, ticket, raw_bytes, gif=is_gif, conversation_type=conv_type)
                 elif mkind == "sticker":
                     meta = media.get("stickerMeta")
                     if isinstance(meta, dict) and meta:
-                        ok_sent = await asyncio.to_thread(api.send_sticker, auth, conv_id, short_id, ticket, meta)
+                        ok_sent = await asyncio.to_thread(api.send_sticker, auth, conv_id, short_id, ticket, meta, conversation_type=conv_type)
                     elif raw_bytes:
                         is_gif = bool(media.get("gif")) or str(media.get("mime") or "").lower() == "image/gif"
-                        ok_sent = await asyncio.to_thread(api.send_image, auth, conv_id, short_id, ticket, raw_bytes, gif=is_gif)
+                        ok_sent = await asyncio.to_thread(api.send_image, auth, conv_id, short_id, ticket, raw_bytes, gif=is_gif, conversation_type=conv_type)
                     else:
                         return JSONResponse(status_code=400, content={"ok": False, "code": "E_BAD_MEDIA", "error": "表情发送缺少 stickerMeta 或 base64 数据"})
                 elif mkind == "video":
                     if not raw_bytes:
                         return JSONResponse(status_code=400, content={"ok": False, "code": "E_BAD_MEDIA", "error": "视频发送缺少 base64 数据"})
-                    ok_sent = await asyncio.to_thread(api.send_video, auth, conv_id, short_id, ticket, raw_bytes)
+                    ok_sent = await asyncio.to_thread(api.send_video, auth, conv_id, short_id, ticket, raw_bytes, conversation_type=conv_type)
                 elif mkind == "file":
                     if not raw_bytes:
                         return JSONResponse(status_code=400, content={"ok": False, "code": "E_BAD_MEDIA", "error": "文件发送缺少 base64 数据"})
-                    ok_sent = await asyncio.to_thread(api.send_file, auth, conv_id, short_id, ticket, raw_bytes)
+                    ok_sent = await asyncio.to_thread(api.send_file, auth, conv_id, short_id, ticket, raw_bytes, conversation_type=conv_type)
                 elif mkind == "share_aweme":
                     wid = str(media.get("workId") or "").strip()
                     if not wid:
@@ -1894,13 +2256,14 @@ async def send_message(body: Dict[str, Any]):
                         "sec_uid": str((detail.get("author") or {}).get("sec_uid") or ""),
                         "content_name": str((detail.get("author") or {}).get("nickname") or ""),
                     }
-                    ok_sent = await asyncio.to_thread(api.send_share_aweme, auth, conv_id, short_id, ticket, share_payload)
+                    ok_sent = await asyncio.to_thread(api.send_share_aweme, auth, conv_id, short_id, ticket, share_payload, conversation_type=conv_type)
                 else:
                     return JSONResponse(status_code=501, content={"ok": False, "code": "E_NOT_SUPPORTED", "error": f"暂不支持发送媒体类型: {mkind}"})
 
-                if not (ok_sent is True or (isinstance(ok_sent, dict) and (ok_sent.get("status_code") == 0 or ok_sent.get("ok") is True))):
-                    _log.warning("[/send] media failed kind=%s mkind=%s target=%s elapsed=%.2fs res=%s", kind, mkind, target_desc, time.monotonic() - t0, str(ok_sent)[:300])
-                    return JSONResponse(status_code=502, content={"ok": False, "code": "E_SPIDER_RISK", "error": f"发送媒体失败: {ok_sent}"})
+                if not _is_im_send_ok(ok_sent):
+                    err_code, err_msg = _classify_im_send_error(ok_sent)
+                    _log.warning("[/send] media failed kind=%s mkind=%s target=%s code=%s elapsed=%.2fs res=%s", kind, mkind, target_desc, err_code, time.monotonic() - t0, str(ok_sent)[:400])
+                    return JSONResponse(status_code=502, content={"ok": False, "code": err_code, "error": f"发送媒体失败: {err_msg}"})
 
             if content:
                 ok_sent = await asyncio.to_thread(
@@ -1910,15 +2273,17 @@ async def send_message(body: Dict[str, Any]):
                     short_id,
                     ticket,
                     content,
+                    conversation_type=conv_type,
                 )
-            if ok_sent is True or (isinstance(ok_sent, dict) and (ok_sent.get("status_code") == 0 or ok_sent.get("ok") is True)):
+            if _is_im_send_ok(ok_sent):
                 elapsed = time.monotonic() - t0
                 if elapsed >= 8.0:
                     _log.info("[/send] slow ok kind=%s target=%s elapsed=%.2fs", kind, target_desc, elapsed)
-                msg_id = str(ok_sent.get("server_message_id") or "") if isinstance(ok_sent, dict) else f"spider-im-{int(time.time()*1000)}"
-                return {"ok": True, "status": "confirmed", "messageId": msg_id}
-            _log.warning("[/send] failed kind=%s target=%s elapsed=%.2fs res=%s", kind, target_desc, time.monotonic() - t0, str(ok_sent)[:300])
-            return JSONResponse(status_code=502, content={"ok": False, "code": "E_SPIDER_RISK", "error": f"send_msg 返回: {ok_sent}"})
+                msg_id = str(ok_sent.get("server_message_id") or "") if isinstance(ok_sent, dict) else ""
+                return {"ok": True, "status": "confirmed", "messageId": msg_id or f"spider-im-{int(time.time()*1000)}"}
+            err_code, err_msg = _classify_im_send_error(ok_sent)
+            _log.warning("[/send] failed kind=%s target=%s code=%s elapsed=%.2fs res=%s", kind, target_desc, err_code, time.monotonic() - t0, str(ok_sent)[:400])
+            return JSONResponse(status_code=502, content={"ok": False, "code": err_code, "error": f"私信发送被抖音拒收: {err_msg}"})
 
         return JSONResponse(
             status_code=501,

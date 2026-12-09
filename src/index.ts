@@ -349,8 +349,9 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
           ? await page.evaluate(() => ({
               webProtect: localStorage.getItem('security-sdk/s_sdk_sign_data_key/web_protect') || '',
               cryptSdk: localStorage.getItem('security-sdk/s_sdk_crypt_sdk') || '',
+              xmst: localStorage.getItem('xmst') || '',
             }))
-          : { webProtect: '', cryptSdk: '' }
+          : { webProtect: '', cryptSdk: '', xmst: '' }
         const res = await fetch(`${spiderBase}/auth/import`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -359,6 +360,7 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
             cookies,
             webProtect: sdk.webProtect,
             cryptSdk: sdk.cryptSdk,
+            xmst: sdk.xmst,
             source: 'browser-sync',
           }),
         })

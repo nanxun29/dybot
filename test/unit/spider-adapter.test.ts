@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { tmpdir } from 'node:os'
 import type { Page } from 'playwright-core'
 import { createSpiderChannel, mapSpiderSseEvent } from '../../src/channel/spider-adapter.ts'
+import { decodeImSendResponse } from '../../src/channel/cdp-im-fallback.ts'
 import { OwnerReadOnlyError } from '../../src/channel/contract.ts'
 import { createUpstreamChannel } from '../../src/channel/upstream/channel.ts'
 import type { FullUpstreamRuntime } from '../../src/channel/upstream/runtime.ts'
@@ -307,4 +308,161 @@ test('SpiderChannel.send：客户端超时/断连返回 uncertain 禁止重发�
   assert.equal(rErr.status, 'failed')
   assert.equal(rErr.code, 'E_CONVERSATION_CONTEXT_MISSING')
   await errCh.close()
+})
+
+function pbVarint(v: bigint): number[] {
+  let n = v < 0n ? (1n << 64n) + v : v
+  const out: number[] = []
+  do {
+    let b = Number(n & 0x7fn)
+    n >>= 7n
+    if (n > 0n) b |= 0x80
+    out.push(b)
+  } while (n > 0n)
+  return out
+}
+
+function pbTag(field: number, wire: number): number[] {
+  return pbVarint(BigInt((field << 3) | wire))
+}
+
+function pbBytes(field: number, data: Uint8Array): number[] {
+  return [...pbTag(field, 2), ...pbVarint(BigInt(data.length)), ...data]
+}
+
+function pbStr(field: number, s: string): number[] {
+  return pbBytes(field, new TextEncoder().encode(s))
+}
+
+function pbInt(field: number, v: bigint): number[] {
+  return [...pbTag(field, 0), ...pbVarint(v)]
+}
+
+test('decodeImSendResponse：准确识别 SEND_SUCCEED、8610 假成功与缺 body', () => {
+  // 1) SEND_SUCCEED
+  const smbOk = Uint8Array.from([
+    ...pbInt(1, 7717331466879370809n),
+    ...pbInt(3, 0n),
+    ...pbInt(5, 0n),
+  ])
+  const bodyOk = Uint8Array.from(pbBytes(100, smbOk))
+  const respOk = Uint8Array.from([
+    ...pbInt(1, 100n),
+    ...pbInt(3, 0n),
+    ...pbStr(4, 'OK'),
+    ...pbBytes(6, bodyOk),
+    ...pbStr(7, 'log-ok'),
+  ])
+  const vOk = decodeImSendResponse(respOk, 200)
+  assert.equal(vOk.ok, true)
+  assert.equal(vOk.serverMessageId, '7717331466879370809')
+  assert.equal(vOk.sendStatusName, 'SEND_SUCCEED')
+
+  // 2) 外层 OK，内层 status=3 + check_code=2 + status_code=8610
+  const smb8610 = Uint8Array.from([
+    ...pbInt(3, 3n),
+    ...pbInt(5, 2n),
+    ...pbStr(6, '{"status_code":8610,"raw_check_code":2}'),
+  ])
+  const resp8610 = Uint8Array.from([
+    ...pbInt(1, 100n),
+    ...pbInt(3, 0n),
+    ...pbStr(4, 'OK'),
+    ...pbBytes(6, Uint8Array.from(pbBytes(100, smb8610))),
+  ])
+  const v8610 = decodeImSendResponse(resp8610, 200)
+  assert.equal(v8610.ok, false)
+  assert.equal(v8610.sendStatus, 3)
+  assert.equal(v8610.sendStatusName, 'CHECK_MSG_NOT_PASS')
+  assert.equal(v8610.checkCode, 2)
+  assert.match(v8610.checkMessage, /8610/)
+
+  // 3) 外层 OK 但缺失 send_message_body
+  const respEmpty = Uint8Array.from([...pbInt(3, 0n), ...pbStr(4, 'OK')])
+  const vEmpty = decodeImSendResponse(respEmpty, 200)
+  assert.equal(vEmpty.ok, false)
+  assert.equal(vEmpty.hasSendBody, false)
+})
+
+test('SpiderChannel.send：遇 E_IM_RISK_8610 自动切浏览器兜底并在冷却期内避免重复撞 8610', async () => {
+  let clock = 1_000_000
+  let spiderCalls = 0
+  const fallbackCalls: string[] = []
+  let spiderMode: '8610' | 'ok' = '8610'
+
+  const fakeFetch: typeof fetch = async () => {
+    spiderCalls += 1
+    if (spiderMode === '8610') {
+      return new Response(
+        JSON.stringify({ ok: false, code: 'E_IM_RISK_8610', error: 'status=3(CHECK_MSG_NOT_PASS); check_code=2; {"status_code":8610}' }),
+        { status: 502 },
+      )
+    }
+    return new Response(JSON.stringify({ ok: true, status: 'confirmed', messageId: 'spider-real-1' }), { status: 200 })
+  }
+
+  const ch = createSpiderChannel({
+    role: 'avatar',
+    endpoint: 'http://spider.local:9300',
+    enableEvents: false,
+    fetchImpl: fakeFetch,
+    now: () => clock,
+    imRiskCooldownMs: 60_000,
+    imFallbackSender: {
+      async send(out) {
+        fallbackCalls.push(out.content)
+        return { status: 'confirmed', messageId: `cdp-${fallbackCalls.length}`, at: clock }
+      },
+    },
+  })
+
+  // 1) 首次打 spider 命中 8610 → 自动切浏览器兜底成功
+  const r1 = await ch.channel.send({ target: { kind: 'dm', conversationId: 'conv-1' }, content: '第一条' }, 'op-1')
+  assert.equal(r1.status, 'confirmed')
+  assert.equal(r1.messageId, 'cdp-1')
+  assert.equal(spiderCalls, 1)
+  assert.deepEqual(fallbackCalls, ['第一条'])
+
+  // 2) 冷却期内第二条直接走浏览器兜底，不再撞 spider
+  clock += 10_000
+  const r2 = await ch.channel.send({ target: { kind: 'dm', conversationId: 'conv-1' }, content: '第二条' }, 'op-2')
+  assert.equal(r2.status, 'confirmed')
+  assert.equal(r2.messageId, 'cdp-2')
+  assert.equal(spiderCalls, 1)
+  assert.deepEqual(fallbackCalls, ['第一条', '第二条'])
+
+  // 3) 评论绝不走 IM 浏览器兜底
+  const rComment = await ch.channel.send({ target: { kind: 'comment', workId: 'w1', commentId: 'c1' }, content: '评论' }, 'op-3')
+  assert.equal(rComment.status, 'failed')
+  assert.equal(spiderCalls, 2)
+  assert.equal(fallbackCalls.length, 2)
+
+  // 4) 冷却期过后再次探测 spider，恢复正常后直发成功
+  clock += 70_000
+  spiderMode = 'ok'
+  const r3 = await ch.channel.send({ target: { kind: 'dm', conversationId: 'conv-1' }, content: '第三条' }, 'op-4')
+  assert.equal(r3.status, 'confirmed')
+  assert.equal(r3.messageId, 'spider-real-1')
+  assert.equal(spiderCalls, 3)
+
+  await ch.close()
+})
+
+test('SpiderChannel.send：浏览器兜底不可达时透传 E_IM_RISK_8610 便于熔断', async () => {
+  const ch = createSpiderChannel({
+    role: 'avatar',
+    endpoint: 'http://spider.local:9300',
+    enableEvents: false,
+    fetchImpl: async () =>
+      new Response(JSON.stringify({ ok: false, code: 'E_IM_RISK_8610', error: '8610' }), { status: 502 }),
+    imFallbackSender: {
+      async send() {
+        return { status: 'failed', code: 'E_BROWSER_UNREACHABLE', at: Date.now() }
+      },
+    },
+  })
+  const r = await ch.channel.send({ target: { kind: 'dm', conversationId: 'conv-1' }, content: '测试不可达' }, 'op-unreach')
+  assert.equal(r.status, 'failed')
+  assert.equal(r.code, 'E_IM_RISK_8610')
+  await ch.close()
 })

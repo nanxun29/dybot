@@ -18,6 +18,7 @@ import {
 } from './contract.ts'
 import { classifyMention } from '../runtime/mention.ts'
 import { extractFrames as runExtractFrames, extractFramesAt, planExtraction, type Runner } from '../media/frames.ts'
+import type { FallbackSender } from './cdp-im-fallback.ts'
 
 export interface SpiderChannelOptions {
   role: AccountRole
@@ -32,6 +33,10 @@ export interface SpiderChannelOptions {
   fetchImpl?: typeof fetch
   /** 是否开启 SSE 实时推送监听（默认 avatar 开启） */
   enableEvents?: boolean
+  /** 当 IM 发信触发 E_IM_RISK_8610 或群聊缺少 ticket 时的浏览器 CDP 兜底发送器（仅 avatar 允许） */
+  imFallbackSender?: FallbackSender
+  /** 触发 E_IM_RISK_8610 后的协议发信冷却期（毫秒，默认 10 分钟内直走浏览器兜底，避免反复撞 8610） */
+  imRiskCooldownMs?: number
   now?: () => number
 }
 
@@ -145,10 +150,12 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
   const timeoutMs = opts.timeoutMs ?? 20_000
   const sendTimeoutMs = opts.timeoutMs ?? 35_000
   const now = opts.now ?? (() => Date.now())
+  const imRiskCooldownMs = opts.imRiskCooldownMs ?? 10 * 60_000
   const handlers = new Set<(e: ChannelEvent) => void>()
   let frames = 0
   let connected = false
   let closed = false
+  let imRiskUntil = 0
   let sseAbort: AbortController | undefined
   let sseReader: ReadableStreamDefaultReader<Uint8Array> | undefined
   let sseTimer: ReturnType<typeof setTimeout> | undefined
@@ -490,6 +497,35 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
 
     async send(out: Outbound, operationId: string): Promise<SendReceipt> {
       if (opts.role === 'owner') throw new OwnerReadOnlyError()
+      const isIm = out.target.kind === 'dm' || out.target.kind === 'group'
+      const fallback = isIm ? opts.imFallbackSender : undefined
+
+      const tryFallback = async (origCode: string): Promise<SendReceipt> => {
+        if (!fallback) return { status: 'failed', code: origCode, at: now() }
+        const fbReceipt = await fallback.send(out, operationId)
+        if (fbReceipt.status === 'confirmed' || fbReceipt.status === 'uncertain') {
+          return fbReceipt
+        }
+        // 浏览器容器未启动/不可达时，保留原始 spider 失败码（如 E_IM_RISK_8610），便于上层准确熔断与告警
+        if (fbReceipt.code === 'E_BROWSER_UNREACHABLE' || fbReceipt.code === 'E_BROWSER_NO_PAGE') {
+          return { status: 'failed', code: origCode, at: now() }
+        }
+        return fbReceipt
+      }
+
+      // 处于 8610 冷却期且浏览器兜底可用：直接走浏览器，避免继续用纯协议撞 8610 加重风控
+      if (isIm && fallback && imRiskUntil > now()) {
+        const fbReceipt = await fallback.send(out, operationId)
+        if (fbReceipt.status === 'confirmed' || fbReceipt.status === 'uncertain') {
+          return fbReceipt
+        }
+        if (fbReceipt.code !== 'E_BROWSER_UNREACHABLE' && fbReceipt.code !== 'E_BROWSER_NO_PAGE') {
+          return fbReceipt
+        }
+        // 浏览器不可达则回退报告 8610（不重试）
+        return { status: 'failed', code: 'E_IM_RISK_8610', at: now() }
+      }
+
       try {
         const r = await requestJson<{ ok?: boolean; status?: SendReceipt['status']; messageId?: string; code?: string }>(
           '/send',
@@ -506,11 +542,20 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
           sendTimeoutMs,
         )
         if (r.ok === true || r.status === 'confirmed') {
+          imRiskUntil = 0
           return { status: 'confirmed', messageId: r.messageId, at: now() }
+        }
+        const code = r.code ?? 'E_SPIDER_SEND_FAILED'
+        if (isIm && code === 'E_IM_RISK_8610') {
+          imRiskUntil = now() + imRiskCooldownMs
+          return tryFallback(code)
+        }
+        if (isIm && code === 'E_CONVERSATION_CONTEXT_MISSING') {
+          return tryFallback(code)
         }
         return {
           status: r.status ?? 'failed',
-          code: r.code ?? 'E_SPIDER_SEND_FAILED',
+          code,
           at: now(),
         }
       } catch (e) {
@@ -518,13 +563,22 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
         const causeCode = String(err?.cause?.code ?? err?.code ?? '')
         const msg = String(err?.message ?? e)
         if (e instanceof NotSupportedError) {
-          const code = /challenge|captcha|verify|滑块/i.test(msg)
-            ? 'E_CHALLENGE_REQUIRED'
-            : /cookie|login|401|uifid/i.test(msg)
-              ? 'E_COOKIE_EXPIRED'
-              : /E_CONVERSATION_CONTEXT_MISSING/i.test(msg)
-                ? 'E_CONVERSATION_CONTEXT_MISSING'
-                : 'E_SPIDER_RISK'
+          const code = /E_IM_RISK_8610|status_code"?\s*:\s*8610/i.test(msg)
+            ? 'E_IM_RISK_8610'
+            : /challenge|captcha|verify|滑块/i.test(msg)
+              ? 'E_CHALLENGE_REQUIRED'
+              : /cookie|login|401|uifid/i.test(msg)
+                ? 'E_COOKIE_EXPIRED'
+                : /E_CONVERSATION_CONTEXT_MISSING/i.test(msg)
+                  ? 'E_CONVERSATION_CONTEXT_MISSING'
+                  : 'E_SPIDER_RISK'
+          if (isIm && code === 'E_IM_RISK_8610') {
+            imRiskUntil = now() + imRiskCooldownMs
+            return tryFallback(code)
+          }
+          if (isIm && code === 'E_CONVERSATION_CONTEXT_MISSING') {
+            return tryFallback(code)
+          }
           return { status: 'failed', code, at: now() }
         }
         // 未建立连接（确定未发出）→ failed；超时或发送后断连（对端可能已送达）→ uncertain 严禁自动重发

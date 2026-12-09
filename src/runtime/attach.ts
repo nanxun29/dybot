@@ -27,6 +27,8 @@ export interface AttachOptions {
   framesDir?: string
   maxVideoDurationSeconds?: number
   frameRunner?: Runner
+  /** Spider 后端在 IM 触发 8610 / 群聊缺 ticket 时的浏览器 CDP 兜底端点（仅 avatar 生效） */
+  fallbackCdpEndpoint?: string
   /** 观察到的 WS 帧回调（默认只计数） */
   onFrame?: (frame: { url: string; direction: string; parsed: string; bytes: number }) => void
 }
@@ -45,6 +47,15 @@ export async function attachBrowser(opts: AttachOptions): Promise<Attached> {
   }
   if (backend === 'spider') {
     const { createSpiderChannel } = await import('../channel/spider-adapter.ts')
+    let imFallbackSender: import('../channel/cdp-im-fallback.ts').FallbackSender | undefined
+    const allowFallback = process.env.DYBO_SPIDER_BROWSER_FALLBACK !== '0'
+    if (opts.role === 'avatar' && allowFallback && opts.fallbackCdpEndpoint) {
+      const { createCdpImFallbackSender } = await import('../channel/cdp-im-fallback.ts')
+      imFallbackSender = createCdpImFallbackSender({
+        role: 'avatar',
+        cdpEndpoint: opts.fallbackCdpEndpoint,
+      })
+    }
     const spider = createSpiderChannel({
       role: opts.role,
       endpoint: opts.endpoint,
@@ -53,6 +64,7 @@ export async function attachBrowser(opts: AttachOptions): Promise<Attached> {
       framesDir: opts.framesDir,
       maxVideoDurationSeconds: opts.maxVideoDurationSeconds,
       frameRunner: opts.frameRunner,
+      imFallbackSender,
     })
     return {
       role: opts.role,
