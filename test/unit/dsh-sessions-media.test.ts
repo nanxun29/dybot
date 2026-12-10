@@ -2251,3 +2251,63 @@ test('dsh-agent 工具支持多模态图片块回传且 douyin_watch_work 支持
     const imgBlock = rendered.find((b) => b.type === 'image') as { type: string; attachment?: { attachmentId?: string } } | undefined
     assert.equal(imgBlock?.attachment?.attachmentId, 'att-tool-1')
   }))
+
+test('composer 注入当前北京时间，且图集分享指定第 N 张时定向抽取该张原图', () =>
+  withTempDir(async (dir) => {
+    const imgPath = join(dir, 'p11.png')
+    writeFileSync(imgPath, TINY_PNG)
+    const ch = createMockChannel({ role: 'avatar' })
+    ch.getWork = async () => ({
+      workId: 'w-photo-18',
+      title: '各行各业职业头像',
+      authorId: 'u-cat',
+      authorName: '一只猫',
+      isImageAlbum: true,
+      imageCount: 18,
+      staticImageCount: 18,
+    })
+    let requestedIndices: number[] | undefined
+    ch.extractFrames = async ({ imageIndices }) => {
+      requestedIndices = imageIndices
+      return [{ seconds: 11, localPath: imgPath, bytes: TINY_PNG.length, itemIndex: 11, itemKind: 'image', totalItems: 18 }]
+    }
+
+    let seenPrompt = ''
+    const compose = createComposer({
+      agent: {
+        available: true,
+        run: async (input) => {
+          seenPrompt = input.userText
+          return { text: '这张头像很搭你' }
+        },
+      },
+      buildInjection: () => '',
+      channel: ch,
+      // 2026-12-10 08:38:00 北京时间
+      now: () => Date.parse('2026-12-10T00:38:00Z'),
+    })
+    const cfg = defaultConfig()
+    cfg.media.enabled = true
+    cfg.media.visualUnderstanding = true
+
+    const res = await compose(
+      {
+        id: 'ev-single-photo',
+        type: 'dm.received',
+        at: Date.parse('2026-12-10T00:38:00Z'),
+        receivedBy: 'avatar',
+        sendAs: 'avatar',
+        actorId: 'u-owner',
+        conversationId: 'c-owner',
+        text: '[图文分享 第11张] 各行各业职业头像',
+        attachments: [{ kind: 'video-card', workId: 'w-photo-18', imageIndex: 11, label: '各行各业职业头像' }],
+        source: 'ws',
+        confidence: 'high',
+      },
+      cfg,
+    )
+    assert.equal(res.text, '这张头像很搭你')
+    assert.deepEqual(requestedIndices, [11])
+    assert.match(seenPrompt, /当前时间：2026-12-10.*08:38（上午，北京时间）/)
+    assert.match(seenPrompt, /指定分享=第11张/)
+  }))

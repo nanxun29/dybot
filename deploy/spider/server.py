@@ -748,15 +748,14 @@ def _is_im_send_ok(res: Any) -> bool:
     return False
 
 
-def _extract_pb_ext_mentions(raw_msg_bytes: bytes) -> List[str]:
+def _extract_pb_ext_map(raw_msg_bytes: bytes) -> Dict[str, str]:
     """
-    抖音 IM 群聊 @ 的真实 UID 列表存放在 MessageBody.ext（Protobuf map<string,string>）的
-    `s:mentioned_users` / `a:s_mentioned_users` 键里。上游手写 MessageBody 未声明 ext 字段，
-    这里直接从未知字段里无损提取，确保群聊 @ 精确命中 UID。
+    从 MessageBody 的未知字段中提取 Protobuf map<string, string>（ext 字典），
+    覆盖群聊 @ 的 `s:mentioned_users` 以及卡片消息的 `a:share_item_id` 等关键字段。
     """
     if not raw_msg_bytes:
-        return []
-    mentions: List[str] = []
+        return {}
+    out: Dict[str, str] = {}
     for _fnum, wtype, val in _parse_pb_fields(raw_msg_bytes):
         if wtype != 2 or not isinstance(val, (bytes, bytearray)) or len(val) < 4:
             continue
@@ -773,27 +772,80 @@ def _extract_pb_ext_mentions(raw_msg_bytes: bytes) -> List[str]:
                     k_str = decoded
                 elif sf == 2 and v_str is None:
                     v_str = decoded
-        if not k_str or not v_str:
+        if k_str and v_str is not None:
+            out[k_str] = v_str
+    return out
+
+
+def _extract_mentions_from_ext(ext_map: Dict[str, str]) -> List[str]:
+    mentions: List[str] = []
+    for k_str, v_str in ext_map.items():
+        if "mention" not in k_str.lower() or not v_str:
             continue
-        kl = k_str.lower()
-        if "mention" in kl:
-            # 可能是逗号分隔 "7497125513350530106,12345" 或 JSON 数组
-            raw_v = v_str.strip()
-            candidates: List[str] = []
-            if raw_v.startswith("["):
-                try:
-                    arr = json.loads(raw_v)
-                    if isinstance(arr, list):
-                        candidates = [str(x).strip() for x in arr]
-                except Exception:
-                    candidates = raw_v.strip("[]").split(",")
-            else:
-                candidates = raw_v.replace(";", ",").split(",")
-            for c in candidates:
-                uid = c.strip().strip('"').strip("'")
-                if uid and uid.isdigit() and uid not in mentions:
-                    mentions.append(uid)
+        raw_v = v_str.strip()
+        candidates: List[str] = []
+        if raw_v.startswith("["):
+            try:
+                arr = json.loads(raw_v)
+                if isinstance(arr, list):
+                    candidates = [str(x).strip() for x in arr]
+            except Exception:
+                candidates = raw_v.strip("[]").split(",")
+        else:
+            candidates = raw_v.replace(";", ",").split(",")
+        for c in candidates:
+            uid = c.strip().strip('"').strip("'")
+            if uid and uid.isdigit() and uid not in mentions:
+                mentions.append(uid)
     return mentions
+
+
+def _extract_pb_ext_mentions(raw_msg_bytes: bytes) -> List[str]:
+    return _extract_mentions_from_ext(_extract_pb_ext_map(raw_msg_bytes))
+
+
+def _extract_pb_content_fallback(raw_msg_bytes: bytes, ext_map: Dict[str, str]) -> Dict[str, Any]:
+    """
+    当新版抖音 IM 卡片（如 msg_type=77 图文单张分享）把正文放在 content_pb 未知字节字段、
+    而 field 8 (content) 为空时，从 ext（a:share_item_id）及未知字段中补齐 itemId 与图片 URL。
+    """
+    fallback: Dict[str, Any] = {}
+    for key in ("a:share_item_id", "share_item_id", "a:item_id", "item_id", "aweme_id"):
+        v = str(ext_map.get(key) or "").strip()
+        if v and re.fullmatch(r"\d{10,22}", v):
+            fallback["itemId"] = v
+            break
+    if not raw_msg_bytes:
+        return fallback
+    urls: List[str] = []
+    for fnum, wtype, val in _parse_pb_fields(raw_msg_bytes):
+        if fnum <= 8 or wtype != 2 or not isinstance(val, (bytes, bytearray)) or len(val) < 16:
+            continue
+        blob = bytes(val)
+        # 1) 若某未知字段本身是 JSON 对象
+        if blob.startswith(b"{") and blob.endswith(b"}"):
+            try:
+                parsed = json.loads(blob.decode("utf-8"))
+                if isinstance(parsed, dict):
+                    fallback.update(parsed)
+                    continue
+            except Exception:
+                pass
+        # 2) 从二进制 Protobuf（如 content_pb）中无损扫描明文 URL 与作品 ID
+        for m in re.finditer(rb"https://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+", blob):
+            u = m.group(0).decode("ascii", errors="ignore")
+            if "douyinpic.com" in u and u not in urls:
+                urls.append(u)
+        if "itemId" not in fallback:
+            m_id = re.search(rb"\b(7\d{18})\b", blob)
+            if m_id:
+                fallback["itemId"] = m_id.group(1).decode("ascii")
+    if urls and "cover_url_v2" not in fallback and "cover_url" not in fallback:
+        # 优先挑非头像的分享图 URL
+        non_avatar = [u for u in urls if "aweme-avatar" not in u and "100x100" not in u]
+        picked_url = non_avatar[-1] if non_avatar else urls[0]
+        fallback["cover_url_v2"] = {"url_list": [picked_url]}
+    return fallback
 
 
 def _extract_im_payload(
@@ -890,16 +942,29 @@ def _extract_im_payload(
             or content.get("content_name")
             or ""
         ).strip()
-        cover = _pick_first_url(content.get("content_thumb") or content.get("cover_url") or content.get("cover"))
-        attachments.append(
-            {
-                "kind": "video-card",
-                "url": cover or None,
-                "workId": work_id,
-                "label": title or None,
-            }
+        # 抖音图集分享指定第 N 张图时，image_index 为 0-based，cover_url_v2 为该指定张的原图
+        raw_img_idx = content.get("image_index")
+        shared_image_index: Optional[int] = None
+        if is_photos and raw_img_idx is not None and str(raw_img_idx).lstrip("-").isdigit():
+            idx_int = int(raw_img_idx)
+            if idx_int >= 0:
+                shared_image_index = idx_int + 1
+        cover = _pick_first_url(
+            (content.get("cover_url_v2") if shared_image_index else None)
+            or content.get("cover_url")
+            or content.get("content_thumb")
+            or content.get("cover")
         )
-        prefix = "[图文分享]" if is_photos else "[视频分享]"
+        card_att: Dict[str, Any] = {
+            "kind": "video-card",
+            "url": cover or None,
+            "workId": work_id,
+            "label": title or None,
+        }
+        if shared_image_index is not None:
+            card_att["imageIndex"] = shared_image_index
+        attachments.append(card_att)
+        prefix = f"[图文分享 第{shared_image_index}张]" if (is_photos and shared_image_index) else ("[图文分享]" if is_photos else "[视频分享]")
         return (f"{prefix} {title}".strip() if title else prefix), "video-card", work_id, mentions, attachments
     if msg_type == 26:
         title = str(content.get("title") or content.get("desc") or "").strip()
@@ -1027,10 +1092,26 @@ def _start_ws_receiver(auth: Any) -> None:
                 if not isinstance(content_obj, dict):
                     content_obj = {"text": str(content_obj)}
 
+                raw_pb_bytes = b""
+                ext_map: Dict[str, str] = {}
+                try:
+                    raw_pb_bytes = msg.SerializeToString()
+                    ext_map = _extract_pb_ext_map(raw_pb_bytes)
+                except Exception:
+                    pass
+
+                # 当 msg.content 为空或缺少 itemId（如 msg_type=77 图文单张分享走 content_pb）时，
+                # 从 ext (a:share_item_id) 与未知字段补全 content_obj
+                if not content_obj or (msg_type in (8, 77, 110, 168) and not any(content_obj.get(k) for k in ("itemId", "item_id", "aweme_id", "awemeId"))):
+                    fb = _extract_pb_content_fallback(raw_pb_bytes, ext_map)
+                    for k, v in fb.items():
+                        if k not in content_obj or not content_obj.get(k):
+                            content_obj[k] = v
+
                 text, media_kind, work_id, mentions, attachments = _extract_im_payload(msg_type, content_obj)
                 # 从 Protobuf MessageBody 未知字段（ext map）补充提取真实 @ UID（如 s:mentioned_users）
                 try:
-                    for pb_uid in _extract_pb_ext_mentions(msg.SerializeToString()):
+                    for pb_uid in _extract_mentions_from_ext(ext_map):
                         if pb_uid not in mentions:
                             mentions.append(pb_uid)
                 except Exception:

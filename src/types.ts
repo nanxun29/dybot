@@ -47,6 +47,8 @@ export interface InboundAttachment {
   height?: number
   label?: string
   workId?: string
+  /** 图集分享指定单张图时的 1-based 序号 */
+  imageIndex?: number
   skey?: string
   encrypted?: boolean
   isLivePhoto?: boolean
