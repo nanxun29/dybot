@@ -546,7 +546,7 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
       }
     },
 
-    async extractFrames({ workId, seconds, imageIndices, fps, maxEdge }): Promise<Frame[]> {
+    async extractFrames({ workId, seconds, imageIndices, inspectEmbeddedVideo, fps, maxEdge }): Promise<Frame[]> {
       const qs = new URLSearchParams({ role: opts.role, workId })
       const detail = await requestJson<{
         work?: WorkMeta & { isImageAlbum?: boolean; imageCount?: number }
@@ -562,32 +562,26 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
       const videoRef = media.find((m) => m.kind === 'video' && m.url)
       const imageRefs = media.filter((m) => m.kind === 'image' && m.url)
 
-      // 情况 A：图文 / 图集作品（无视频流，直接拉取图集原图并必要时转 JPEG）
+      // 情况 A：图文 / 混排合集作品（无顶层视频流）
       if (!videoRef && imageRefs.length) {
-        const picked: Array<{ zeroIdx: number; labelNum: number }> = []
-        if (imageIndices?.length) {
-          const seen = new Set<number>()
-          for (const rawIdx of imageIndices) {
-            const idx1 = Math.trunc(Number(rawIdx))
-            if (!Number.isFinite(idx1) || idx1 < 1 || idx1 > imageRefs.length) continue
-            if (seen.has(idx1)) continue
-            seen.add(idx1)
-            picked.push({ zeroIdx: idx1 - 1, labelNum: idx1 })
+        const totalItems = Math.max(imageRefs.length, work.imageCount ?? 0)
+        const classifyItem = (ref: MediaRef): 'image' | 'live_photo' | 'video_clip' => {
+          if (ref.itemKind === 'video_clip' || ref.itemKind === 'live_photo' || ref.itemKind === 'image') {
+            return ref.itemKind
           }
-          if (!picked.length) {
-            throw new Error(`该图集共 ${imageRefs.length} 张图，请求的序号 ${imageIndices.join(',')} 超出范围`)
+          if (ref.liveVideoUrl) {
+            return (ref.durationSeconds ?? 0) >= 6 ? 'video_clip' : 'live_photo'
           }
-        } else {
-          const limit = Math.min(seconds?.length || 4, 6)
-          for (let i = 0; i < Math.min(imageRefs.length, limit); i += 1) {
-            picked.push({ zeroIdx: i, labelNum: i + 1 })
-          }
+          return 'image'
         }
-        const out: Frame[] = []
-        for (const { zeroIdx, labelNum } of picked) {
-          const url = imageRefs[zeroIdx].url!
-          const fetched = await channel.fetchAttachmentBytes!({ url })
-          if (!fetched.ok) continue
+
+        const downloadCoverFrame = async (zeroIdx: number, labelNum: number): Promise<Frame | null> => {
+          const ref = imageRefs[zeroIdx]
+          const url = ref?.url
+          if (!url || !channel.fetchAttachmentBytes) return null
+          const fetched = await channel.fetchAttachmentBytes({ url })
+          if (!fetched.ok) return null
+          const itemKind = classifyItem(ref)
           const mime = fetched.mediaType || 'image/jpeg'
           if ((mime === 'image/webp' || mime === 'image/gif') && opts.frameRunner) {
             const rawPath = join(dir, `${prefix}_raw_${labelNum}.${mime === 'image/gif' ? 'gif' : 'webp'}`)
@@ -610,8 +604,15 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
                 jpgPath,
               ])
               if (conv.code === 0 && existsSync(jpgPath)) {
-                out.push({ seconds: imageIndices?.length ? labelNum : zeroIdx, localPath: jpgPath, bytes: statSync(jpgPath).size })
-                continue
+                return {
+                  seconds: imageIndices?.length ? labelNum : zeroIdx,
+                  localPath: jpgPath,
+                  bytes: statSync(jpgPath).size,
+                  itemIndex: labelNum,
+                  itemKind,
+                  totalItems,
+                  durationSeconds: ref.durationSeconds,
+                }
               }
             } finally {
               try {
@@ -624,7 +625,202 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
           const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg'
           const localPath = join(dir, `${prefix}_img_${labelNum}.${ext}`)
           writeFileSync(localPath, fetched.data)
-          out.push({ seconds: imageIndices?.length ? labelNum : zeroIdx, localPath, bytes: fetched.data.length })
+          return {
+            seconds: imageIndices?.length ? labelNum : zeroIdx,
+            localPath,
+            bytes: fetched.data.length,
+            itemIndex: labelNum,
+            itemKind,
+            totalItems,
+            durationSeconds: ref.durationSeconds,
+          }
+        }
+
+        const extractEmbeddedVideoFrames = async (
+          zeroIdx: number,
+          labelNum: number,
+          frameCount: number,
+        ): Promise<Frame[]> => {
+          const ref = imageRefs[zeroIdx]
+          const itemKind = classifyItem(ref)
+          if (!ref?.liveVideoUrl || !opts.frameRunner) return []
+          const maxBytes = 25 * 1024 * 1024
+          const streamQs = new URLSearchParams({ role: opts.role, url: ref.liveVideoUrl })
+          const controller = new AbortController()
+          const dlTimer = setTimeout(() => controller.abort(), Math.min(Math.max(timeoutMs, 20_000), 35_000))
+          let videoBytes: Buffer
+          try {
+            const res = await fetchFn(`${baseUrl}/media/stream?${streamQs}`, { signal: controller.signal })
+            if (!res.ok) return []
+            videoBytes = Buffer.from(await res.arrayBuffer())
+          } catch {
+            return []
+          } finally {
+            clearTimeout(dlTimer)
+          }
+          if (!videoBytes.length || videoBytes.length > maxBytes) return []
+
+          const clipPrefix = `${prefix}_item${labelNum}`
+          const tmpVideo = join(dir, `${clipPrefix}.mp4`)
+          let stashed = false
+          try {
+            writeFileSync(tmpVideo, videoBytes)
+            const dur = ref.durationSeconds && ref.durationSeconds > 1 ? ref.durationSeconds : 10
+            const count = Math.max(1, Math.min(3, frameCount))
+            const times =
+              seconds?.length && imageIndices?.length === 1
+                ? seconds.slice(0, 3)
+                : count === 1
+                  ? [Number((dur * 0.35).toFixed(1))]
+                  : count === 2
+                    ? [Number((dur * 0.22).toFixed(1)), Number((dur * 0.72).toFixed(1))]
+                    : [
+                        Number((dur * 0.15).toFixed(1)),
+                        Number((dur * 0.5).toFixed(1)),
+                        Number((dur * 0.82).toFixed(1)),
+                      ]
+            const res = await extractFramesAt(opts.frameRunner, {
+              source: tmpVideo,
+              times,
+              dir,
+              maxEdge: maxEdge ?? 1024,
+              namePrefix: clipPrefix,
+            })
+            const extracted = res.frames
+              .filter((f) => existsSync(f.path))
+              .map(
+                (f): Frame => ({
+                  seconds: f.seconds,
+                  localPath: f.path,
+                  bytes: statSync(f.path).size,
+                  itemIndex: labelNum,
+                  itemKind,
+                  totalItems,
+                  durationSeconds: ref.durationSeconds,
+                  fromEmbeddedVideo: true,
+                }),
+              )
+            if (extracted.length) {
+              stashRecentVideo(`${workId}:item:${labelNum}`, tmpVideo)
+              stashed = true
+            }
+            return extracted
+          } catch {
+            return []
+          } finally {
+            if (!stashed) {
+              try {
+                unlinkSync(tmpVideo)
+              } catch {
+                /* ignore */
+              }
+            }
+          }
+        }
+
+        const picked: Array<{ zeroIdx: number; labelNum: number }> = []
+        if (imageIndices?.length) {
+          const seen = new Set<number>()
+          for (const rawIdx of imageIndices) {
+            const idx1 = Math.trunc(Number(rawIdx))
+            if (!Number.isFinite(idx1) || idx1 < 1 || idx1 > imageRefs.length) continue
+            if (seen.has(idx1)) continue
+            seen.add(idx1)
+            picked.push({ zeroIdx: idx1 - 1, labelNum: idx1 })
+          }
+          if (!picked.length) {
+            throw new Error(`该图集共 ${imageRefs.length} 张图，请求的序号 ${imageIndices.join(',')} 超出范围`)
+          }
+          const out: Frame[] = []
+          const framesPerClip = picked.length === 1 ? 3 : 2
+          for (const { zeroIdx, labelNum } of picked) {
+            const ref = imageRefs[zeroIdx]
+            const wantClip = Boolean(inspectEmbeddedVideo && ref?.liveVideoUrl && opts.frameRunner)
+            if (wantClip) {
+              const clipFrames = await extractEmbeddedVideoFrames(zeroIdx, labelNum, framesPerClip)
+              if (clipFrames.length) {
+                out.push(...clipFrames)
+                continue
+              }
+            }
+            const cover = await downloadCoverFrame(zeroIdx, labelNum)
+            if (cover) out.push(cover)
+          }
+          if (!out.length) throw new Error('图集作品图片下载失败')
+          return out
+        }
+
+        // 未指定 imageIndices：首尾均匀抽样 + 若含内嵌视频片段（video_clip）至少对 1~2 段抽真视频帧
+        const targetSlots = Math.min(seconds?.length || 4, 6, imageRefs.length)
+        if (imageRefs.length <= targetSlots) {
+          for (let i = 0; i < imageRefs.length; i += 1) picked.push({ zeroIdx: i, labelNum: i + 1 })
+        } else {
+          const seen = new Set<number>()
+          for (let k = 0; k < targetSlots; k += 1) {
+            const zeroIdx = Math.round((k * (imageRefs.length - 1)) / (targetSlots - 1))
+            if (!seen.has(zeroIdx)) {
+              seen.add(zeroIdx)
+              picked.push({ zeroIdx, labelNum: zeroIdx + 1 })
+            }
+          }
+        }
+
+        // 从整个合集中挑出最多 2 段代表性内嵌视频（优先首段与中后段），确保「全是视频的图文」不会只看封面
+        const videoClipIndices: number[] = []
+        if (opts.frameRunner) {
+          for (let i = 0; i < imageRefs.length; i += 1) {
+            if (classifyItem(imageRefs[i]) === 'video_clip' && imageRefs[i].liveVideoUrl) {
+              videoClipIndices.push(i)
+            }
+          }
+        }
+        const selectedVideoZero = new Set<number>()
+        if (videoClipIndices.length === 1) {
+          selectedVideoZero.add(videoClipIndices[0])
+        } else if (videoClipIndices.length >= 2) {
+          // 优先复用已在均匀抽样位里的 video_clip，不足 2 段则补首段与中段
+          const inPicked = picked.map((p) => p.zeroIdx).filter((z) => videoClipIndices.includes(z))
+          if (inPicked.length >= 2) {
+            selectedVideoZero.add(inPicked[0])
+            selectedVideoZero.add(inPicked[Math.floor(inPicked.length / 2)])
+          } else if (inPicked.length === 1) {
+            selectedVideoZero.add(inPicked[0])
+            const other =
+              videoClipIndices.find((z) => z !== inPicked[0] && z >= Math.floor(imageRefs.length / 3)) ??
+              videoClipIndices.find((z) => z !== inPicked[0])
+            if (other !== undefined) selectedVideoZero.add(other)
+          } else {
+            selectedVideoZero.add(videoClipIndices[0])
+            selectedVideoZero.add(videoClipIndices[Math.floor(videoClipIndices.length / 2)])
+          }
+        }
+
+        // 合并均匀位与被选中的内嵌视频位（按合集先后顺序），并保证总帧数 <= 6
+        const slotMap = new Map<number, { zeroIdx: number; labelNum: number; isDeepVideo: boolean }>()
+        for (const z of selectedVideoZero) {
+          slotMap.set(z, { zeroIdx: z, labelNum: z + 1, isDeepVideo: true })
+        }
+        const maxCoverSlots = Math.max(0, 6 - selectedVideoZero.size * 2)
+        let coverAdded = 0
+        for (const p of picked) {
+          if (slotMap.has(p.zeroIdx)) continue
+          if (coverAdded >= maxCoverSlots) continue
+          slotMap.set(p.zeroIdx, { ...p, isDeepVideo: false })
+          coverAdded += 1
+        }
+        const orderedSlots = [...slotMap.values()].sort((a, b) => a.zeroIdx - b.zeroIdx)
+
+        const out: Frame[] = []
+        for (const slot of orderedSlots) {
+          if (slot.isDeepVideo) {
+            const clipFrames = await extractEmbeddedVideoFrames(slot.zeroIdx, slot.labelNum, 2)
+            if (clipFrames.length) {
+              out.push(...clipFrames)
+              continue
+            }
+          }
+          const cover = await downloadCoverFrame(slot.zeroIdx, slot.labelNum)
+          if (cover) out.push(cover)
         }
         if (!out.length) throw new Error('图集作品图片下载失败')
         return out
@@ -696,7 +892,7 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
       }
     },
 
-    async extractAudioFile({ workId, outputPath, maxSeconds = 120 }): Promise<
+    async extractAudioFile({ workId, imageIndex, outputPath, maxSeconds = 120 }): Promise<
       { ok: true; audioPath: string } | { ok: false; reason: string }
     > {
       if (!opts.frameRunner) return { ok: false, reason: '未配置 ffmpeg 执行器' }
@@ -705,11 +901,17 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
       let localMp4: string | undefined
       let shouldDeleteMp4 = false
 
-      const cached = recentVideos.get(workId)
+      const itemIdx =
+        typeof imageIndex === 'number' && Number.isFinite(imageIndex) && imageIndex >= 1
+          ? Math.trunc(imageIndex)
+          : undefined
+      const cacheKey = itemIdx ? `${workId}:item:${itemIdx}` : workId
+
+      const cached = recentVideos.get(cacheKey)
       if (cached && existsSync(cached.path)) {
         localMp4 = cached.path
         // 复用抽帧刚落盘的 mp4，用完立即删除释放磁盘
-        clearRecentVideo(workId, false)
+        clearRecentVideo(cacheKey, false)
         shouldDeleteMp4 = true
       } else {
         const qs = new URLSearchParams({ role: opts.role, workId })
@@ -719,16 +921,33 @@ export function createSpiderChannel(opts: SpiderChannelOptions): SpiderChannelHa
         }>(`/work?${qs}`)
         const work = detail.work ?? { workId }
         const media = detail.media ?? []
-        const videoRef = media.find((m) => m.kind === 'video' && m.url)
-        if (work.isImageAlbum && !videoRef) {
-          return { ok: false, reason: '图集作品无口播视频流' }
+        let targetVideoUrl: string | undefined
+        let targetDuration: number | undefined
+        if (itemIdx) {
+          const imageRefs = media.filter((m) => m.kind === 'image' && m.url)
+          if (itemIdx > imageRefs.length) {
+            return { ok: false, reason: `该合集共 ${imageRefs.length} 项，序号 ${itemIdx} 超出范围` }
+          }
+          const target = imageRefs[itemIdx - 1]
+          if (!target?.liveVideoUrl) {
+            return { ok: false, reason: `合集第 ${itemIdx} 项为静态图，无语音轨道` }
+          }
+          targetVideoUrl = target.liveVideoUrl
+          targetDuration = target.durationSeconds
+        } else {
+          const videoRef = media.find((m) => m.kind === 'video' && m.url)
+          if (work.isImageAlbum && !videoRef) {
+            return { ok: false, reason: '图集作品无顶层口播视频流（可指定 imageIndex 提取单段内嵌视频音轨）' }
+          }
+          targetVideoUrl = videoRef?.url
+          targetDuration = work.durationSeconds
         }
-        if (!videoRef?.url) return { ok: false, reason: '未获取到作品视频流地址' }
+        if (!targetVideoUrl) return { ok: false, reason: '未获取到作品视频流地址' }
         const maxDur = opts.maxVideoDurationSeconds ?? 600
-        if (work.durationSeconds && work.durationSeconds > maxDur) {
-          return { ok: false, reason: `视频时长 ${work.durationSeconds}s 超过上限` }
+        if (targetDuration && targetDuration > maxDur) {
+          return { ok: false, reason: `视频时长 ${targetDuration}s 超过上限` }
         }
-        const streamQs = new URLSearchParams({ role: opts.role, url: videoRef.url })
+        const streamQs = new URLSearchParams({ role: opts.role, url: targetVideoUrl })
         const controller = new AbortController()
         const dlTimer = setTimeout(() => controller.abort(), Math.max(timeoutMs, 45_000))
         let videoBytes: Buffer

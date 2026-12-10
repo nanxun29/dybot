@@ -1962,3 +1962,292 @@ test('douyin_send_work_media_dm 扩展：支持发原视频、图集 Live 图/�
   await dmTool.handler({ source: 'parent_comment', preferLiveVideo: false })
   assert.equal(sent[4]!.media?.kind, 'image')
 }))
+
+test('混排合集均匀抽样 + 内嵌视频自动抽真帧与纯图集首尾均匀取 4 项', () =>
+  withTempDir(async (dir) => {
+    const framesDir = join(dir, 'frames')
+    const makeAlbumMedia = (withVideos: boolean) =>
+      Array.from({ length: 41 }, (_, idx) => {
+        const isClip = withVideos && (idx === 0 || idx === 10 || idx === 20 || idx === 27)
+        return {
+          kind: 'image',
+          index: idx + 1,
+          itemKind: isClip ? 'video_clip' : 'image',
+          url: `https://example.com/item_${idx + 1}.jpg`,
+          ...(isClip
+            ? { isLivePhoto: true, liveVideoUrl: `https://example.com/clip_${idx + 1}.mp4`, durationSeconds: 20 }
+            : {}),
+        }
+      })
+
+    let mode: 'static' | 'mixed' = 'static'
+    let streamCalls = 0
+    const fetchMock = (async (input: string | URL) => {
+      const url = String(input)
+      if (url.includes('/work?')) {
+        const media = makeAlbumMedia(mode === 'mixed')
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            work: {
+              workId: 'w-album-41',
+              title: '41项合集',
+              isImageAlbum: true,
+              imageCount: 41,
+              videoClipCount: mode === 'mixed' ? 4 : 0,
+              livePhotoCount: 0,
+              staticImageCount: mode === 'mixed' ? 37 : 41,
+            },
+            media,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.includes('/media/fetch?')) {
+        return new Response(
+          JSON.stringify({ ok: true, data: TINY_PNG.toString('base64'), mediaType: 'image/png' }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.includes('/media/stream?')) {
+        streamCalls += 1
+        return new Response(Buffer.from('fake-mp4-stream'), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    }) as unknown as typeof fetch
+
+    const fakeFfmpeg = async (args: string[]) => {
+      const outPath = args[args.length - 1]
+      if (outPath && outPath.endsWith('.jpg')) {
+        writeFileSync(outPath, TINY_PNG)
+      } else if (outPath && outPath.endsWith('.wav')) {
+        writeFileSync(outPath, Buffer.from('RIFFfakewav'))
+      }
+      return { code: 0, stdout: '', stderr: '' }
+    }
+
+    const spider = createSpiderChannel({
+      baseUrl: 'http://spider.local',
+      role: 'avatar',
+      enableEvents: false,
+      fetch: fetchMock,
+      frameRunner: fakeFfmpeg,
+      framesDir,
+    })
+
+    // 1) 纯静图 41 项：首尾均匀抽样第 1、14、28、41 项，不走视频流下载
+    mode = 'static'
+    const staticFrames = await spider.channel.extractFrames({ workId: 'w-album-41' })
+    assert.deepEqual(
+      staticFrames.map((f) => f.itemIndex),
+      [1, 14, 28, 41],
+    )
+    assert.equal(streamCalls, 0)
+
+    // 2) 含内嵌视频的 41 项混排合集：至少对 2 段视频抽真帧（每段 2 帧）+ 其余均匀封面，总数 <= 6
+    mode = 'mixed'
+    const mixedFrames = await spider.channel.extractFrames({ workId: 'w-album-41' })
+    const deepVideoItems = [...new Set(mixedFrames.filter((f) => f.fromEmbeddedVideo).map((f) => f.itemIndex))]
+    assert.equal(deepVideoItems.length, 2)
+    assert.equal(streamCalls, 2)
+    assert.ok(mixedFrames.length <= 6 && mixedFrames.length >= 4)
+
+    // 3) 紧接着提取已抽帧内嵌视频的音轨，应复用已暂存 mp4（不再发第 3 次 /media/stream）
+    const wavOut = join(dir, 'clip.wav')
+    const aud = await spider.channel.extractAudioFile!({
+      workId: 'w-album-41',
+      imageIndex: deepVideoItems[0],
+      outputPath: wavOut,
+      maxSeconds: 45,
+    })
+    assert.equal(aud.ok, true)
+    assert.equal(streamCalls, 2)
+
+    await spider.close()
+  }))
+
+test('composer 混排合集提示真实体量与抽样序号，并自动转写抽样内嵌视频语音', () =>
+  withTempDir(async (dir) => {
+    const imgPath = join(dir, 'f1.png')
+    writeFileSync(imgPath, TINY_PNG)
+    const ch = createMockChannel({ role: 'avatar' })
+    ch.getWork = async () => ({
+      workId: 'w-mix-41',
+      title: '塞翁失马访谈合集',
+      authorId: 'u-author',
+      authorName: '访谈作者',
+      isImageAlbum: true,
+      imageCount: 41,
+      videoClipCount: 24,
+      livePhotoCount: 1,
+      staticImageCount: 16,
+    })
+    ch.extractFrames = async () => [
+      { seconds: 4.4, localPath: imgPath, bytes: TINY_PNG.length, itemIndex: 1, itemKind: 'video_clip', totalItems: 41, fromEmbeddedVideo: true },
+      { seconds: 14.4, localPath: imgPath, bytes: TINY_PNG.length, itemIndex: 1, itemKind: 'video_clip', totalItems: 41, fromEmbeddedVideo: true },
+      { seconds: 13, localPath: imgPath, bytes: TINY_PNG.length, itemIndex: 14, itemKind: 'image', totalItems: 41 },
+      { seconds: 40, localPath: imgPath, bytes: TINY_PNG.length, itemIndex: 41, itemKind: 'image', totalItems: 41 },
+    ]
+    const extractedIndices: number[] = []
+    ch.extractAudioFile = async ({ imageIndex, outputPath }) => {
+      if (imageIndex) extractedIndices.push(imageIndex)
+      writeFileSync(outputPath, Buffer.from('RIFFwav'))
+      return { ok: true, audioPath: outputPath }
+    }
+
+    let seenPrompt = ''
+    const compose = createComposer({
+      agent: {
+        available: true,
+        run: async (input) => {
+          seenPrompt = input.userText
+          return { text: '这个访谈讲得挺通透' }
+        },
+      },
+      buildInjection: () => '',
+      channel: ch,
+      audio: {
+        runner: async () => ({ code: 0, stdout: '', stderr: '' }),
+        transcribe: async () => '人生很多事都是塞翁失马',
+        dir,
+      },
+    })
+    const cfg = defaultConfig()
+    cfg.media.enabled = true
+    cfg.media.visualUnderstanding = true
+    cfg.media.audioTranscription = true
+
+    const res = await compose(
+      {
+        id: 'ev-mix-dm',
+        type: 'dm.received',
+        at: Date.now(),
+        receivedBy: 'avatar',
+        sendAs: 'avatar',
+        actorId: 'u-peer',
+        conversationId: 'c-1',
+        text: '[图文分享] 塞翁失马',
+        attachments: [{ kind: 'video-card', workId: 'w-mix-41', label: '塞翁失马' }],
+        source: 'ws',
+        confidence: 'high',
+      },
+      cfg,
+    )
+    assert.equal(res.text, '这个访谈讲得挺通透')
+    assert.match(seenPrompt, /图文混排合集（共41项：24段内嵌视频\+1张实况\+16张静图）/)
+    assert.match(seenPrompt, /第1项视频\(4\.4s\)/)
+    assert.match(seenPrompt, /第14项/)
+    assert.match(seenPrompt, /第41项/)
+    assert.match(seenPrompt, /第1段内嵌视频语音.*人生很多事都是塞翁失马/)
+    assert.deepEqual(extractedIndices, [1])
+  }))
+
+test('dsh-agent 工具支持多模态图片块回传且 douyin_watch_work 支持按需单段抽帧与语音转写', () =>
+  withTempDir(async (dir) => {
+    const imgPath = join(dir, 'clip11.png')
+    writeFileSync(imgPath, TINY_PNG)
+    const ch = createMockChannel({ role: 'avatar' })
+    let receivedInspectVideo = false
+    ch.extractFrames = async ({ imageIndices, inspectEmbeddedVideo }) => {
+      receivedInspectVideo = Boolean(inspectEmbeddedVideo)
+      assert.deepEqual(imageIndices, [11])
+      return [
+        { seconds: 5.2, localPath: imgPath, bytes: TINY_PNG.length, itemIndex: 11, itemKind: 'video_clip', totalItems: 41, fromEmbeddedVideo: true },
+      ]
+    }
+    ch.extractAudioFile = async ({ imageIndex, outputPath }) => {
+      assert.equal(imageIndex, 11)
+      writeFileSync(outputPath, Buffer.from('RIFFwav'))
+      return { ok: true, audioPath: outputPath }
+    }
+
+    const cfg = defaultConfig()
+    cfg.media.enabled = true
+    cfg.media.visualUnderstanding = true
+    cfg.media.audioTranscription = true
+    const tools = createAgentTools({
+      channel: ch,
+      memory: { recall: () => [] },
+      audio: {
+        runner: async () => ({ code: 0, stdout: '', stderr: '' }),
+        transcribe: async () => '第11段讲的是顺其自然',
+        dir,
+      },
+      getConfig: () => cfg,
+      actor: () => ({ surface: 'dm', contactUid: 'u1', actorId: 'u1', actorRelation: 'owner' }),
+    })
+    const watchTool = tools.find((t) => t.name === 'douyin_watch_work')!
+    assert.ok(watchTool)
+
+    let registeredDef:
+      | {
+          output: { render: (args: unknown, value: unknown) => unknown[] }
+          execute: (args: unknown) => Promise<unknown>
+        }
+      | undefined
+    const savedCalls: Array<{ mediaType: string }> = []
+    const fakeScope: NativeScope = {
+      systemPrompt: {
+        section: () => () => {},
+        suppressRuntimeContext: () => () => {},
+      },
+      tools: {
+        restrict: () => () => {},
+        register: (def) => {
+          if (def.name === 'douyin_watch_work') registeredDef = def
+          return () => {}
+        },
+      },
+    }
+    const fakeAgent: NativeAgentLike = {
+      id: 'agent-mm-tool',
+      ctx: fakeScope,
+      session: {
+        id: 'sess-mm-tool',
+        events: [
+          { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '看完了' }] } } },
+          { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+        ],
+      },
+      followup: () => {},
+      whenIdle: async () => {},
+      cancel: () => {},
+    }
+    const runner = createDshAgentRunner(
+      {
+        agents: {
+          create: async ({ setup }) => {
+            setup(fakeScope)
+            return { agent: fakeAgent, dispose: async () => {} }
+          },
+        },
+        attachments: {
+          saveImage: async (input) => {
+            savedCalls.push({ mediaType: input.mediaType })
+            return { attachmentId: 'att-tool-1', mediaType: input.mediaType, bytes: input.data.length }
+          },
+        },
+        llm: {
+          resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }),
+        },
+      },
+      { provider: 'deepseek-official', model: 'deepseek-flash' },
+    )
+    await runner.run({
+      sessionKey: 'dm:u1',
+      systemPrompt: 'sys',
+      userText: '帮我看第11段',
+      tools: [watchTool],
+    })
+    assert.ok(registeredDef)
+    const execVal = await registeredDef!.execute({ workId: 'w-mix-41', imageIndices: [11], transcribeAudio: true })
+    assert.equal(receivedInspectVideo, true)
+    assert.equal(savedCalls.length, 1)
+    const rendered = registeredDef!.output.render({}, execVal) as Array<Record<string, unknown>>
+    const textBlock = rendered[0]
+    assert.equal(textBlock?.type, 'text')
+    assert.match(String(textBlock?.text ?? ''), /第11段讲的是顺其自然/)
+    assert.doesNotMatch(String(textBlock?.text ?? ''), /_images|_savedImages/)
+    const imgBlock = rendered.find((b) => b.type === 'image') as { type: string; attachment?: { attachmentId?: string } } | undefined
+    assert.equal(imgBlock?.attachment?.attachmentId, 'att-tool-1')
+  }))

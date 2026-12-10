@@ -2055,17 +2055,45 @@ async def get_work(role: str = Query("owner"), workId: str = Query(...)):
         is_image_album = bool(raw_images) or detail.get("aweme_type") == 68
 
         media: List[Dict[str, Any]] = []
+        video_clip_count = 0
+        live_photo_count = 0
+        static_image_count = 0
         if is_image_album and isinstance(raw_images, list):
-            for img in raw_images[:35]:
+            for idx, img in enumerate(raw_images[:100], start=1):
                 if not isinstance(img, dict):
                     continue
                 img_url = _pick_first_url(img.get("download_url_list") or img.get("url_list"))
-                live_video_url = _extract_video_play_url(img.get("video"))
+                img_video = img.get("video") if isinstance(img.get("video"), dict) else None
+                live_video_url = _extract_video_play_url(img_video)
                 if img_url or live_video_url:
-                    item_ref: Dict[str, Any] = {"kind": "image", "url": img_url or live_video_url}
+                    clip_type = img.get("clip_type")
+                    has_live_flag = (
+                        img.get("live_photo_type") is not None
+                        or clip_type == 5
+                    )
+                    if live_video_url:
+                        if has_live_flag:
+                            item_kind = "live_photo"
+                            live_photo_count += 1
+                        else:
+                            item_kind = "video_clip"
+                            video_clip_count += 1
+                    else:
+                        item_kind = "image"
+                        static_image_count += 1
+                    item_ref: Dict[str, Any] = {
+                        "kind": "image",
+                        "index": idx,
+                        "itemKind": item_kind,
+                        "url": img_url or live_video_url,
+                    }
                     if live_video_url:
                         item_ref["isLivePhoto"] = True
                         item_ref["liveVideoUrl"] = live_video_url
+                    if img_video:
+                        item_dur_ms = int(img_video.get("duration") or 0)
+                        if item_dur_ms > 0:
+                            item_ref["durationSeconds"] = round(item_dur_ms / 1000, 1)
                     media.append(item_ref)
 
         play_urls = ((video.get("play_addr") or {}).get("url_list")) or []
@@ -2103,6 +2131,9 @@ async def get_work(role: str = Query("owner"), workId: str = Query(...)):
                 "durationSeconds": round(dur_ms / 1000) if dur_ms > 0 else None,
                 "isImageAlbum": is_image_album,
                 "imageCount": len(raw_images) if isinstance(raw_images, list) else 0,
+                "videoClipCount": video_clip_count if is_image_album else 0,
+                "livePhotoCount": live_photo_count if is_image_album else 0,
+                "staticImageCount": static_image_count if is_image_album else 0,
             },
             "media": media,
         }

@@ -26,9 +26,13 @@ export type Confidence = 'high' | 'low'
 
 export interface MediaRef {
   kind: 'image' | 'video' | 'audio' | 'file'
+  /** 图文/混排合集中的 1-based 序号 */
+  index?: number
+  /** 图文/混排合集单项细类：静图 / 实况图 / 内嵌视频片段 */
+  itemKind?: 'image' | 'live_photo' | 'video_clip'
   url?: string
   localPath?: string
-  /** 视频/音频时长（秒），来自 ffprobe */
+  /** 视频/音频/内嵌片段时长（秒） */
   durationSeconds?: number
   /** 图文合集里的实况图或混排短视频 */
   isLivePhoto?: boolean

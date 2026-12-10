@@ -363,6 +363,84 @@ export function createDshAgentRunner(ctx: AgentHostCtx | undefined, options: Dsh
     }
   }
 
+  const registerCustomTool = (
+    scope: NativeScope,
+    tool: NonNullable<AgentTurnInput['tools']>[number],
+    sel: { provider: string; model: string } | undefined,
+    signal?: AbortSignal,
+  ): (() => void) =>
+    scope.tools.register({
+      name: tool.name,
+      description: tool.description,
+      parameters: tool.inputSchema,
+      output: {
+        schema: {},
+        render: (_args, value) => {
+          if (value && typeof value === 'object' && !Array.isArray(value)) {
+            const rec = value as Record<string, unknown>
+            if (Array.isArray(rec._savedImages) && rec._savedImages.length) {
+              const rest: Record<string, unknown> = {}
+              for (const [k, v] of Object.entries(rec)) {
+                if (k !== '_savedImages') rest[k] = v
+              }
+              const blocks: unknown[] = [{ type: 'text', text: JSON.stringify(rest) }]
+              for (const item of rec._savedImages as Array<{ attachment?: unknown; label?: string }>) {
+                if (item?.label) blocks.push({ type: 'text', text: item.label })
+                if (item?.attachment) blocks.push({ type: 'image', attachment: item.attachment })
+              }
+              return blocks
+            }
+          }
+          return [{ type: 'text', text: JSON.stringify(value) }]
+        },
+      },
+      execute: async (args) => {
+        signal?.throwIfAborted()
+        const raw = await tool.handler(args as Record<string, unknown>)
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+          const rec = raw as Record<string, unknown>
+          if (Array.isArray(rec._images) && rec._images.length) {
+            const imgs = rec._images as Array<{ mediaType?: string; data?: string; label?: string }>
+            const rest: Record<string, unknown> = {}
+            for (const [k, v] of Object.entries(rec)) {
+              if (k !== '_images') rest[k] = v
+            }
+            const attachments = getAttachments()
+            const supportsVision = sel ? await canModelSeeImages(sel.provider, sel.model) : null
+            if (supportsVision !== false && attachments?.saveImage) {
+              const saved: Array<{ attachment: unknown; label?: string }> = []
+              for (const img of imgs.slice(0, 6)) {
+                if (!img?.data || !img?.mediaType) continue
+                try {
+                  const attachment = await attachments.saveImage({
+                    data: Buffer.from(img.data, 'base64'),
+                    mediaType: img.mediaType,
+                  })
+                  signal?.throwIfAborted()
+                  saved.push({ attachment, ...(img.label ? { label: img.label } : {}) })
+                } catch {
+                  /* 单张保存失败忽略，保留其余结果 */
+                }
+              }
+              if (saved.length) {
+                return JSON.parse(JSON.stringify({ ...rest, _savedImages: saved }))
+              }
+            }
+            return JSON.parse(
+              JSON.stringify({
+                ...rest,
+                visualNote:
+                  supportsVision === false
+                    ? '当前模型不支持图片输入，无法直接查看取回的画面'
+                    : '当前宿主未注入图片附件服务，已返回本地帧路径',
+              }),
+            )
+          }
+        }
+        return JSON.parse(JSON.stringify(raw) ?? 'null')
+      },
+    })
+
   const runPersistent = async (
     reg: WorkspaceRegistryLike,
     ctrl: SessionControllerLike,
@@ -458,18 +536,7 @@ export function createDshAgentRunner(ctx: AgentHostCtx | undefined, options: Dsh
         }
         for (const tool of input.tools ?? []) {
           try {
-            offs.push(
-              scope.tools.register({
-                name: tool.name,
-                description: tool.description,
-                parameters: tool.inputSchema,
-                output: { schema: {}, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
-                execute: async (args) => {
-                  input.signal?.throwIfAborted()
-                  return JSON.parse(JSON.stringify(await tool.handler(args as Record<string, unknown>)) ?? 'null')
-                },
-              }),
-            )
+            offs.push(registerCustomTool(scope, tool, sel, input.signal))
             lastToolsPassed = true
           } catch {
             /* ignore duplicate/unsupported tool */
@@ -523,16 +590,7 @@ export function createDshAgentRunner(ctx: AgentHostCtx | undefined, options: Dsh
         scope.systemPrompt.suppressRuntimeContext()
         scope.systemPrompt.section({ name: 'douyin-turn', order: 0, text: input.systemPrompt, complete: true })
         for (const tool of input.tools ?? []) {
-          scope.tools.register({
-            name: tool.name,
-            description: tool.description,
-            parameters: tool.inputSchema,
-            output: { schema: {}, render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }] },
-            execute: async (args) => {
-              input.signal?.throwIfAborted()
-              return JSON.parse(JSON.stringify(await tool.handler(args as Record<string, unknown>)) ?? 'null')
-            },
-          })
+          registerCustomTool(scope, tool, sel, input.signal)
         }
         lastToolsPassed = Boolean(input.tools?.length)
       },

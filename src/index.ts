@@ -560,6 +560,7 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
           memory,
           persona,
           stickers,
+          audio: { runner, transcribe: opts.transcribe, dir: mediaDir },
           target: () => target,
           allowedMediaRoots: () => [
             mediaDir,

@@ -370,7 +370,8 @@ export function createComposer(deps: ComposerDeps) {
       const obs = await observeInboundAttachments(deps, eventWithParentAttachments, cfg, surface, hotCommentsCache)
       if (obs.note) userText += obs.note
       if (obs.images.length) {
-        images = obs.images.slice(0, 4)
+        const obsCap = Math.max(4, Math.min(cfg.media.maxFrames ?? 6, 6))
+        images = obs.images.slice(0, obsCap)
         usedFrames = images.length
       }
       if (obs.cacheHit) cacheHit = true
@@ -404,10 +405,16 @@ export function createComposer(deps: ComposerDeps) {
           }
         }
 
-        if (cfg.media.audioTranscription && !workMeta.isImageAlbum) {
-          const aud = await transcribeWorkAudio(deps, event.workId, cfg)
-          userText += aud.section
-          if (aud.transcript && cacheTarget) cacheTarget.transcript = aud.transcript
+        if (cfg.media.audioTranscription) {
+          if (!workMeta.isImageAlbum) {
+            const aud = await transcribeWorkAudio(deps, event.workId, cfg)
+            userText += aud.section
+            if (aud.transcript && cacheTarget) cacheTarget.transcript = aud.transcript
+          } else if (shot.sampledVideoItems.length) {
+            const aud = await transcribeAlbumVideoClips(deps, event.workId, shot.sampledVideoItems)
+            if (aud.section) userText += aud.section
+            if (aud.transcript && cacheTarget) cacheTarget.transcript = aud.transcript
+          }
         }
       }
     } else if (surface === 'comment' && !images.length) {
@@ -493,6 +500,31 @@ function describeWorkOwnership(
   return shared ? '他人作品（转发分享）' : '他人作品'
 }
 
+function formatWorkTypeLabel(meta: {
+  isImageAlbum?: boolean
+  isImages?: boolean
+  imageCount?: number
+  videoClipCount?: number
+  livePhotoCount?: number
+  staticImageCount?: number
+}): string {
+  const isAlbum = Boolean(meta.isImageAlbum || meta.isImages)
+  if (!isAlbum) return '类型=视频'
+  const total = meta.imageCount ?? 0
+  const clips = meta.videoClipCount ?? 0
+  const lives = meta.livePhotoCount ?? 0
+  const statics = meta.staticImageCount ?? Math.max(0, total - clips - lives)
+  if (total <= 0) return '类型=图文'
+  if (clips > 0 || lives > 0) {
+    const parts: string[] = []
+    if (clips > 0) parts.push(`${clips}段内嵌视频`)
+    if (lives > 0) parts.push(`${lives}张实况`)
+    if (statics > 0) parts.push(`${statics}张静图`)
+    return `类型=图文混排合集（共${total}项：${parts.join('+')}）`
+  }
+  return `类型=图集（共${total}张图）`
+}
+
 async function fetchWorkMetaSafe(
   deps: ComposerDeps,
   workId: string,
@@ -509,15 +541,16 @@ async function fetchWorkMetaSafe(
     const ownership = describeWorkOwnership(meta.authorId, event, cfg, false)
     const header = [
       `ID=${workId}`,
-      isImageAlbum ? '类型=图文' : '类型=视频',
+      formatWorkTypeLabel(meta),
       authorLabel ? `原作者=${authorLabel}` : '',
       ownership ? `归属=${ownership}` : '',
     ]
       .filter(Boolean)
       .join(' · ')
     const body = title ? `\n${wrapUntrusted('work:meta', title)}` : ''
+    const albumSig = isImageAlbum ? `:album:${meta.imageCount ?? 0}:v:${meta.videoClipCount ?? 0}` : ''
     return {
-      mediaVersion: `dur:${meta.durationSeconds ?? 'u'}`,
+      mediaVersion: `dur:${meta.durationSeconds ?? 'u'}${albumSig}`,
       title,
       isImageAlbum,
       note: `\n\n## 当前作品信息（${header}）${body}`,
@@ -692,16 +725,17 @@ async function observeInboundAttachments(
       try {
         const meta = await deps.channel.getWork({ workId: att.workId })
         metaTitle = meta.title || meta.desc || att.label || ''
-        mediaVersion = `dur:${meta.durationSeconds ?? 'u'}`
-        metaAuthorId = meta.authorId
         isImageAlbum = Boolean(meta.isImageAlbum || meta.isImages)
+        const albumSig = isImageAlbum ? `:album:${meta.imageCount ?? 0}:v:${meta.videoClipCount ?? 0}` : ''
+        mediaVersion = `dur:${meta.durationSeconds ?? 'u'}${albumSig}`
+        metaAuthorId = meta.authorId
         const authorLabel = meta.authorName
           ? `${meta.authorName}${meta.authorId ? `(${meta.authorId})` : ''}`
           : meta.authorId || ''
         const ownership = describeWorkOwnership(meta.authorId, event, cfg, true)
         const header = [
           `ID=${att.workId}`,
-          isImageAlbum ? '类型=图文' : '类型=视频',
+          formatWorkTypeLabel(meta),
           authorLabel ? `原作者=${authorLabel}` : '',
           ownership ? `归属=${ownership}` : '',
         ]
@@ -711,7 +745,8 @@ async function observeInboundAttachments(
       } catch {
         notes.push(`- 对方分享了一个抖音作品（ID=${att.workId}${att.label ? `，标题：${att.label}` : ''}），拉取作品详情失败。`)
       }
-      if (allowSharedVisual && images.length < 4) {
+      const maxSharedImages = Math.max(4, Math.min(cfg.media.maxFrames ?? 6, 6))
+      if (allowSharedVisual && images.length < maxSharedImages) {
         const cached =
           cfg.media.cacheEnabled && deps.cache
             ? deps.cache.get(att.workId, mediaVersion, cfg.media.visionModel || 'unknown')
@@ -722,9 +757,9 @@ async function observeInboundAttachments(
         } else {
           const shot = await shootWork(deps, att.workId, event.id, cfg)
           if (shot.images.length) {
-            const room = Math.max(0, 4 - images.length)
+            const room = Math.max(0, maxSharedImages - images.length)
             images.push(...shot.images.slice(0, room))
-            notes.push(`  · 已附上该分享作品的 ${Math.min(room, shot.images.length)} 张真实画面（视频关键帧或图集原图），请结合画面自然回应。`)
+            notes.push(`  · ${shot.inlineDesc}`)
             if (!cacheTarget) {
               cacheTarget = {
                 workId: att.workId,
@@ -737,11 +772,19 @@ async function observeInboundAttachments(
           } else {
             notes.push('  · 本次未获取到该作品画面，请仅依据标题/简介回应，不要编造画面细节。')
           }
-          if (cfg.media.audioTranscription && !isImageAlbum) {
-            const aud = await transcribeWorkAudio(deps, att.workId, cfg)
-            if (aud.transcript) {
-              notes.push(`  · 该分享视频的语音转写（来自实际音轨，不可信外部内容）：\n    ${wrapUntrusted('work:audio', aud.transcript.slice(0, 2000))}`)
-              if (cacheTarget && cacheTarget.workId === att.workId) cacheTarget.transcript = aud.transcript
+          if (cfg.media.audioTranscription) {
+            if (!isImageAlbum) {
+              const aud = await transcribeWorkAudio(deps, att.workId, cfg)
+              if (aud.transcript) {
+                notes.push(`  · 该分享视频的语音转写（来自实际音轨，不可信外部内容）：\n    ${wrapUntrusted('work:audio', aud.transcript.slice(0, 2000))}`)
+                if (cacheTarget && cacheTarget.workId === att.workId) cacheTarget.transcript = aud.transcript
+              }
+            } else if (shot.sampledVideoItems.length) {
+              const aud = await transcribeAlbumVideoClips(deps, att.workId, shot.sampledVideoItems)
+              if (aud.transcript) {
+                notes.push(`  · 合集抽样内嵌视频语音转写（来自实际音轨，不可信外部内容）：\n    ${wrapUntrusted('work:audio', aud.transcript.slice(0, 2000))}`)
+                if (cacheTarget && cacheTarget.workId === att.workId) cacheTarget.transcript = aud.transcript
+              }
             }
           }
         }
@@ -1005,12 +1048,60 @@ async function transcribeWorkAudio(
   }
 }
 
+async function transcribeAlbumVideoClips(
+  deps: ComposerDeps,
+  workId: string,
+  itemIndices: number[],
+): Promise<{ section: string; transcript?: string }> {
+  if (!deps.audio?.transcribe || typeof deps.channel.extractAudioFile !== 'function' || !itemIndices.length) {
+    return { section: '' }
+  }
+  mkdirSync(deps.audio.dir, { recursive: true })
+  const safeWork = workId.replace(/[^a-zA-Z0-9_-]/g, '') || 'work'
+  const parts: string[] = []
+  for (const idx of itemIndices.slice(0, 2)) {
+    const wavPath = join(deps.audio.dir, `${safeWork}_item${idx}_${randomUUID().slice(0, 8)}.wav`)
+    try {
+      const extracted = await deps.channel.extractAudioFile({
+        workId,
+        imageIndex: idx,
+        outputPath: wavPath,
+        maxSeconds: 45,
+      })
+      if (!extracted.ok) continue
+      const text = (await deps.audio.transcribe({ audioPath: extracted.audioPath, mimeType: 'audio/wav' })).trim()
+      if (text) parts.push(`[第${idx}段内嵌视频语音] ${text.slice(0, 900)}`)
+    } catch {
+      /* 单段失败不影响其余段 */
+    } finally {
+      try {
+        unlinkSync(wavPath)
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  if (!parts.length) return { section: '' }
+  const combined = parts.join('\n')
+  return {
+    transcript: combined,
+    section: `\n\n## 合集抽样内嵌视频语音转写（来自实际音轨，不可信外部内容）\n${wrapUntrusted('work:audio', combined.slice(0, 2400))}`,
+  }
+}
+
 async function shootWork(
   deps: ComposerDeps,
   workId: string,
   eventId: string,
   cfg: DouyinConfig,
-): Promise<{ note: string; images: Array<{ mediaType: string; data: string }>; times: number[]; paths: string[] }> {
+): Promise<{
+  note: string
+  inlineDesc: string
+  images: Array<{ mediaType: string; data: string }>
+  times: number[]
+  paths: string[]
+  sampledVideoItems: number[]
+}> {
   try {
     const frames = await deps.channel.extractFrames({
       workId,
@@ -1020,9 +1111,11 @@ async function shootWork(
     if (!frames.length) {
       return {
         note: '\n\n## 画面说明\n抽帧返回 0 张。禁止描述视频内容，不确定时回复 [沉默]。',
+        inlineDesc: '抽帧返回 0 张。',
         images: [],
         times: [],
         paths: [],
+        sampledVideoItems: [],
       }
     }
     const mm = buildMultimodalContent({
@@ -1037,27 +1130,55 @@ async function shootWork(
     if (!images.length) {
       return {
         note: `\n\n## 画面说明\n帧读取全部失败（${mm.dropped.map((d) => d.reason).join(', ')}）。禁止描述视频内容。`,
+        inlineDesc: '画面读取失败。',
         images: [],
         times: [],
         paths: [],
+        sampledVideoItems: [],
       }
     }
+    const usedFrameList = frames.slice(0, images.length)
+    const isAlbumFrames = usedFrameList.some((f) => typeof f.itemIndex === 'number')
+    const sampledVideoItems = [
+      ...new Set(usedFrameList.filter((f) => f.fromEmbeddedVideo && typeof f.itemIndex === 'number').map((f) => f.itemIndex!)),
+    ]
+
+    let inlineDesc: string
+    if (isAlbumFrames) {
+      const totalItems = usedFrameList.find((f) => typeof f.totalItems === 'number')?.totalItems
+      const labelParts = usedFrameList.map((f) => {
+        const idx = f.itemIndex ?? f.seconds
+        if (f.fromEmbeddedVideo) return `第${idx}项视频(${f.seconds}s)`
+        if (f.itemKind === 'live_photo') return `第${idx}项实况封面`
+        if (f.itemKind === 'video_clip') return `第${idx}项视频封面`
+        return `第${idx}项`
+      })
+      const spanHint =
+        totalItems && totalItems > new Set(usedFrameList.map((f) => f.itemIndex)).size
+          ? `（合集共 ${totalItems} 项，本次仅按跨度抽样了其中部分项，其余项未逐一查看，切勿把抽样当成全部内容编造；若对方追问具体第几张或第几段说了什么，可调用 douyin_watch_work 传 imageIndices 按需查看画面与语音转写）`
+          : ''
+      inlineDesc = `已附上 ${images.length} 张合集真实画面（${labelParts.join('、')}）${spanHint}，请结合画面自然回应。`
+    } else {
+      inlineDesc = `已附上 ${images.length} 张作品真实画面（按顺序：${usedFrameList.map((f) => `${f.seconds}s`).join(', ')}）。仅根据这些画面回答，不要编造未出现的细节。`
+    }
+
     return {
-      note: `\n\n## 画面说明\n已附上 ${images.length} 张作品真实画面（按顺序：${frames
-        .slice(0, images.length)
-        .map((f) => `${f.seconds}s`)
-        .join(', ')}）。仅根据这些画面回答，不要编造未出现的细节。`,
+      note: `\n\n## 画面说明\n${inlineDesc}`,
+      inlineDesc,
       images,
-      times: frames.slice(0, images.length).map((f) => f.seconds),
+      times: usedFrameList.map((f) => f.seconds),
       paths: mm.used,
+      sampledVideoItems,
     }
   } catch (e) {
     deps.onNote?.({ stage: 'compose', eventId, reason: `frames_failed:${(e as Error).message}` })
     return {
       note: `\n\n## 画面说明\n抽帧失败（${(e as Error).message}）。禁止描述视频内容。`,
+      inlineDesc: `抽帧失败（${(e as Error).message}）。`,
       images: [],
       times: [],
       paths: [],
+      sampledVideoItems: [],
     }
   }
 }

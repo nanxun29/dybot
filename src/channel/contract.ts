@@ -21,6 +21,10 @@ export interface WorkMeta {
   desc?: string
   isImages?: boolean
   isImageAlbum?: boolean
+  imageCount?: number
+  videoClipCount?: number
+  livePhotoCount?: number
+  staticImageCount?: number
   diggCount?: number
   commentCount?: number
   createTime?: number
@@ -78,6 +82,16 @@ export interface Frame {
   seconds: number
   localPath: string
   bytes: number
+  /** 图文/混排合集中的 1-based 项序号 */
+  itemIndex?: number
+  /** 图文/混排合集项类型 */
+  itemKind?: 'image' | 'live_photo' | 'video_clip'
+  /** 所属合集总项数 */
+  totalItems?: number
+  /** 单段内嵌视频时长（秒） */
+  durationSeconds?: number
+  /** 是否直接从合集内嵌视频流中抽帧（而非静态封面） */
+  fromEmbeddedVideo?: boolean
 }
 
 /** 会话行（私信与群共用；isGroup 决定归属哪个 watcher） */
@@ -181,11 +195,21 @@ export interface DouyinChannel {
   fetchAttachmentBytes?(input: { url: string; skey?: string }): Promise<
     { ok: true; data: Buffer; mediaType: string } | { ok: false; encrypted?: boolean; reason: string }
   >
-  extractFrames(input: { workId: string; seconds?: number[]; imageIndices?: number[]; fps?: number; maxEdge?: number }): Promise<Frame[]>
-  /** 提取指定视频作品的 16k 单声道 WAV 音轨（走受鉴权代理流，避免 ffmpeg 裸连 CDN 403） */
-  extractAudioFile?(input: { workId: string; outputPath: string; maxSeconds?: number }): Promise<
-    { ok: true; audioPath: string } | { ok: false; reason: string }
-  >
+  extractFrames(input: {
+    workId: string
+    seconds?: number[]
+    imageIndices?: number[]
+    inspectEmbeddedVideo?: boolean
+    fps?: number
+    maxEdge?: number
+  }): Promise<Frame[]>
+  /** 提取指定视频作品（或混排合集第 imageIndex 项内嵌视频）的 16k 单声道 WAV 音轨 */
+  extractAudioFile?(input: {
+    workId: string
+    imageIndex?: number
+    outputPath: string
+    maxSeconds?: number
+  }): Promise<{ ok: true; audioPath: string } | { ok: false; reason: string }>
   /** 当前账号的互关好友 UID 列表（用于准确区分互关好友与陌生人） */
   listMutualFriends?(input?: { refresh?: boolean }): Promise<string[]>
 

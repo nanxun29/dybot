@@ -1,8 +1,12 @@
-import { existsSync, readFileSync, statSync } from 'node:fs'
-import { resolve, sep } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from 'node:fs'
+import { join, resolve, sep } from 'node:path'
 import type { ActorRelation, ChannelEvent, InboundAttachment, SendTarget } from '../types.ts'
 import type { DouyinChannel } from '../channel/contract.ts'
 import type { DouyinConfig } from '../config/schema.ts'
+import { buildMultimodalContent } from '../media/content.ts'
+import type { Runner } from '../media/frames.ts'
+import { wrapUntrusted } from './context.ts'
 import { readableScopes, writeScope } from './memory.ts'
 import type { PersonaDraft } from './persona.ts'
 import { detectImageMime, type StickerStore } from './stickers.ts'
@@ -48,6 +52,12 @@ export interface ToolDeps {
     save: (draft: PersonaDraft, id?: string, now?: number) => { version: number; name: string }
   }
   stickers?: StickerStore
+  /** 可选音频转写依赖（供 douyin_watch_work 按需转写单段内嵌视频或普通视频语音） */
+  audio?: {
+    runner?: Runner
+    transcribe?: (input: { audioPath: string; mimeType: string }) => Promise<string>
+    dir: string
+  }
   /** 当前会话发送目标（仅 dm / group 时暴露显式发图与分享作品卡片工具） */
   target?: () => SendTarget | undefined
   /** 允许发图工具读取的本地目录白名单（防路径穿越） */
@@ -294,7 +304,7 @@ export function createAgentTools(deps: ToolDeps): AgentTool[] {
     {
       name: 'douyin_watch_work',
       description:
-        '抽取作品在指定时间点的真实画面（视频调用 ffmpeg），或按序号获取图集作品指定原图。返回本地路径。若失败会明确返回 error，此时不得描述视频内容。',
+        '按需深度查看抖音作品画面（普通视频抽关键帧，或图文/混排合集按 1-based 序号查看指定原图或单段内嵌视频抽帧），并将真实图片直接返给模型直视；可选 transcribeAudio=true 对指定单段内嵌视频或普通视频做语音转写。若失败会明确返回 error，此时不得编造内容。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -302,18 +312,26 @@ export function createAgentTools(deps: ToolDeps): AgentTool[] {
           seconds: {
             type: 'array',
             items: { type: 'number' },
-            description: '视频要抽取的时间点（秒）。不传则按默认间隔抽帧。',
+            description: '视频（或单个内嵌视频项）要抽取的时间点（秒）。不传则按默认间隔抽帧。',
           },
           imageIndices: {
             type: 'array',
             items: { type: 'number' },
-            description: '图集作品要获取的 1-based 图片序号（如 [3] 表示第 3 张图）。',
+            description: '图文/混排合集要查看的 1-based 项序号（如 [11] 表示第 11 项）。',
+          },
+          inspectVideo: {
+            type: 'boolean',
+            description: '查看合集指定序号且该项为内嵌视频时，是否下载视频抽帧（单个序号默认 true，多个序号默认 false 仅拉封面）。',
+          },
+          transcribeAudio: {
+            type: 'boolean',
+            description: '是否同时转写该视频（或合集单个指定序号内嵌视频）的语音内容（默认 false，用户追问“说了什么”时传 true）。',
           },
         },
         required: ['workId'],
       },
       async handler(input) {
-        const workId = String(input.workId ?? '')
+        const workId = String(input.workId ?? '').trim()
         if (!workId) return { error: 'workId 必填' }
         const c = cfg()
         if (!c.media.enabled || !c.media.visualUnderstanding) {
@@ -328,13 +346,92 @@ export function createAgentTools(deps: ToolDeps): AgentTool[] {
           return { error: `一次最多取 ${maxFrames} 帧` }
         }
         if (imageIndices && imageIndices.length > maxFrames) {
-          return { error: `一次最多取 ${maxFrames} 张图` }
+          return { error: `一次最多取 ${maxFrames} 项` }
         }
+        const inspectEmbeddedVideo =
+          typeof input.inspectVideo === 'boolean'
+            ? input.inspectVideo
+            : Boolean(imageIndices?.length === 1)
+        const wantTranscribe = input.transcribeAudio === true
         try {
-          const frames = await deps.channel.extractFrames({ workId, seconds, imageIndices })
+          const frames = await deps.channel.extractFrames({
+            workId,
+            seconds,
+            imageIndices,
+            inspectEmbeddedVideo,
+          })
+          const mm = buildMultimodalContent({
+            prompt: '',
+            framePaths: frames.map((f) => f.localPath),
+            maxFrames,
+          })
+          const imageBlocks = mm.blocks
+            .filter((b): b is { type: 'image'; source: { type: 'base64'; media_type: string; data: string } } => b.type === 'image')
+            .map((b, i) => {
+              const fr = frames[i]
+              const label = fr?.itemIndex
+                ? fr.fromEmbeddedVideo
+                  ? `合集第 ${fr.itemIndex} 项视频（${fr.seconds}s）`
+                  : `合集第 ${fr.itemIndex} 项`
+                : `视频 ${fr?.seconds ?? i}s`
+              return { mediaType: b.source.media_type, data: b.source.data, label }
+            })
+
+          let transcript: string | undefined
+          let audioNote: string | undefined
+          if (wantTranscribe) {
+            if (!c.media.audioTranscription) {
+              audioNote = '语音转写开关未开启'
+            } else if (!deps.audio?.transcribe || typeof deps.channel.extractAudioFile !== 'function') {
+              audioNote = '当前未注入语音转写服务'
+            } else {
+              const targetItemIdx = imageIndices?.length ? imageIndices[0] : undefined
+              mkdirSync(deps.audio.dir, { recursive: true })
+              const safeWork = workId.replace(/[^a-zA-Z0-9_-]/g, '') || 'work'
+              const wavPath = join(deps.audio.dir, `${safeWork}_tool_${randomUUID().slice(0, 8)}.wav`)
+              try {
+                const extracted = await deps.channel.extractAudioFile({
+                  workId,
+                  imageIndex: targetItemIdx,
+                  outputPath: wavPath,
+                  maxSeconds: 120,
+                })
+                if (!extracted.ok) {
+                  audioNote = extracted.reason
+                } else {
+                  const text = (await deps.audio.transcribe({ audioPath: extracted.audioPath, mimeType: 'audio/wav' })).trim()
+                  if (text) {
+                    transcript = wrapUntrusted('work:audio', text.slice(0, 2000))
+                  } else {
+                    audioNote = '已听取音轨，未识别到明显人声对话（可能为纯配乐/环境音）'
+                  }
+                }
+              } catch (e) {
+                audioNote = `语音转写失败：${(e as Error).message}`
+              } finally {
+                try {
+                  unlinkSync(wavPath)
+                } catch {
+                  /* ignore */
+                }
+              }
+            }
+          }
+
           return {
-            frames: frames.map((f) => ({ seconds: f.seconds, path: f.localPath })),
-            note: frames.length ? '这些是实际采样到的画面，只能据此回答' : '没有取到画面',
+            frames: frames.map((f) => ({
+              seconds: f.seconds,
+              ...(f.itemIndex !== undefined ? { itemIndex: f.itemIndex } : {}),
+              ...(f.itemKind ? { itemKind: f.itemKind } : {}),
+              ...(f.fromEmbeddedVideo ? { fromEmbeddedVideo: true } : {}),
+              path: f.localPath,
+            })),
+            ...(transcript ? { transcript } : {}),
+            ...(audioNote ? { audioNote } : {}),
+            ...(imageBlocks.length ? { _images: imageBlocks } : {}),
+            note: frames.length
+              ? '以上为实际采样到的画面与可选语音转写，请严格据此回答，勿编造未出现的细节'
+              : '没有取到画面',
           }
         } catch (e) {
           // 失败必须是失败：让模型知道"看不到"，而不是拿到空数组后自己脑补
