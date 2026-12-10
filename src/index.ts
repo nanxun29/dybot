@@ -574,6 +574,7 @@ export function createRuntime(opts: CreateRuntimeOptions): Runtime {
         })
       },
       stickers,
+      memory,
       resolveContactName: (uid: string) => {
         try {
           const row = db.prepare('SELECT note FROM contacts WHERE uid = ?').get(uid) as { note?: string | null } | undefined

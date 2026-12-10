@@ -707,28 +707,33 @@ export function createAgentTools(deps: ToolDeps): AgentTool[] {
           } satisfies AgentTool,
         ]
       : []),
-    ...(deps.actor().surface === 'comment' &&
-    Boolean(deps.actor().workId && deps.actor().actorId) &&
+    ...(((deps.actor().surface === 'comment' &&
+      Boolean(deps.actor().workId && deps.actor().actorId) &&
+      cfg().features.triggers.allowFriendWorkMediaDm !== false) ||
+      ((deps.actor().surface === 'dm' || deps.actor().surface === 'group') && Boolean(deps.target?.()))) &&
     (deps.actor().actorRelation === 'owner' ||
       deps.actor().actorRelation === 'trusted' ||
-      deps.actor().actorRelation === 'friend') &&
-    cfg().features.triggers.allowFriendWorkMediaDm !== false
+      deps.actor().actorRelation === 'friend')
       ? [
           {
             name: 'douyin_send_work_media_dm',
             description:
-              '仅限主人或互关好友在评论区委托时调用：将当前作品的原视频（sendVideo=true，<=25MB）、图集/实况图/混排视频第 N 项（imageIndices，1-based）、视频第 N 秒截帧（seconds），或父评论/当前评论里的图片与实况图（source="parent_comment"|"current_comment"）私信发给评论当事人本人。单次最多 3 份素材，严禁用于陌生人或发送其他作品。',
+              '仅限主人、信任联系人或互关好友调用：直接发送可保存的作品原视频文件（sendVideo=true，.mp4 <=25MB）、图集/实况图/混排视频第 N 项（imageIndices，1-based）、视频第 N 秒截帧（seconds），或在评论区发送父评论/当前评论配图与实况图（source="parent_comment"|"current_comment"）。私信/群聊中发给当前会话（可传刚聊到的 workId）；评论区跨通道私信发给评论当事人。单次最多 3 份，严禁对陌生人调用。',
             inputSchema: {
               type: 'object',
               properties: {
+                workId: {
+                  type: 'string',
+                  description: '目标作品 aweme_id（私信/群聊多轮对话中必须传入对应作品 ID；评论区可省略默认用当前作品）',
+                },
                 source: {
                   type: 'string',
                   enum: ['work', 'parent_comment', 'current_comment'],
-                  description: '素材来源：默认 work（当前作品）；parent_comment（被回复的上级父评论配图/实况图）；current_comment（当前评论配图/实况图）',
+                  description: '素材来源：默认 work（当前/指定作品）；parent_comment（仅评论区：上级父评论配图/实况图）；current_comment（仅评论区：当前评论配图/实况图）',
                 },
                 sendVideo: {
                   type: 'boolean',
-                  description: '当 source=work 时，设为 true 直接发送当前作品原视频（.mp4，上限 25MB）',
+                  description: '当 source=work 时，设为 true 直接发送可保存的 .mp4 视频文件（上限 25MB，不要改发卡片）',
                 },
                 imageIndices: {
                   type: 'array',
@@ -753,25 +758,39 @@ export function createAgentTools(deps: ToolDeps): AgentTool[] {
             async handler(input: Record<string, unknown>) {
               const c = cfg()
               const actor = deps.actor()
-              if (c.features.triggers.allowFriendWorkMediaDm === false) {
+              const currentTarget = deps.target?.()
+              if (actor.surface === 'comment' && c.features.triggers.allowFriendWorkMediaDm === false) {
                 return { error: '评论区跨通道私信发图已关闭' }
               }
               if (
-                actor.surface !== 'comment' ||
-                !actor.workId ||
-                !actor.actorId ||
-                (actor.actorRelation !== 'owner' && actor.actorRelation !== 'trusted' && actor.actorRelation !== 'friend')
+                actor.actorRelation !== 'owner' &&
+                actor.actorRelation !== 'trusted' &&
+                actor.actorRelation !== 'friend'
               ) {
-                return { error: '仅限主人、信任用户或互关好友在评论区触发' }
+                return { error: '仅限主人、信任用户或互关好友调用' }
+              }
+              if (actor.surface === 'comment' && (!actor.workId || !actor.actorId)) {
+                return { error: '评论区缺少作品或触发者信息' }
+              }
+              if ((actor.surface === 'dm' || actor.surface === 'group') && !currentTarget) {
+                return { error: '当前会话发送目标不可用' }
               }
               if (deps.channel.readOnly) return { error: 'E_OWNER_READONLY: 当前通道只读' }
               if (!c.runtime.enabled || c.runtime.emergencyStop || c.runtime.mode !== 'auto') {
-                return { error: '当前运行模式不允许直接发私信（仅 auto 且未急停时可用）' }
+                return { error: '当前运行模式不允许直接发媒体文件（仅 auto 且未急停时可用）' }
               }
               const rawSource = String(input.source ?? 'work')
               const source = (
                 rawSource === 'parent_comment' || rawSource === 'current_comment' ? rawSource : 'work'
               ) as 'work' | 'parent_comment' | 'current_comment'
+              if (actor.surface !== 'comment' && source !== 'work') {
+                return { error: 'parent_comment / current_comment 仅支持在评论区使用' }
+              }
+              const targetWorkId =
+                (typeof input.workId === 'string' ? input.workId.trim() : '') || actor.workId || ''
+              if (source === 'work' && !targetWorkId) {
+                return { error: '请传入要发送的作品 workId' }
+              }
               const sendVideo = input.sendVideo === true
               const preferLiveVideo = input.preferLiveVideo !== false
               const imageIndices = Array.isArray(input.imageIndices)
@@ -785,12 +804,17 @@ export function createAgentTools(deps: ToolDeps): AgentTool[] {
                 return { error: '请至少指定 sendVideo、imageIndices、seconds、source(parent_comment/current_comment) 或 text 之一' }
               }
 
-              const conversationId = await resolveDirectDmConversationId(
-                deps.channel,
-                c.accounts.avatar.uid,
-                actor.actorId,
-              )
-              const dmTarget: SendTarget = { kind: 'dm', conversationId }
+              const dmTarget: SendTarget =
+                actor.surface === 'comment'
+                  ? {
+                      kind: 'dm',
+                      conversationId: await resolveDirectDmConversationId(
+                        deps.channel,
+                        c.accounts.avatar.uid,
+                        actor.actorId!,
+                      ),
+                    }
+                  : currentTarget!
               let sentCount = 0
               let failedCount = 0
               const errors: string[] = []
@@ -811,7 +835,7 @@ export function createAgentTools(deps: ToolDeps): AgentTool[] {
                     content: '',
                     media: payload,
                   },
-                  `tool-work-dm:${actor.workId}:${actor.actorId}:${now()}:${idx}`,
+                  `tool-work-dm:${targetWorkId || actor.workId || 'c'}:${actor.actorId || 'peer'}:${now()}:${idx}`,
                 )
                 if (receipt.status === 'confirmed') sentCount += 1
                 else {
@@ -825,7 +849,7 @@ export function createAgentTools(deps: ToolDeps): AgentTool[] {
                 let atts: InboundAttachment[] = []
                 if (source === 'current_comment' && actor.attachments?.length) {
                   atts = actor.attachments
-                } else if (actor.commentId && typeof deps.channel.getCommentContext === 'function') {
+                } else if (actor.workId && actor.commentId && typeof deps.channel.getCommentContext === 'function') {
                   try {
                     const ctxRes = await deps.channel.getCommentContext({ workId: actor.workId, commentId: actor.commentId })
                     atts =
@@ -893,7 +917,7 @@ export function createAgentTools(deps: ToolDeps): AgentTool[] {
                   let downloaded: Array<{ kind: 'image' | 'video'; localPath: string; mime: string; bytes: number }>
                   try {
                     downloaded = await deps.channel.downloadWorkMedia({
-                      workId: actor.workId,
+                      workId: targetWorkId,
                       sendVideo,
                       ...(imageIndices.length ? { imageIndices } : {}),
                       preferLiveVideo,
@@ -950,7 +974,7 @@ export function createAgentTools(deps: ToolDeps): AgentTool[] {
                   let frames: Array<{ seconds: number; localPath: string; bytes: number }>
                   try {
                     frames = await deps.channel.extractFrames({
-                      workId: actor.workId,
+                      workId: targetWorkId,
                       ...(imageIndices.length && typeof deps.channel.downloadWorkMedia !== 'function' ? { imageIndices } : {}),
                       ...(seconds.length ? { seconds } : {}),
                     })
@@ -997,7 +1021,7 @@ export function createAgentTools(deps: ToolDeps): AgentTool[] {
                 }
                 const receipt = await deps.channel.send(
                   { target: dmTarget, content: text },
-                  `tool-work-dm-txt:${actor.workId}:${actor.actorId}:${now()}`,
+                  `tool-work-dm-txt:${targetWorkId || actor.workId || 'c'}:${actor.actorId || 'peer'}:${now()}`,
                 )
                 if (receipt.status === 'confirmed') sentCount += 1
                 else {
@@ -1010,7 +1034,7 @@ export function createAgentTools(deps: ToolDeps): AgentTool[] {
                 ok: sentCount > 0,
                 sentCount,
                 failedCount,
-                conversationId,
+                ...(dmTarget.kind === 'dm' ? { conversationId: dmTarget.conversationId } : { groupId: dmTarget.groupId }),
                 ...(errors.length ? { errors } : {}),
               }
             },

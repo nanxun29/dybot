@@ -242,6 +242,8 @@ export interface MemoryConfig {
   videoMemory: boolean
   experienceMemory: boolean
   automaticExtraction: boolean
+  /** 是否允许从高赞精选评论中后台自学习热梗与拟人化表达（写入 public 记忆） */
+  learnFromHotComments?: boolean
   isolateContacts: boolean
   recallLimit: number
   importanceFloor: number
@@ -466,6 +468,7 @@ export const DEFAULT_CONFIG: DouyinConfig = {
     videoMemory: true,
     experienceMemory: true,
     automaticExtraction: true,
+    learnFromHotComments: true,
     isolateContacts: true,
     recallLimit: 8,
     importanceFloor: 0.4,
